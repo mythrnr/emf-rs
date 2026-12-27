@@ -37,7 +37,7 @@ pub fn convert_emf_to_svg(buf: &[u8]) -> Result<String, JsValue> {
     #[cfg(feature = "console_error_panic_hook")]
     console_error_panic_hook::set_once();
 
-    set_log_level("info");
+    set_log_level("info")?;
 
     let output = emf_core::converter::convert_to_svg(buf)
         .map_err(|err| JsValue::from(err.to_string()))?;
@@ -47,9 +47,16 @@ pub fn convert_emf_to_svg(buf: &[u8]) -> Result<String, JsValue> {
 
 /// Sets the log level (only when the `tracing` feature is enabled).
 ///
+/// Only the first level takes effect, and a conversion sets "info" when
+/// none has been set.
+///
 /// # Arguments
 ///
-/// - `level` - e.g. "info", "debug", etc.
+/// - `level` - "error", "warn", "info", "debug" or "trace"
+///
+/// # Returns
+///
+/// - On an unknown level, returns a JsValue containing error details
 ///
 /// # Example
 ///
@@ -60,24 +67,45 @@ pub fn convert_emf_to_svg(buf: &[u8]) -> Result<String, JsValue> {
 /// ```
 #[cfg(feature = "tracing")]
 #[wasm_bindgen(js_name = setLogLevel)]
-pub fn set_log_level(level: &str) {
+pub fn set_log_level(level: &str) -> Result<(), JsValue> {
     static INITIALIZED: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
 
-    if !INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
-        INITIALIZED.store(true, core::sync::atomic::Ordering::Release);
+    let config = tracing_wasm::WASMLayerConfigBuilder::new()
+        .set_max_level(level.parse().map_err(|_| {
+            JsValue::from(alloc::format!("unknown log level: {level}"))
+        })?)
+        .build();
 
-        tracing_wasm::set_as_global_default_with_config(
-            tracing_wasm::WASMLayerConfigBuilder::new()
-                .set_max_level(level.parse().expect("should be parsed"))
-                .build(),
-        );
+    if !INITIALIZED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        tracing_wasm::set_as_global_default_with_config(config);
     }
+
+    Ok(())
 }
 
 /// Sets the log level (no-op if `tracing` feature is disabled).
 #[cfg(not(feature = "tracing"))]
 #[wasm_bindgen(js_name = setLogLevel)]
-pub fn set_log_level(_: &str) {
-    // NOOP
+pub fn set_log_level(_: &str) -> Result<(), JsValue> {
+    Ok(())
+}
+
+#[cfg(all(test, feature = "tracing", target_arch = "wasm32"))]
+mod tests {
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::set_log_level;
+
+    #[wasm_bindgen_test]
+    fn an_unknown_log_level_is_an_error() {
+        let error = set_log_level("verbose").unwrap_err();
+
+        assert_eq!(
+            error.as_string().as_deref(),
+            Some("unknown log level: verbose"),
+        );
+        // The rejected level must not count as the first one.
+        assert!(set_log_level("warn").is_ok());
+    }
 }

@@ -168,6 +168,8 @@ variants:
 - `convertEmf2Svg(buf: Uint8Array): string` - Converts EMF binary data to an SVG string. Falls back to WMF parsing automatically when the input is a WMF file.
 - `setLogLevel(level: "trace" | "debug" | "info" | "warn" | "error")` - Sets the log level (default: `info`).
   - **Note:** `trace` and `debug` levels are very slow to execute.
+  - Throws on an unknown level.
+  - Only the first level takes effect, and a conversion sets `info` when none has been set, so call `setLogLevel` before the first conversion.
   - If the `tracing` feature is disabled, `setLogLevel` has no effect.
 
 ## Crate Overview
