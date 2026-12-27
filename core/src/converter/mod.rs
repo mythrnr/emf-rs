@@ -87,25 +87,28 @@ where
         err(level = tracing::Level::ERROR, Display),
     ))]
     pub fn run(self) -> Result<Vec<u8>, ConvertError> {
-        use crate::parser::records::{read_field, read_with};
+        use crate::parser::records::{
+            consume_remaining_bytes, read_field, read_with,
+        };
 
         let Self { mut buffer, mut player, wmf_player } = self;
 
         let buffer = {
             let mut buf = vec![];
+            let mut chunk = vec![0; 8192];
 
-            // read to end
+            // Only a read of zero bytes marks the end of the input. A
+            // reader may return less than requested at any time.
             loop {
-                let mut b = vec![0; 8192];
-                let read = buffer.read(&mut b).map_err(|err| {
+                let read = buffer.read(&mut chunk).map_err(|err| {
                     ConvertError::IoError { cause: format!("{err:?}") }
                 })?;
 
-                buf.extend(&b[..read]);
-
-                if read < 8192 {
+                if read == 0 {
                     break;
                 }
+
+                buf.extend_from_slice(&chunk[..read]);
             }
 
             buf
@@ -289,7 +292,9 @@ where
                     break;
                 }
                 RecordType::EMR_HEADER => {
-                    // NOOP
+                    // The first record is the header of the metafile. A
+                    // further one is skipped along with its content.
+                    consume_remaining_bytes(buf, size.remaining_bytes())?;
                 }
                 // drawing record
                 RecordType::EMR_ANGLEARC => {

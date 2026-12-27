@@ -125,6 +125,13 @@ pub enum EmfHeaderRecordBuffer {
 }
 
 impl EmfHeaderRecordBuffer {
+    /// End of the HeaderExtension1 object.
+    const EXTENSION_1_END: u32 = 100;
+    /// End of the HeaderExtension2 object.
+    const EXTENSION_2_END: u32 = 108;
+    /// End of the Header object, which follows Type and Size.
+    const HEADER_END: u32 = 88;
+
     fn parse<R: crate::Read>(
         buf: &mut R,
         emf_header: &crate::parser::Header,
@@ -134,7 +141,7 @@ impl EmfHeaderRecordBuffer {
         use crate::parser::records::read_with;
 
         // Valid header record size?
-        if size.byte_count() < 88 {
+        if size.byte_count() < Self::HEADER_END as usize {
             return Ok((None, size));
         }
 
@@ -147,7 +154,7 @@ impl EmfHeaderRecordBuffer {
         let description_end = u64::from(emf_header.off_description)
             + u64::from(emf_header.n_description) * 2;
 
-        if emf_header.off_description >= 88
+        if emf_header.off_description >= Self::HEADER_END
             && description_end <= size.byte_count() as u64
         {
             // Set HeaderSize to description offset
@@ -155,7 +162,7 @@ impl EmfHeaderRecordBuffer {
         }
 
         // Header big enough to contain extension?
-        if header_size < 100 {
+        if header_size < Self::EXTENSION_1_END {
             return Self::parse_as_emf_file_header(buf, emf_header, size);
         }
 
@@ -167,32 +174,16 @@ impl EmfHeaderRecordBuffer {
             u64::from(emf_header_extension_1.off_pixel_format)
                 + u64::from(emf_header_extension_1.cb_pixel_format);
 
-        if emf_header_extension_1.off_pixel_format < 100
-            || pixel_format_end > size.byte_count() as u64
+        if emf_header_extension_1.off_pixel_format >= Self::EXTENSION_1_END
+            && pixel_format_end <= size.byte_count() as u64
             // Pixel format before description?
-            || emf_header_extension_1.off_pixel_format < header_size
+            && emf_header_extension_1.off_pixel_format < header_size
         {
-            return if header_size < 108 {
-                Self::parse_as_emf_file_header_extension_1(
-                    buf,
-                    emf_header,
-                    emf_header_extension_1,
-                    size,
-                )
-            } else {
-                Self::parse_as_emf_file_header_extension_2(
-                    buf,
-                    emf_header,
-                    emf_header_extension_1,
-                    size,
-                )
-            };
+            // Set HeaderSize to pixel format offset
+            header_size = emf_header_extension_1.off_pixel_format;
         }
 
-        // Set HeaderSize to pixel format offset
-        header_size = emf_header_extension_1.off_pixel_format;
-
-        if header_size < 108 {
+        if header_size < Self::EXTENSION_2_END {
             Self::parse_as_emf_file_header_extension_1(
                 buf,
                 emf_header,
@@ -228,10 +219,12 @@ impl EmfHeaderRecordBuffer {
         mut size: crate::parser::Size,
     ) -> Result<(Option<Self>, crate::parser::Size), crate::parser::ParseError>
     {
-        let emf_description =
-            Self::parse_description(buf, emf_header, &mut size)?;
-        let emf_pixel_format =
-            Self::parse_pixel_format(buf, &emf_header_extension_1, &mut size)?;
+        let (emf_description, emf_pixel_format) = Self::parse_optional_parts(
+            buf,
+            emf_header,
+            &emf_header_extension_1,
+            &mut size,
+        )?;
 
         Ok((
             Some(Self::EmfMetafileHeaderExtension1 {
@@ -255,10 +248,12 @@ impl EmfHeaderRecordBuffer {
         let emf_header_extension_2 =
             read_with(buf, &mut size, crate::parser::HeaderExtension2::parse)?;
 
-        let emf_description =
-            Self::parse_description(buf, emf_header, &mut size)?;
-        let emf_pixel_format =
-            Self::parse_pixel_format(buf, &emf_header_extension_1, &mut size)?;
+        let (emf_description, emf_pixel_format) = Self::parse_optional_parts(
+            buf,
+            emf_header,
+            &emf_header_extension_1,
+            &mut size,
+        )?;
 
         Ok((
             Some(Self::EmfMetafileHeaderExtension2 {
@@ -269,6 +264,33 @@ impl EmfHeaderRecordBuffer {
             }),
             size,
         ))
+    }
+
+    /// Reads the description and the pixel format in the order in which
+    /// the record stores them, because the input cannot be rewound.
+    fn parse_optional_parts<R: crate::Read>(
+        buf: &mut R,
+        emf_header: &crate::parser::Header,
+        emf_header_extension_1: &crate::parser::HeaderExtension1,
+        size: &mut crate::parser::Size,
+    ) -> Result<
+        (Option<String>, Option<crate::parser::PixelFormatDescriptor>),
+        crate::parser::ParseError,
+    > {
+        if emf_header_extension_1.off_pixel_format < emf_header.off_description
+        {
+            let pixel_format =
+                Self::parse_pixel_format(buf, emf_header_extension_1, size)?;
+            let description = Self::parse_description(buf, emf_header, size)?;
+
+            Ok((description, pixel_format))
+        } else {
+            let description = Self::parse_description(buf, emf_header, size)?;
+            let pixel_format =
+                Self::parse_pixel_format(buf, emf_header_extension_1, size)?;
+
+            Ok((description, pixel_format))
+        }
     }
 
     fn parse_description<R: crate::Read>(
@@ -490,6 +512,69 @@ mod tests {
                 expected: ("base", Some("Hi\0\0\0\0\0\0\0\0"), None),
             },
             TestCase {
+                desc: "Extension 1 with a pixel format that ends the record",
+                layout: Layout {
+                    size: 148,
+                    off_description: 100,
+                    n_description: 2,
+                    off_pixel_format: 108,
+                    cb_pixel_format: 40,
+                },
+                expected: ("extension 1", Some("Hi"), Some(24)),
+            },
+            TestCase {
+                desc: "Extension 1 with a pixel format alone",
+                layout: Layout {
+                    size: 140,
+                    off_pixel_format: 100,
+                    cb_pixel_format: 40,
+                    ..Layout::default()
+                },
+                expected: ("extension 1", None, Some(24)),
+            },
+            TestCase {
+                desc: "Extension 1 one byte short of extension 2",
+                layout: Layout {
+                    size: 147,
+                    off_pixel_format: 107,
+                    cb_pixel_format: 40,
+                    ..Layout::default()
+                },
+                expected: ("extension 1", None, Some(24)),
+            },
+            TestCase {
+                desc: "Extension 1 with the pixel format ahead",
+                layout: Layout {
+                    size: 160,
+                    off_description: 144,
+                    n_description: 2,
+                    off_pixel_format: 104,
+                    cb_pixel_format: 40,
+                },
+                expected: ("extension 1", Some("Hi"), Some(24)),
+            },
+            TestCase {
+                desc: "Extension 2 with a pixel format alone",
+                layout: Layout {
+                    size: 148,
+                    off_pixel_format: 108,
+                    cb_pixel_format: 40,
+                    ..Layout::default()
+                },
+                expected: ("extension 2", None, Some(24)),
+            },
+            TestCase {
+                desc: "Extension 2 with the pixel format ahead",
+                layout: Layout {
+                    size: 160,
+                    off_description: 152,
+                    n_description: 2,
+                    off_pixel_format: 110,
+                    cb_pixel_format: 40,
+                },
+                expected: ("extension 2", Some("Hi"), Some(24)),
+            },
+            TestCase {
                 desc: "Pixel format range one byte past the record",
                 layout: Layout {
                     size: 148,
@@ -592,15 +677,6 @@ mod tests {
                 n_description: 10,
                 ..Layout::default()
             },
-            // The pixel format ends with the record, which selects the
-            // layout of Extension 2 over a description at byte 100.
-            Layout {
-                size: 148,
-                off_description: 100,
-                n_description: 2,
-                off_pixel_format: 108,
-                cb_pixel_format: 40,
-            },
             // Extension 1 ends at byte 100, and its description at 104.
             Layout {
                 size: 160,
@@ -609,11 +685,12 @@ mod tests {
                 off_pixel_format: 99,
                 cb_pixel_format: 40,
             },
-            // Extension 2 ends at byte 108.
+            // The pixel format ends 1 byte past the record, so it does not
+            // limit the header, and Extension 2 ends at byte 108.
             Layout {
                 size: 160,
                 off_pixel_format: 107,
-                cb_pixel_format: 40,
+                cb_pixel_format: 54,
                 ..Layout::default()
             },
         ];
