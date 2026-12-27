@@ -5,6 +5,8 @@
 //! elements and attributes.
 #![allow(clippy::cast_sign_loss)]
 
+mod playback;
+
 use emf_core::{
     converter::{EMFConverter, Player, SVGPlayer},
     parser::{
@@ -837,7 +839,7 @@ fn drawing_records_use_the_selected_brush_and_pen() {
             desc: "EMR_STROKEANDFILLPATH",
             records: path(&line, EMR_STROKEANDFILLPATH),
             expected: format!(
-                r#"<path d="M 1 2 L 3 4" {FILL} id="elem9"{STROKE}></path>"#
+                r#"<path d="M 1 2 L 3 4 Z" {FILL} id="elem9"{STROKE}></path>"#
             ),
         },
         TestCase {
@@ -1100,7 +1102,9 @@ fn dib_records_emit_an_image() {
             "{desc}: {svg}",
         );
         assert!(
-            svg.contains(r#"id="elem1" width="2" x="5" y="6"></image>"#),
+            svg.contains(
+                r#"id="elem1" preserveAspectRatio="none" width="2" x="5" y="6"></image>"#
+            ),
             "{desc}: {svg}",
         );
     }

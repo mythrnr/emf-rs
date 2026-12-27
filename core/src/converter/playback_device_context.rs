@@ -5,61 +5,88 @@ use crate::{converter::PlayError, imports::*};
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackDeviceContext {
     pub graphics_environment: GraphicsEnvironment,
+    /// Maps world coordinates, which the drawing records use, to page
+    /// coordinates. Call `apply_transformation` after a change.
+    pub world_transform: crate::parser::XForm,
+    /// Maps world coordinates to device coordinates.
     pub xform: crate::parser::XForm,
 }
 
 impl PlaybackDeviceContext {
+    /// Derives `xform` from the world transform and the mapping of the
+    /// window to the viewport.
     pub fn apply_transformation(&mut self) {
-        let wmf_core::parser::SizeL { cx: ve_cx, cy: ve_cy } =
-            &self.graphics_environment.regions.viewport.extent;
-        let wmf_core::parser::SizeL { cx: we_cx, cy: we_cy } =
-            &self.graphics_environment.regions.window.extent;
-        let (sx, sy) =
-            (*ve_cx as f32 / *we_cx as f32, *ve_cy as f32 / *we_cy as f32);
+        let PlaybackStateRegions { viewport, window } =
+            &self.graphics_environment.regions;
 
-        let wo = &self.graphics_environment.regions.window.origin;
-        let vo = &self.graphics_environment.regions.viewport.origin;
+        // `SizeL` stores negative extents, which flip an axis, as their
+        // u32 bit pattern. A window without an extent has no scale.
+        let scale = |device: u32, logical: u32| match logical as i32 {
+            0 => 1.0,
+            divisor => device as i32 as f32 / divisor as f32,
+        };
+        let sx = scale(viewport.extent.cx, window.extent.cx);
+        let sy = scale(viewport.extent.cy, window.extent.cy);
 
-        // Window-to-Viewport 変換:
-        //   device_x = (logical_x - wo.x) * sx + vo.x
-        //   device_y = (logical_y - wo.y) * sy + vo.y
-        //
-        // 行列形式:
-        //   device_x = sx * logical_x + (vo.x - wo.x * sx)
-        //   device_y = sy * logical_y + (vo.y - wo.y * sy)
-        let dx = vo.x as f32 - wo.x as f32 * sx;
-        let dy = vo.y as f32 - wo.y as f32 * sy;
-
-        self.set_scale_and_offset(sx, sy, dx, dy);
-    }
-
-    pub fn set_scale(&mut self, sx: f32, sy: f32) {
-        self.set_scale_and_offset(sx, sy, 0.0, 0.0);
-    }
-
-    fn set_scale_and_offset(&mut self, sx: f32, sy: f32, dx: f32, dy: f32) {
-        self.xform = crate::parser::XForm {
-            m11: 1.0 * sx,
+        // The mapping of a window to a viewport is
+        //   device_x = (page_x - window.x) * sx + viewport.x
+        //   device_y = (page_y - window.y) * sy + viewport.y
+        let page_transform = crate::parser::XForm {
+            m11: sx,
             m12: 0.0,
             m21: 0.0,
-            m22: 1.0 * sy,
-            dx,
-            dy,
+            m22: sy,
+            dx: viewport.origin.x as f32 - window.origin.x as f32 * sx,
+            dy: viewport.origin.y as f32 - window.origin.y as f32 * sy,
         };
+
+        self.xform = self.world_transform.then(&page_transform);
+    }
+
+    /// Returns the device area that `rect` covers. The transform has to be
+    /// axis-aligned: the image of `rect` is no rectangle otherwise.
+    pub fn transform_rect(&self, rect: &wmf_core::parser::RectL) -> Area {
+        let [a, _, b, _] = self.transform_corners(rect);
+
+        Area::between(&a, &b)
+    }
+
+    /// Returns the corners of `rect` in device coordinates, one after the
+    /// other along its outline.
+    pub fn transform_corners(
+        &self,
+        rect: &wmf_core::parser::RectL,
+    ) -> [wmf_core::parser::PointL; 4] {
+        [
+            (rect.left, rect.top),
+            (rect.right, rect.top),
+            (rect.right, rect.bottom),
+            (rect.left, rect.bottom),
+        ]
+        .map(|(x, y)| {
+            self.transform_point_l(&wmf_core::parser::PointL { x, y })
+        })
+    }
+
+    /// Transforms a position between the integer coordinates of a file.
+    pub fn transform(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            f64::from(self.xform.m11) * x
+                + f64::from(self.xform.m21) * y
+                + f64::from(self.xform.dx),
+            f64::from(self.xform.m12) * x
+                + f64::from(self.xform.m22) * y
+                + f64::from(self.xform.dy),
+        )
     }
 
     pub fn transform_point_l(
         &self,
         p: &wmf_core::parser::PointL,
     ) -> wmf_core::parser::PointL {
-        wmf_core::parser::PointL {
-            x: (f64::from(self.xform.m11) * f64::from(p.x)
-                + f64::from(self.xform.m21) * f64::from(p.y)
-                + f64::from(self.xform.dx)) as i32,
-            y: (f64::from(self.xform.m12) * f64::from(p.x)
-                + f64::from(self.xform.m22) * f64::from(p.y)
-                + f64::from(self.xform.dy)) as i32,
-        }
+        let (x, y) = self.transform(p.x.into(), p.y.into());
+
+        wmf_core::parser::PointL { x: x as i32, y: y as i32 }
     }
 
     pub fn transform_point_s(
@@ -74,6 +101,51 @@ impl PlaybackDeviceContext {
                 + self.xform.m22 * f32::from(p.y)
                 + self.xform.dy) as i16,
         }
+    }
+}
+
+/// An axis-aligned area.
+///
+/// SVG rejects negative sizes, so the corners are sorted: a transform that
+/// flips an axis swaps the edges of a rectangle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Area {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Area {
+    fn between(
+        a: &wmf_core::parser::PointL,
+        b: &wmf_core::parser::PointL,
+    ) -> Self {
+        Self {
+            left: a.x.min(b.x),
+            top: a.y.min(b.y),
+            right: a.x.max(b.x),
+            bottom: a.y.max(b.y),
+        }
+    }
+}
+
+impl From<&wmf_core::parser::RectL> for Area {
+    fn from(v: &wmf_core::parser::RectL) -> Self {
+        Self::between(
+            &wmf_core::parser::PointL { x: v.left, y: v.top },
+            &wmf_core::parser::PointL { x: v.right, y: v.bottom },
+        )
+    }
+}
+
+impl Area {
+    pub fn width(&self) -> u32 {
+        self.right.abs_diff(self.left)
+    }
+
+    pub fn height(&self) -> u32 {
+        self.bottom.abs_diff(self.top)
     }
 }
 
@@ -147,17 +219,17 @@ impl EmfObjectTable {
 
 /// The objects currently selected into the playback device context.
 ///
-/// Objects of variable length are shared with the object table: a file
-/// can select them any number of times, and copying them each time would
-/// multiply their size by the number of records.
+/// Large objects are shared with the object table: a file can select
+/// them, or save them along with the device context, any number of times,
+/// and copying them each time would multiply their size by the number of
+/// records.
 #[derive(Clone, Debug)]
 pub struct SelectedObject {
     pub dib: Option<Arc<wmf_core::parser::DeviceIndependentBitmap>>,
     pub brush: crate::parser::LogBrushEx,
     // pub color_space: Option<wmf_core::parser::LogColorSpace>,
     // pub color_space_w: Option<wmf_core::parser::LogColorSpaceW>,
-    pub font: Option<crate::parser::LogFont>,
-    pub font_ex_dv: Option<crate::parser::LogFontExDv>,
+    pub font: Arc<crate::parser::LogFont>,
     pub palette: Option<Arc<crate::parser::LogPalette>>,
     pub pen: Arc<crate::parser::LogPenEx>,
 }
@@ -169,8 +241,7 @@ impl Default for SelectedObject {
             brush: crate::parser::LogBrushEx::black_brush(),
             // color_space: None,
             // color_space_w: None,
-            font: None,
-            font_ex_dv: None,
+            font: Arc::new(system_font()),
             palette: None,
             pen: Arc::new(crate::parser::LogPenEx::black_pen()),
         }
@@ -183,8 +254,7 @@ pub enum GraphicsObject {
     LogBrushEx(crate::parser::LogBrushEx),
     // LogColorSpace(wmf_core::parser::LogColorSpace),
     // LogColorSpaceW(wmf_core::parser::LogColorSpaceW),
-    LogFont(crate::parser::LogFont),
-    LogFontExDv(crate::parser::LogFontExDv),
+    LogFont(Arc<crate::parser::LogFont>),
     LogPalette(Arc<crate::parser::LogPalette>),
     LogPenEx(Arc<crate::parser::LogPenEx>),
     ReferenceSelf,
@@ -248,7 +318,7 @@ impl GraphicsObject {
                 Self::LogPenEx(Arc::new(crate::parser::LogPenEx::null_pen()))
             }
             StockObject::OEM_FIXED_FONT => {
-                Self::LogFont(crate::parser::LogFont {
+                Self::LogFont(Arc::new(crate::parser::LogFont {
                     height: 0,
                     width: 0,
                     escapement: 0,
@@ -267,10 +337,10 @@ impl GraphicsObject {
                         pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
                     },
                     facename: "none".to_owned(),
-                })
+                }))
             }
             StockObject::ANSI_FIXED_FONT => {
-                Self::LogFont(crate::parser::LogFont {
+                Self::LogFont(Arc::new(crate::parser::LogFont {
                     height: 0,
                     width: 0,
                     escapement: 0,
@@ -289,10 +359,10 @@ impl GraphicsObject {
                         pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
                     },
                     facename: "none".to_owned(),
-                })
+                }))
             }
             StockObject::ANSI_VAR_FONT => {
-                Self::LogFont(crate::parser::LogFont {
+                Self::LogFont(Arc::new(crate::parser::LogFont {
                     height: 0,
                     width: 0,
                     escapement: 0,
@@ -311,31 +381,12 @@ impl GraphicsObject {
                         pitch: wmf_core::parser::PitchFont::VARIABLE_PITCH,
                     },
                     facename: "none".to_owned(),
-                })
+                }))
             }
             StockObject::DEFAULT_GUI_FONT
             | StockObject::SYSTEM_FONT
             | StockObject::DEVICE_DEFAULT_FONT => {
-                Self::LogFont(crate::parser::LogFont {
-                    height: 0,
-                    width: 0,
-                    escapement: 0,
-                    orientation: 0,
-                    weight: 400,
-                    italic: false,
-                    underline: false,
-                    strike_out: false,
-                    charset: wmf_core::parser::CharacterSet::ANSI_CHARSET,
-                    out_precision:
-                        wmf_core::parser::OutPrecision::OUT_DEFAULT_PRECIS,
-                    clip_precision: BTreeSet::new(),
-                    quality: wmf_core::parser::FontQuality::DEFAULT_QUALITY,
-                    pitch_and_family: wmf_core::parser::PitchAndFamily {
-                        family: wmf_core::parser::FamilyFont::FF_DONTCARE,
-                        pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
-                    },
-                    facename: "Tahoma".to_owned(),
-                })
+                Self::LogFont(Arc::new(system_font()))
             }
             StockObject::DEFAULT_PALETTE => {
                 Self::LogPalette(Arc::new(crate::parser::LogPalette {
@@ -345,7 +396,7 @@ impl GraphicsObject {
                 }))
             }
             StockObject::SYSTEM_FIXED_FONT => {
-                Self::LogFont(crate::parser::LogFont {
+                Self::LogFont(Arc::new(crate::parser::LogFont {
                     height: 0,
                     width: 0,
                     escapement: 0,
@@ -364,7 +415,7 @@ impl GraphicsObject {
                         pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
                     },
                     facename: "serif".to_owned(),
-                })
+                }))
             }
             StockObject::DC_BRUSH => {
                 Self::LogBrushEx(selected_object.brush.clone())
@@ -373,6 +424,29 @@ impl GraphicsObject {
                 Self::LogPenEx(Arc::clone(&selected_object.pen))
             }
         }
+    }
+}
+
+/// The font that draws text until a file selects another one.
+fn system_font() -> crate::parser::LogFont {
+    crate::parser::LogFont {
+        height: 0,
+        width: 0,
+        escapement: 0,
+        orientation: 0,
+        weight: 400,
+        italic: false,
+        underline: false,
+        strike_out: false,
+        charset: wmf_core::parser::CharacterSet::ANSI_CHARSET,
+        out_precision: wmf_core::parser::OutPrecision::OUT_DEFAULT_PRECIS,
+        clip_precision: BTreeSet::new(),
+        quality: wmf_core::parser::FontQuality::DEFAULT_QUALITY,
+        pitch_and_family: wmf_core::parser::PitchAndFamily {
+            family: wmf_core::parser::FamilyFont::FF_DONTCARE,
+            pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
+        },
+        facename: "Tahoma".to_owned(),
     }
 }
 

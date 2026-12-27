@@ -47,8 +47,30 @@ impl XForm {
         Ok((Self { m11, m12, m21, m22, dx, dy }, consumed_bytes))
     }
 
+    /// Returns the factor by which the transform changes lengths. A
+    /// transform that mirrors has a negative determinant, which does not
+    /// affect lengths.
     pub fn calc_scale(&self) -> f32 {
-        (self.m11 * self.m22 - self.m12 * self.m21).sqrt()
+        (self.m11 * self.m22 - self.m12 * self.m21).abs().sqrt()
+    }
+
+    /// Whether horizontal and vertical lines stay horizontal or vertical,
+    /// so that the image of a rectangle is a rectangle as well.
+    pub(crate) fn is_axis_aligned(&self) -> bool {
+        (self.m12 == 0.0 && self.m21 == 0.0)
+            || (self.m11 == 0.0 && self.m22 == 0.0)
+    }
+
+    /// Returns the transform that applies `self` first and `next` second.
+    pub(crate) fn then(&self, next: &Self) -> Self {
+        Self {
+            m11: self.m11 * next.m11 + self.m12 * next.m21,
+            m12: self.m11 * next.m12 + self.m12 * next.m22,
+            m21: self.m21 * next.m11 + self.m22 * next.m21,
+            m22: self.m21 * next.m12 + self.m22 * next.m22,
+            dx: self.dx * next.m11 + self.dy * next.m21 + next.dx,
+            dy: self.dx * next.m12 + self.dy * next.m22 + next.dy,
+        }
     }
 }
 
