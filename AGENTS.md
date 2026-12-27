@@ -13,6 +13,7 @@ emf-rs/
   cli/                # emf-cli: CLI tool (example usage of emf-core)
   wasm/               # emf-wasm: WASM bindings (no_std, wasm-bindgen)
   docker/             # Development Docker environment
+  scripts/compare/    # Output comparison between two versions of emf-cli
 ```
 
 ### emf-core (Main Library)
@@ -190,13 +191,14 @@ Converts parsed records into an output format.
 
 - Rust stable (pinned via `rust-toolchain.toml`)
 - Rust nightly (for rustfmt and cargo-udeps)
-- Docker (for spell-check)
+- Docker (for spell-check and output comparison)
 
 ### Optional Tools
 
 - `cargo-machete`, `cargo-udeps` (unused dependency detection)
 - `wasm-pack` (WASM build)
-- pnpm (running WASM demo)
+- Node.js 26 LTS (output comparison)
+- pnpm (running WASM demo, checking the comparison scripts)
 
 Bulk install of tools:
 
@@ -214,12 +216,14 @@ make install-tools
 | `make test` | `cargo test --workspace --all-targets` |
 | `make fmt` | `cargo +nightly fmt --all` |
 | `make lint` | `cargo clippy --workspace --all-targets --all-features -- --no-deps -D warnings` |
+| `make test-scripts` | Type-check and unit-test the comparison scripts |
 | `make udeps` | `cargo machete` && `cargo +nightly udeps --all-targets` |
 | `make spell-check` | Run cSpell via Docker |
-| `make ci-suite` | Run all of the above: `spell-check fix fmt lint udeps wasm wasm-minimal test` |
+| `make ci-suite` | Run `spell-check fix fmt lint doc-check udeps wasm wasm-minimal test test-scripts` |
 | `make wasm` | `wasm-pack build --out-dir dist --release --target web` (default features) |
 | `make wasm-minimal` | Same as `make wasm` but with `--no-default-features --features console_error_panic_hook`; output goes to `wasm/dist-minimal/`. Drops `tracing-wasm` for a smaller bundle. |
 | `make serve` | Start WASM demo at `localhost:8080` |
+| `make compare samples="<dir>..."` | Convert real EMF files with `master` and the working tree and report how the SVGs differ (see `scripts/compare/README.md`) |
 
 ### CI (GitHub Actions)
 
@@ -258,6 +262,7 @@ make install-tools
   synthesized EMF/WMF binaries (rendering, broken input, WMF
   fallback), and `emf_plus_parser/` parses a synthetic EMF+ stream
   through the public API.
+- Run `make compare` for every change that can affect the SVG output.
 - Run tests: `make test` (which also runs doctests;
   `cargo test --all-targets` alone does not).
 
