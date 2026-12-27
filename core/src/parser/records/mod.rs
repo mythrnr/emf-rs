@@ -25,7 +25,7 @@ pub use self::{
 /// per-point size (`sizeof(PointS) = 4`). At 16 Mi points the bound is
 /// far above any realistic figure (a 50,000-vertex map outline is
 /// typical even for atlases) yet still rejects crafted inputs that
-/// would push `Vec::with_capacity` into hundreds of megabytes.
+/// would drive the read loops into hundreds of megabytes.
 pub(crate) const MAX_TOTAL_POINTS: u32 = 16 * 1024 * 1024;
 
 /// Guards a record's reported total point count against
@@ -63,6 +63,19 @@ pub(crate) fn check_polygon_point_count_sum(
         })?;
     }
     crate::parser::ParseError::expect_le("polygon_point_count sum", sum, count)
+}
+
+/// Creates the vector for `count` elements that are about to be read.
+///
+/// `count` comes from the file, and an element can take far more memory
+/// than its encoded form, so the capacity reserved up front is limited
+/// to `MAX_UNVERIFIED_ALLOCATION` bytes. A longer array grows as its
+/// elements are pushed, which requires the file to contain them.
+pub(crate) fn bounded_vec<T>(count: usize) -> crate::imports::Vec<T> {
+    let max_elements = crate::parser::MAX_UNVERIFIED_ALLOCATION
+        / core::mem::size_of::<T>().max(1);
+
+    crate::imports::Vec::with_capacity(count.min(max_elements))
 }
 
 /// Read a fixed-width little-endian integer field, advance the `tracker`
@@ -173,6 +186,51 @@ where
     Ok(())
 }
 
+/// Reads the DIB that a record locates by offsets from its start: the
+/// BmiSrc header at `off_bmi` and `cb_bits` bytes of BitsSrc at
+/// `off_bits`, each of which can follow undefined space.
+pub(crate) fn read_dib<R: crate::Read>(
+    buf: &mut R,
+    size: &mut crate::parser::Size,
+    off_bmi: u32,
+    off_bits: u32,
+    cb_bits: u32,
+) -> Result<
+    (wmf_core::parser::BitmapInfoHeader, crate::imports::Vec<u8>),
+    crate::parser::ParseError,
+> {
+    let undef_space_bmi = size.checked_offset(off_bmi)?;
+    discard_bytes_field(buf, size, undef_space_bmi)?;
+    let bmi_src =
+        read_with(buf, size, wmf_core::parser::BitmapInfoHeader::parse)?;
+
+    let undef_space_bits = size.checked_offset(off_bits)?;
+    discard_bytes_field(buf, size, undef_space_bits)?;
+    let bits_src = read_bytes_field(buf, size, cb_bits as usize)?;
+
+    Ok((bmi_src, bits_src))
+}
+
+/// Reads cbName, cbData and the Data field, which holds the name of a
+/// color profile and its content back to back.
+///
+/// The sum of the two lengths saturates because it can exceed a 32-bit
+/// `usize`.
+pub(crate) fn read_color_profile<R: crate::Read>(
+    buf: &mut R,
+    size: &mut crate::parser::Size,
+) -> Result<(u32, u32, crate::imports::Vec<u8>), crate::parser::ParseError> {
+    let cb_name: u32 = read_field(buf, size)?;
+    let cb_data: u32 = read_field(buf, size)?;
+    let data = read_bytes_field(
+        buf,
+        size,
+        (cb_name as usize).saturating_add(cb_data as usize),
+    )?;
+
+    Ok((cb_name, cb_data, data))
+}
+
 fn consume_remaining_bytes<R: crate::Read>(
     buf: &mut R,
     remaining_bytes: usize,
@@ -221,6 +279,171 @@ mod tests {
         let err = check_total_points(MAX_TOTAL_POINTS + 1).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("total point count"), "msg = {msg}");
+    }
+
+    #[test]
+    fn bounded_vec_limits_the_reserved_bytes() {
+        const LIMIT: usize = crate::parser::MAX_UNVERIFIED_ALLOCATION;
+
+        assert_eq!(bounded_vec::<u32>(0).capacity(), 0);
+        assert_eq!(bounded_vec::<u32>(3).capacity(), 3);
+        assert_eq!(bounded_vec::<u32>(LIMIT).capacity(), LIMIT / 4);
+        assert_eq!(bounded_vec::<[u8; 96]>(usize::MAX).capacity(), LIMIT / 96);
+    }
+
+    /// Encodes the fields that follow Type and Size.
+    fn payload(fields: &[u32]) -> crate::imports::Vec<u8> {
+        fields.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// The `Size` that a record parser receives for `payload`, with the
+    /// Type and Size fields already consumed.
+    fn record_size(payload: &[u8]) -> crate::parser::Size {
+        let mut size = crate::parser::Size::from(
+            u32::try_from(8 + payload.len()).unwrap(),
+        );
+        size.consume(8);
+        size
+    }
+
+    #[test]
+    fn color_profile_records_read_the_name_and_the_profile() {
+        // cbName = 2 and cbData = 3, followed by 3 bytes of padding.
+        let tail = [1, 2, 3, 4, 5, 0, 0, 0];
+
+        let mut body = payload(&[0, 2, 3]);
+        body.extend_from_slice(&tail);
+        let mut reader = body.as_slice();
+        let record = EMR_SETICMPROFILEA::parse(
+            &mut reader,
+            crate::parser::RecordType::EMR_SETICMPROFILEA,
+            record_size(&body),
+        )
+        .unwrap();
+        assert_eq!((record.cb_name, record.cb_data), (2, 3));
+        assert_eq!(record.data, [1, 2, 3, 4, 5]);
+        assert!(reader.is_empty());
+
+        let mut reader = body.as_slice();
+        let record = EMR_SETICMPROFILEW::parse(
+            &mut reader,
+            crate::parser::RecordType::EMR_SETICMPROFILEW,
+            record_size(&body),
+        )
+        .unwrap();
+        assert_eq!((record.cb_name, record.cb_data), (2, 3));
+        assert_eq!(record.data, [1, 2, 3, 4, 5]);
+        assert!(reader.is_empty());
+
+        let mut body = payload(&[1, 0, 2, 3]);
+        body.extend_from_slice(&tail);
+        let mut reader = body.as_slice();
+        let record = EMR_COLORMATCHTOTARGETW::parse(
+            &mut reader,
+            crate::parser::RecordType::EMR_COLORMATCHTOTARGETW,
+            record_size(&body),
+        )
+        .unwrap();
+        assert_eq!((record.cb_name, record.cb_data), (2, 3));
+        assert_eq!(record.data, [1, 2, 3, 4, 5]);
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn dib_records_skip_the_undefined_space_before_each_part() {
+        use crate::parser::ParseError;
+
+        type Dib = Option<(usize, crate::imports::Vec<u8>)>;
+        type Parser = fn([u32; 3]) -> Result<Dib, ParseError>;
+
+        // Appends a gap of 4 bytes, a 40-byte BitmapInfoHeader (7 x 1
+        // pixels, 1 bit each), another gap of 4 bytes, 3 bytes of
+        // BitsSrc and 1 byte of padding.
+        fn append_dib(body: &mut crate::imports::Vec<u8>) {
+            body.extend_from_slice(&[0xEE; 4]);
+            body.extend(payload(&[40, 7, 1, 1 | (1 << 16), 0, 0, 0, 0, 0, 0]));
+            body.extend_from_slice(&[0xEE; 4]);
+            body.extend_from_slice(&[1, 2, 3, 0]);
+        }
+
+        fn mono_brush(offsets: [u32; 3]) -> Result<Dib, ParseError> {
+            let [off_bmi, cb_bmi, off_bits] = offsets;
+            let mut body = payload(&[1, 0, off_bmi, cb_bmi, off_bits, 3]);
+            append_dib(&mut body);
+            let mut reader = body.as_slice();
+            let record = EMR_CREATEMONOBRUSH::parse(
+                &mut reader,
+                crate::parser::RecordType::EMR_CREATEMONOBRUSH,
+                record_size(&body),
+            )?;
+            assert!(reader.is_empty());
+
+            Ok(Some((record.bmi_src.width(), record.bits_src)))
+        }
+
+        fn pattern_brush(offsets: [u32; 3]) -> Result<Dib, ParseError> {
+            let [off_bmi, cb_bmi, off_bits] = offsets;
+            let mut body = payload(&[1, 0, off_bmi, cb_bmi, off_bits, 3]);
+            append_dib(&mut body);
+            let mut reader = body.as_slice();
+            let record = EMR_CREATEDIBPATTERNBRUSHPT::parse(
+                &mut reader,
+                crate::parser::RecordType::EMR_CREATEDIBPATTERNBRUSHPT,
+                record_size(&body),
+            )?;
+            assert!(reader.is_empty());
+
+            Ok(Some((record.bmi_src.width(), record.bits_src)))
+        }
+
+        fn pen(offsets: [u32; 3]) -> Result<Dib, ParseError> {
+            let [off_bmi, cb_bmi, off_bits] = offsets;
+            let mut body = payload(&[
+                1, off_bmi, cb_bmi, off_bits, 3, // up to cbBits
+                0, 1, 0, 0, 0, 0, // LogPenEx without style entries
+            ]);
+            append_dib(&mut body);
+            let mut reader = body.as_slice();
+            let record = EMR_EXTCREATEPEN::parse(
+                &mut reader,
+                crate::parser::RecordType::EMR_EXTCREATEPEN,
+                record_size(&body),
+            )?;
+            assert!(reader.is_empty());
+
+            Ok(record.bmi_src.map(|v| v.width()).zip(record.bits_src))
+        }
+
+        let dib = || Some((7, vec![1, 2, 3]));
+        // (parser, [offBmi, cbBmi, offBits], expected or None for an error)
+        let cases: [(&str, Parser, [u32; 3], Option<Dib>); 11] = [
+            ("mono brush", mono_brush, [36, 40, 80], Some(dib())),
+            ("mono brush, early BmiSrc", mono_brush, [31, 40, 80], None),
+            ("mono brush, early BitsSrc", mono_brush, [36, 40, 75], None),
+            ("pattern brush", pattern_brush, [36, 40, 80], Some(dib())),
+            ("pattern brush, early BmiSrc", pattern_brush, [31, 40, 80], None),
+            ("pattern brush, early BitsSrc", pattern_brush, [36, 40, 75], None),
+            ("pen", pen, [56, 40, 100], Some(dib())),
+            ("pen, early BmiSrc", pen, [51, 40, 100], None),
+            ("pen, early BitsSrc", pen, [56, 40, 95], None),
+            ("pen without offBmi", pen, [0, 40, 100], Some(None)),
+            ("pen without cbBmi", pen, [56, 0, 100], Some(None)),
+        ];
+
+        for (desc, parse, offsets, expected) in cases {
+            match (parse(offsets), expected) {
+                (Ok(dib), Some(expected)) => {
+                    assert_eq!(dib, expected, "{desc}");
+                }
+                // Undefined bytes would fail to parse as well, so make
+                // sure that it is the offset that is rejected.
+                (Err(err), None) => assert!(
+                    err.to_string().contains("is less than consumed bytes"),
+                    "{desc}: {err}",
+                ),
+                (result, _) => panic!("{desc}: unexpected {result:?}"),
+            }
+        }
     }
 
     #[test]

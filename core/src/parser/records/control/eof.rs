@@ -42,8 +42,8 @@ impl EMR_EOF {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, consume_remaining_bytes, discard_bytes_field,
-            read_field, read_with,
+            bounded_vec, check_total_points, consume_remaining_bytes,
+            discard_bytes_field, read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -56,7 +56,7 @@ impl EMR_EOF {
         let off_pal_entries: u32 = read_field(buf, &mut size)?;
 
         // `n_pal_entries` is unbounded in the spec; cap it before
-        // driving `Vec::with_capacity`.
+        // driving the read loop.
         check_total_points(n_pal_entries)?;
 
         let palette_buffer = if off_pal_entries > 0 {
@@ -64,7 +64,7 @@ impl EMR_EOF {
             discard_bytes_field(buf, &mut size, undef_offset)?;
 
             let palette_buffer = {
-                let mut entries = Vec::with_capacity(n_pal_entries as usize);
+                let mut entries = bounded_vec(n_pal_entries as usize);
 
                 for _ in 0..n_pal_entries {
                     entries.push(read_with(
@@ -77,7 +77,15 @@ impl EMR_EOF {
                 entries
             };
 
-            let trailing = size.remaining_bytes() - 4;
+            // SizeLast occupies the last 4 bytes of the record.
+            let trailing =
+                size.remaining_bytes().checked_sub(4).ok_or_else(|| {
+                    crate::parser::ParseError::UnexpectedPattern {
+                        cause: "EMR_EOF has no room for SizeLast after the \
+                                palette"
+                            .into(),
+                    }
+                })?;
             discard_bytes_field(buf, &mut size, trailing)?;
 
             palette_buffer
@@ -118,5 +126,38 @@ impl EMR_EOF {
             palette_buffer,
             size_last,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_last_is_read_from_the_end_of_the_record() {
+        let mut data = vec![];
+        for value in [
+            1_u32,       // nPalEntries
+            16,          // offPalEntries
+            0x0011_2233, // one LogPaletteEntry
+            0xEEEE_EEEE, // undefined space
+            28,          // SizeLast
+        ] {
+            data.extend(value.to_le_bytes());
+        }
+
+        let mut size = crate::parser::Size::from(28);
+        size.consume(8);
+        let mut reader = data.as_slice();
+        let record = EMR_EOF::parse(
+            &mut reader,
+            crate::parser::RecordType::EMR_EOF,
+            size,
+        )
+        .unwrap();
+
+        assert_eq!(record.palette_buffer.len(), 1);
+        assert_eq!(record.size_last, 28);
+        assert!(reader.is_empty());
     }
 }

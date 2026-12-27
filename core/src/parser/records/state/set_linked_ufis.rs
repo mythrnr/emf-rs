@@ -33,8 +33,8 @@ impl EMR_SETLINKEDUFIS {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, consume_remaining_bytes, read_array_field,
-            read_field, read_with,
+            bounded_vec, check_total_points, consume_remaining_bytes,
+            read_array_field, read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -47,11 +47,11 @@ impl EMR_SETLINKEDUFIS {
 
         // `u_num_linked_ufi` is unbounded in the spec; cap it at the
         // same 16 Mi ceiling used for polygon points before it drives
-        // `Vec::with_capacity`.
+        // the read loop.
         check_total_points(u_num_linked_ufi)?;
 
         let ufis = {
-            let mut entries = Vec::with_capacity(u_num_linked_ufi as usize);
+            let mut entries = bounded_vec(u_num_linked_ufi as usize);
 
             for _ in 0..u_num_linked_ufi {
                 entries.push(read_with(

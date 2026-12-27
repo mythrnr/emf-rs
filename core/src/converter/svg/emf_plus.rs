@@ -1,5 +1,9 @@
 use crate::{
-    converter::{PlayError, emf_plus::bitmap::DecodedBitmap},
+    converter::{
+        PlayError,
+        emf_plus::bitmap::DecodedBitmap,
+        svg::{document::Document, node::Node},
+    },
     imports::*,
     parser::emf_plus::{
         EmfPlusDrawImage, UnitType,
@@ -7,13 +11,13 @@ use crate::{
     },
 };
 
-/// The data an SVG image element needs for one DrawImage record,
-/// borrowing the encoded image from the stored bitmap.
+/// The data needed to place an image for one DrawImage record.
 #[derive(Clone, Debug)]
-pub(super) struct DrawImage<'a> {
-    pub href: &'a str,
-    pub image_width: i32,
-    pub image_height: i32,
+pub(crate) struct DrawImage {
+    /// The image, or a `use` element that refers to it when the document
+    /// already contains it. The caller has to insert it: later draws of
+    /// the same bitmap refer to it.
+    pub image: Node,
     pub source: EmfPlusRectF,
     pub destination: EmfPlusRectF,
 }
@@ -25,9 +29,9 @@ pub(super) struct DrawImage<'a> {
 /// a DrawImage record in a later comment. Framing and record parsing are
 /// handled by [`EmfPlusDispatcher`](crate::converter::EmfPlusDispatcher)
 /// and bitmap decoding by [`DecodedBitmap`]; this layer only turns the
-/// decoded bitmaps and draws into the data an SVG image element needs.
+/// decoded bitmaps and draws into the nodes an SVG document needs.
 #[derive(Clone, Debug, Default)]
-pub(super) struct State {
+pub(crate) struct State {
     images: BTreeMap<u8, StoredBitmap>,
     // In an EMF+ Dual metafile the same graphics are also described by
     // EMF records, which the EMF playback path renders; drawing the EMF+
@@ -65,7 +69,7 @@ impl State {
             self.images.insert(object_id, StoredBitmap {
                 width: decoded.width,
                 height: decoded.height,
-                href: decoded.bmp.as_data_url(),
+                image: StoredImage::Pending { href: decoded.bmp.as_data_url() },
             });
         } else {
             self.images.remove(&object_id);
@@ -78,14 +82,15 @@ impl State {
     /// when the image is unknown, its unit is unsupported, or EMF+
     /// drawing is suppressed for a Dual metafile.
     pub fn resolve_draw_image(
-        &self,
+        &mut self,
         record: &EmfPlusDrawImage,
-    ) -> Option<DrawImage<'_>> {
+        document: &mut Document,
+    ) -> Option<DrawImage> {
         if self.dual {
             return None;
         }
 
-        let bitmap = self.images.get(&record.object_id)?;
+        let bitmap = self.images.get_mut(&record.object_id)?;
 
         if record.src_unit != UnitType::UnitTypePixel {
             info!(
@@ -97,29 +102,70 @@ impl State {
         }
 
         Some(DrawImage {
-            href: &bitmap.href,
-            image_width: bitmap.width,
-            image_height: bitmap.height,
+            image: bitmap.draw(document),
             source: record.src_rect,
             destination: record.rect_data.as_rect_f(),
         })
     }
 }
 
-/// A stored bitmap, already encoded as the data URL an SVG image
-/// element consumes.
+/// A stored bitmap that DrawImage records can refer to.
 #[derive(Clone, Debug)]
 struct StoredBitmap {
     width: i32,
     height: i32,
-    href: String,
+    image: StoredImage,
+}
+
+impl StoredBitmap {
+    /// Returns the node that draws the bitmap in `document`.
+    ///
+    /// The first draw contains the image itself instead of a reference
+    /// into `defs`: sanitizers such as DOMPurify drop `use` elements by
+    /// default, and most metafiles draw a bitmap only once.
+    fn draw(&mut self, document: &mut Document) -> Node {
+        let id = match &mut self.image {
+            StoredImage::Drawn { id } => id.clone(),
+            StoredImage::Pending { href } => {
+                let (id, image) = document.identify(
+                    Node::new("image")
+                        .set("x", "0")
+                        .set("y", "0")
+                        .set("width", self.width)
+                        .set("height", self.height)
+                        .set("href", core::mem::take(href)),
+                );
+                self.image = StoredImage::Drawn { id: id.clone() };
+
+                if let Some(image) = image {
+                    return image;
+                }
+
+                id
+            }
+        };
+
+        Node::new("use").set("href", format!("#{id}"))
+    }
+}
+
+/// A small DrawImage record can draw a large bitmap any number of times,
+/// so the document contains the image once and every draw refers to it.
+#[derive(Clone, Debug)]
+enum StoredImage {
+    /// Contained in the document under this id.
+    Drawn { id: String },
+    /// Not drawn yet: the data URL an SVG image element consumes.
+    Pending { href: String },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        converter::emf_plus::bitmap::test_support::bitmap_object,
+        converter::emf_plus::bitmap::test_support::{
+            bitmap_object, bitmap_object_with,
+        },
         parser::emf_plus::{PixelFormat, RecordType, objects::EmfPlusRectData},
     };
 
@@ -155,7 +201,11 @@ mod tests {
         let bitmap = state.images.get(&3).unwrap();
 
         assert_eq!((bitmap.width, bitmap.height), (2, 1));
-        assert!(bitmap.href.starts_with("data:image/bmp;base64,"));
+        assert!(matches!(
+            &bitmap.image,
+            StoredImage::Pending { href }
+                if href.starts_with("data:image/bmp;base64,"),
+        ));
     }
 
     #[test]
@@ -190,11 +240,23 @@ mod tests {
             .unwrap();
 
         let draw = state
-            .resolve_draw_image(&draw_image_record(3, UnitType::UnitTypePixel))
+            .resolve_draw_image(
+                &draw_image_record(3, UnitType::UnitTypePixel),
+                &mut Document::default(),
+            )
             .unwrap();
 
-        assert_eq!((draw.image_width, draw.image_height), (2, 1));
-        assert!(draw.href.starts_with("data:image/bmp;base64,"));
+        let image = draw.image.to_string();
+        assert!(
+            image.starts_with(
+                r#"<image height="1" href="data:image/bmp;base64,Qk"#
+            ),
+            "{image}",
+        );
+        assert!(
+            image.ends_with(r#" width="2" x="0" y="0"></image>"#),
+            "{image}"
+        );
         assert_eq!(draw.source, EmfPlusRectF {
             x: 1.0,
             y: 2.0,
@@ -210,6 +272,72 @@ mod tests {
     }
 
     #[test]
+    fn contains_each_distinct_bitmap_once() {
+        let mut state = State::default();
+        let mut document = Document::default();
+        let mut draw = |pixels: Option<&[u8; 8]>| {
+            if let Some(pixels) = pixels {
+                let object = bitmap_object_with(
+                    PixelFormat::PixelFormat32bppARGB,
+                    2,
+                    1,
+                    8,
+                    pixels,
+                );
+                state.store_object(3, object).unwrap();
+            }
+
+            state
+                .resolve_draw_image(
+                    &draw_image_record(3, UnitType::UnitTypePixel),
+                    &mut document,
+                )
+                .unwrap()
+                .image
+                .to_string()
+        };
+
+        let first = draw(Some(&[1; 8]));
+        assert!(first.starts_with("<image "), "{first}");
+
+        let repeated = draw(None);
+        let id = repeated
+            .strip_prefix(r##"<use href="#"##)
+            .and_then(|rest| rest.strip_suffix(r#""></use>"#))
+            .expect("the second draw must refer to the first one");
+        assert!(first.contains(&format!(r#"id="{id}""#)), "{first}");
+
+        assert_eq!(draw(Some(&[1; 8])), repeated, "replaced by an equal one");
+
+        let other = draw(Some(&[2; 8]));
+        assert!(other.starts_with("<image "), "{other}");
+        assert!(!other.contains(id), "replaced by another one: {other}");
+    }
+
+    #[test]
+    fn a_skipped_draw_does_not_count_as_the_first_one() {
+        let mut state = State::default();
+        let mut document = Document::default();
+        let supported = draw_image_record(3, UnitType::UnitTypePixel);
+        let unsupported = draw_image_record(3, UnitType::UnitTypeWorld);
+        state
+            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
+            .unwrap();
+
+        assert!(
+            state.resolve_draw_image(&unsupported, &mut document).is_none()
+        );
+        state.set_dual(true);
+        assert!(state.resolve_draw_image(&supported, &mut document).is_none());
+        state.set_dual(false);
+
+        // A reference would point to an image that was never inserted.
+        let draw = state.resolve_draw_image(&supported, &mut document).unwrap();
+        let image = draw.image.to_string();
+        assert!(image.starts_with("<image "), "{image}");
+    }
+
+    #[test]
     fn suppresses_draws_for_dual_metafiles() {
         let mut state = State::default();
         state
@@ -219,24 +347,24 @@ mod tests {
 
         assert!(
             state
-                .resolve_draw_image(&draw_image_record(
-                    3,
-                    UnitType::UnitTypePixel,
-                ))
+                .resolve_draw_image(
+                    &draw_image_record(3, UnitType::UnitTypePixel),
+                    &mut Document::default(),
+                )
                 .is_none()
         );
     }
 
     #[test]
     fn skips_draws_for_unknown_object_ids() {
-        let state = State::default();
+        let mut state = State::default();
 
         assert!(
             state
-                .resolve_draw_image(&draw_image_record(
-                    3,
-                    UnitType::UnitTypePixel,
-                ))
+                .resolve_draw_image(
+                    &draw_image_record(3, UnitType::UnitTypePixel),
+                    &mut Document::default(),
+                )
                 .is_none()
         );
     }
@@ -250,10 +378,10 @@ mod tests {
 
         assert!(
             state
-                .resolve_draw_image(&draw_image_record(
-                    3,
-                    UnitType::UnitTypeWorld,
-                ))
+                .resolve_draw_image(
+                    &draw_image_record(3, UnitType::UnitTypeWorld),
+                    &mut Document::default(),
+                )
                 .is_none()
         );
     }

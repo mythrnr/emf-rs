@@ -78,8 +78,11 @@ impl EmrText {
         offset: usize,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, read_bytes_field, read_field, read_with,
+            bounded_vec, check_total_points, discard_bytes_field,
+            read_bytes_field, read_field, read_with,
         };
+
+        const RECTANGLE_AND_OFF_DX_BYTES: usize = 16 + 4;
 
         let mut consumed_bytes: usize = 0;
         let reference = read_with(
@@ -90,9 +93,8 @@ impl EmrText {
         let chars: u32 = read_field(buf, &mut consumed_bytes)?;
 
         // `chars` is unbounded in the spec; cap it at 16 Mi before
-        // it drives `read_bytes_field`'s `Vec::with_capacity(chars *
-        // 2)` (UTF-16 path) and the dx_buffer pre-allocation below
-        // (`length = chars * {1, 2}`).
+        // it drives the string read (`chars * 2` bytes for UTF-16)
+        // and the dx_buffer read loop (`length = chars * {1, 2}`).
         check_total_points(chars)?;
 
         let off_string: u32 = read_field(buf, &mut consumed_bytes)?;
@@ -101,8 +103,12 @@ impl EmrText {
             read_field(buf, &mut consumed_bytes)?,
         );
 
-        let rectangle = if (off_string as usize - offset) - consumed_bytes >= 20
-        {
+        // Rectangle is read when the space ahead of the string holds it
+        // together with offDx. ETO_NO_RECT is not consulted, so a record
+        // that sets it and has as much undefined space is misread.
+        let space_before_string =
+            crate::parser::checked_gap(off_string, offset + consumed_bytes)?;
+        let rectangle = if space_before_string >= RECTANGLE_AND_OFF_DX_BYTES {
             Some(read_with(
                 buf,
                 &mut consumed_bytes,
@@ -114,9 +120,8 @@ impl EmrText {
         let off_dx: u32 = read_field(buf, &mut consumed_bytes)?;
 
         let undefined_space1_len =
-            (off_string as usize - offset) - consumed_bytes;
-        let _undefined_space1 =
-            read_bytes_field(buf, &mut consumed_bytes, undefined_space1_len)?;
+            crate::parser::checked_gap(off_string, offset + consumed_bytes)?;
+        discard_bytes_field(buf, &mut consumed_bytes, undefined_space1_len)?;
 
         let string_buffer = match record_type {
             crate::parser::RecordType::EMR_EXTTEXTOUTA
@@ -160,9 +165,9 @@ impl EmrText {
             }
         };
 
-        let undefined_space2_len = (off_dx as usize - offset) - consumed_bytes;
-        let _undefined_space2 =
-            read_bytes_field(buf, &mut consumed_bytes, undefined_space2_len)?;
+        let undefined_space2_len =
+            crate::parser::checked_gap(off_dx, offset + consumed_bytes)?;
+        discard_bytes_field(buf, &mut consumed_bytes, undefined_space2_len)?;
 
         let dx_buffer = {
             // Compute in usize to avoid the u32-multiplication
@@ -176,7 +181,7 @@ impl EmrText {
                     1
                 };
 
-            let mut values: Vec<u32> = Vec::with_capacity(length);
+            let mut values: Vec<u32> = bounded_vec(length);
 
             for _ in 0..length {
                 values.push(read_field(buf, &mut consumed_bytes)?);
@@ -198,5 +203,65 @@ impl EmrText {
             },
             consumed_bytes,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Position of the object in EMR_EXTTEXTOUTA / EMR_EXTTEXTOUTW.
+    const OBJECT_OFFSET: usize = 36;
+    const OFF_DX: u32 = 80;
+
+    /// Encodes the text "Hi" in 8-bit characters. Undefined space is
+    /// filled with 0xEE.
+    fn encode(off_string: u32, rectangle: Option<[u32; 4]>) -> Vec<u8> {
+        let mut data = vec![];
+        // Reference, Chars, offString, Options.
+        for value in [7, 9, 2, off_string, 0]
+            .into_iter()
+            .chain(rectangle.into_iter().flatten())
+            .chain([OFF_DX])
+        {
+            data.extend(value.to_le_bytes());
+        }
+
+        data.resize(off_string as usize - OBJECT_OFFSET, 0xEE);
+        data.extend(b"Hi");
+        data.resize(OFF_DX as usize - OBJECT_OFFSET, 0xEE);
+        data.extend(5_u32.to_le_bytes());
+        data.extend(6_u32.to_le_bytes());
+
+        data
+    }
+
+    #[test]
+    fn parts_are_read_from_their_offsets() {
+        // The space from byte 56 up to the string holds offDx, and also
+        // Rectangle when it has at least 20 bytes.
+        let rectangle = Some([1, 2, 3, 4]);
+        let cases = [(60, None), (75, None), (76, rectangle), (77, rectangle)];
+
+        for (off_string, rectangle) in cases {
+            let data = encode(off_string, rectangle);
+            let (text, consumed_bytes) = EmrText::parse(
+                &mut data.as_slice(),
+                &crate::parser::RecordType::EMR_EXTTEXTOUTA,
+                OBJECT_OFFSET,
+            )
+            .unwrap_or_else(|err| panic!("offString {off_string}: {err}"));
+
+            assert_eq!(
+                text.rectangle.map(|v| {
+                    [v.left, v.top, v.right, v.bottom].map(i32::cast_unsigned)
+                }),
+                rectangle,
+                "offString {off_string}",
+            );
+            assert_eq!(text.string_buffer, "Hi", "offString {off_string}");
+            assert_eq!(text.dx_buffer, [5, 6], "offString {off_string}");
+            assert_eq!(consumed_bytes, 52, "offString {off_string}");
+        }
     }
 }

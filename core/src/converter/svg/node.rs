@@ -10,6 +10,8 @@ pub struct Node {
 #[derive(Clone, Debug)]
 enum NodeType {
     Node(String),
+    /// Markup that is already serialized, written without escaping.
+    Raw(String),
     Text(String),
 }
 
@@ -23,6 +25,15 @@ impl Node {
         }
     }
 
+    /// Wraps markup produced by serializing other nodes.
+    pub fn new_raw(markup: String) -> Self {
+        Self {
+            typ: NodeType::Raw(markup),
+            inner: vec![],
+            attrs: BTreeMap::new(),
+        }
+    }
+
     pub fn new_text(value: impl ToString) -> Self {
         Self {
             typ: NodeType::Text(value.to_string()),
@@ -30,7 +41,10 @@ impl Node {
             attrs: BTreeMap::new(),
         }
     }
+}
 
+#[allow(clippy::needless_pass_by_value)]
+impl Node {
     pub fn add(mut self, node: Node) -> Self {
         if matches!(self.typ, NodeType::Node(_)) {
             self.inner.push(node);
@@ -100,6 +114,7 @@ impl core::fmt::Display for Node {
 
                 write!(f, "</{name}>")
             }
+            NodeType::Raw(markup) => f.write_str(markup),
             NodeType::Text(value) => {
                 write!(f, "{}", Self::escape_text(value))
             }

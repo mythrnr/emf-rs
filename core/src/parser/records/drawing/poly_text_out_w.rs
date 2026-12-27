@@ -52,7 +52,8 @@ impl EMR_POLYTEXTOUTW {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, consume_remaining_bytes, read_field, read_with,
+            bounded_vec, check_total_points, consume_remaining_bytes,
+            read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -69,12 +70,11 @@ impl EMR_POLYTEXTOUTW {
         let c_strings: u32 = read_field(buf, &mut size)?;
 
         // `c_strings` is unbounded in the spec; cap it before driving
-        // `Vec::with_capacity`. Each EmrText carries a heap-allocated
-        // String, so this matters more than for fixed-size point arrays.
+        // the read loop.
         check_total_points(c_strings)?;
 
         let w_emr_text = {
-            let mut entries = Vec::with_capacity(c_strings as usize);
+            let mut entries = bounded_vec(c_strings as usize);
 
             for _ in 0..c_strings {
                 let offset = size.consumed_bytes();

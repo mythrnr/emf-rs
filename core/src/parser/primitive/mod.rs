@@ -162,17 +162,7 @@ impl Size {
         &self,
         offset: u32,
     ) -> Result<usize, crate::parser::ParseError> {
-        let offset = offset as usize;
-
-        offset.checked_sub(self.consumed_bytes).ok_or_else(|| {
-            crate::parser::ParseError::UnexpectedPattern {
-                cause: alloc::format!(
-                    "offset ({offset:#010X}) is less than consumed bytes ({})",
-                    self.consumed_bytes,
-                )
-                .into(),
-            }
-        })
+        checked_gap(offset, self.consumed_bytes)
     }
 
     /// Returns true when `consumed_bytes` has exceeded `byte_count`,
@@ -195,6 +185,27 @@ impl Size {
     pub fn remaining_bytes(&self) -> usize {
         self.byte_count().saturating_sub(self.consumed_bytes)
     }
+}
+
+/// Returns the number of bytes between the current read position and a
+/// field located by `offset`, or a `ParseError` when the offset points
+/// to data that has already been read. Both values are measured from
+/// the start of the record.
+pub(crate) fn checked_gap(
+    offset: u32,
+    position: usize,
+) -> Result<usize, crate::parser::ParseError> {
+    let offset = offset as usize;
+
+    offset.checked_sub(position).ok_or_else(|| {
+        crate::parser::ParseError::UnexpectedPattern {
+            cause: alloc::format!(
+                "offset ({offset:#010X}) is less than consumed bytes \
+                 ({position})",
+            )
+            .into(),
+        }
+    })
 }
 
 #[cfg(test)]

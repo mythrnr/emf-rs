@@ -69,7 +69,7 @@ impl LogPenEx {
         buf: &mut R,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, read_field, read_with,
+            bounded_vec, check_total_points, read_field, read_with,
         };
 
         let mut consumed_bytes: usize = 0;
@@ -84,12 +84,11 @@ impl LogPenEx {
         let num_style_entries: u32 = read_field(buf, &mut consumed_bytes)?;
 
         // `num_style_entries` is unbounded in the spec; cap it before
-        // driving `Vec::with_capacity`.
+        // driving the read loop.
         check_total_points(num_style_entries)?;
 
         let style_entry = {
-            let mut entries: Vec<u32> =
-                Vec::with_capacity(num_style_entries as usize);
+            let mut entries: Vec<u32> = bounded_vec(num_style_entries as usize);
 
             for _ in 0..num_style_entries {
                 entries.push(read_field(buf, &mut consumed_bytes)?);

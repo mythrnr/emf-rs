@@ -41,7 +41,7 @@ impl EMR_POLYPOLYLINE16 {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_polygon_point_count_sum, check_total_points,
+            bounded_vec, check_polygon_point_count_sum, check_total_points,
             consume_remaining_bytes, read_field, read_with,
         };
 
@@ -60,7 +60,7 @@ impl EMR_POLYPOLYLINE16 {
 
         let polyline_point_count = {
             let mut entries: Vec<u32> =
-                Vec::with_capacity(number_of_polylines as usize);
+                bounded_vec(number_of_polylines as usize);
 
             for _ in 0..number_of_polylines {
                 entries.push(read_field(buf, &mut size)?);
@@ -72,7 +72,7 @@ impl EMR_POLYPOLYLINE16 {
         check_polygon_point_count_sum(&polyline_point_count, count)?;
 
         let a_points = {
-            let mut entries = Vec::with_capacity(count as usize);
+            let mut entries = bounded_vec(count as usize);
 
             for _ in 0..count {
                 entries.push(read_with(

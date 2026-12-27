@@ -17,6 +17,8 @@ use emf_core::{
     wmf_core::parser::{PointL, PointS, RectL, SizeL},
 };
 
+use crate::support::{EMR_EOF, emf_binary, record};
+
 fn build_header(width: i32, height: i32) -> EMR_HEADER {
     EMR_HEADER {
         record_type: RecordType::EMR_HEADER,
@@ -58,6 +60,12 @@ fn emf_plus_record(record_type: u16, flags: u16, data: &[u8]) -> Vec<u8> {
 }
 
 fn synthetic_emf_plus_bitmap_data() -> Vec<u8> {
+    emf_plus_bitmap_data([0, 0, 255, 255, 0, 255, 0, 255], 1)
+}
+
+/// Builds an EMF+ comment payload that defines a 2 x 1 bitmap of 32-bit
+/// `pixels` and draws it `draws` times.
+fn emf_plus_bitmap_data(pixels: [u8; 8], draws: usize) -> Vec<u8> {
     let mut data = b"EMF+".to_vec();
 
     let mut header = Vec::new();
@@ -75,7 +83,7 @@ fn synthetic_emf_plus_bitmap_data() -> Vec<u8> {
     image.extend_from_slice(&8_i32.to_le_bytes());
     image.extend_from_slice(&0x0026_200A_u32.to_le_bytes());
     image.extend_from_slice(&0_u32.to_le_bytes());
-    image.extend_from_slice(&[0, 0, 255, 255, 0, 255, 0, 255]);
+    image.extend_from_slice(&pixels);
     data.extend(emf_plus_record(0x4008, 0x0501, &image));
 
     let mut draw_image = Vec::new();
@@ -84,7 +92,9 @@ fn synthetic_emf_plus_bitmap_data() -> Vec<u8> {
     for value in [0.0_f32, 0.0, 2.0, 1.0, 10.0, 20.0, 40.0, 20.0] {
         draw_image.extend_from_slice(&value.to_le_bytes());
     }
-    data.extend(emf_plus_record(0x401A, 0x0001, &draw_image));
+    for _ in 0..draws {
+        data.extend(emf_plus_record(0x401A, 0x0001, &draw_image));
+    }
     data.extend(emf_plus_record(0x4002, 0, &[]));
 
     data
@@ -175,6 +185,74 @@ fn emf_plus_raw_bitmap_draw_image_emits_svg_image() {
         svg.contains(r#"href="data:image/bmp;base64,Qk"#),
         "embedded BMP data URL missing: {svg}",
     );
+}
+
+fn render_emf_plus_comment(private_data: Vec<u8>) -> String {
+    let comment = EMR_COMMENT {
+        record_type: RecordType::EMR_COMMENT,
+        size: Size::from(0),
+        data_size: u32::try_from(private_data.len())
+            .expect("comment should fit u32"),
+        private_data,
+    };
+
+    render(
+        SVGPlayer::new()
+            .header(0, build_header(100, 100))
+            .expect("header should succeed")
+            .comment(1, comment)
+            .expect("EMF+ comment should dispatch"),
+    )
+}
+
+/// Returns the id that the first `use` element of `svg` refers to.
+fn used_id(svg: &str) -> &str {
+    svg.split(r##"<use href="#"##)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("use element missing")
+}
+
+#[test]
+fn emf_plus_bitmap_that_is_drawn_once_needs_no_reference() {
+    // Sanitizers such as DOMPurify drop `use` elements by default, so a
+    // common metafile must render without them.
+    let svg = render_emf_plus_comment(emf_plus_bitmap_data([7; 8], 1));
+
+    assert_eq!(svg.matches("<image ").count(), 1, "{svg}");
+    assert!(!svg.contains("<use "), "{svg}");
+    assert!(!svg.contains("<defs>"), "{svg}");
+}
+
+#[test]
+fn emf_plus_draws_of_one_bitmap_share_its_data() {
+    let svg = render_emf_plus_comment(emf_plus_bitmap_data([7; 8], 20));
+    let id = used_id(&svg);
+
+    assert_eq!(svg.matches("data:image/bmp;base64,").count(), 1, "{svg}");
+    assert_eq!(svg.matches(&format!(r#"id="{id}""#)).count(), 1, "{svg}");
+    // The first draw contains the image, the others refer to it.
+    assert_eq!(
+        svg.matches(&format!(r##"<use href="#{id}">"##)).count(),
+        19,
+        "{svg}",
+    );
+}
+
+#[test]
+fn emf_plus_bitmaps_of_different_documents_do_not_share_an_id() {
+    // Documents inlined into one HTML page share a single id namespace,
+    // so an id must not refer to another bitmap in another document.
+    let red = render_emf_plus_comment(emf_plus_bitmap_data(
+        [0, 0, 255, 255, 0, 0, 255, 255],
+        2,
+    ));
+    let blue = render_emf_plus_comment(emf_plus_bitmap_data(
+        [255, 0, 0, 255, 255, 0, 0, 255],
+        2,
+    ));
+
+    assert_ne!(used_id(&red), used_id(&blue));
 }
 
 #[test]
@@ -574,4 +652,456 @@ fn empty_metafile_emits_only_svg_skeleton() {
     assert!(!svg.contains("<rect"));
     assert!(!svg.contains("<polyline"));
     assert!(!svg.contains("<path"));
+}
+
+fn point_s(x: i16, y: i16) -> i32 {
+    i32::from(y) << 16 | i32::from(x.cast_unsigned())
+}
+
+#[test]
+fn drawing_records_use_the_selected_brush_and_pen() {
+    const EMR_POLYBEZIER: u32 = 0x0000_0002;
+    const EMR_POLYGON: u32 = 0x0000_0003;
+    const EMR_POLYPOLYLINE: u32 = 0x0000_0007;
+    const EMR_MOVETOEX: u32 = 0x0000_001B;
+    const EMR_SELECTOBJECT: u32 = 0x0000_0025;
+    const EMR_CREATEPEN: u32 = 0x0000_0026;
+    const EMR_CREATEBRUSHINDIRECT: u32 = 0x0000_0027;
+    const EMR_ELLIPSE: u32 = 0x0000_002A;
+    const EMR_RECTANGLE: u32 = 0x0000_002B;
+    const EMR_LINETO: u32 = 0x0000_0036;
+    const EMR_BEGINPATH: u32 = 0x0000_003B;
+    const EMR_ENDPATH: u32 = 0x0000_003C;
+    const EMR_FILLPATH: u32 = 0x0000_003E;
+    const EMR_STROKEANDFILLPATH: u32 = 0x0000_003F;
+    const EMR_STROKEPATH: u32 = 0x0000_0040;
+    const EMR_BITBLT: u32 = 0x0000_004C;
+    const EMR_POLYBEZIER16: u32 = 0x0000_0055;
+    const EMR_POLYGON16: u32 = 0x0000_0056;
+    const EMR_POLYLINE16: u32 = 0x0000_0057;
+    const EMR_POLYBEZIERTO16: u32 = 0x0000_0058;
+    const EMR_POLYLINETO16: u32 = 0x0000_0059;
+    const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
+    const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
+    const PATCOPY: i32 = 0x00F0_0021;
+    const STROKE: &str = concat!(
+        r##" stroke="#0000FF" stroke-dasharray="none""##,
+        r#" stroke-linecap="butt" stroke-linejoin="miter""#,
+        r#" stroke-opacity="1.00" stroke-width="3""#,
+    );
+    const FILL: &str = r##"fill="#FF0000" fill-rule="evenodd""##;
+
+    struct TestCase {
+        desc: &'static str,
+        records: Vec<Vec<u8>>,
+        expected: String,
+    }
+
+    // Wraps `records` in a path bracket and appends the record that
+    // draws the path.
+    let path = |records: &[Vec<u8>], draw: u32| {
+        let mut all = vec![record(EMR_BEGINPATH, &[])];
+        all.extend_from_slice(records);
+        all.push(record(EMR_ENDPATH, &[]));
+        all.push(record(draw, &[0, 0, 100, 100]));
+        all
+    };
+    let line = [record(EMR_MOVETOEX, &[1, 2]), record(EMR_LINETO, &[3, 4])];
+
+    let cases = [
+        TestCase {
+            desc: "EMR_BITBLT with PATCOPY",
+            records: vec![record(EMR_BITBLT, &[
+                0, 0, 100, 100, 1, 2, 30, 40, PATCOPY, 0, 0, // up to ySrc
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ])],
+            expected: concat!(
+                r##"<rect fill="#FF0000" height="40" id="elem5""##,
+                r#" stroke="none" width="30" x="1" y="2"></rect>"#,
+            )
+            .to_owned(),
+        },
+        TestCase {
+            desc: "EMR_ELLIPSE",
+            records: vec![record(EMR_ELLIPSE, &[0, 0, 20, 40])],
+            expected: format!(
+                r#"<ellipse cx="10" cy="20" {FILL} id="elem5" rx="10" ry="20"{STROKE}></ellipse>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_RECTANGLE",
+            records: vec![record(EMR_RECTANGLE, &[1, 2, 31, 42])],
+            expected: format!(
+                r#"<rect {FILL} height="40" id="elem5"{STROKE} width="30" x="1" y="2"></rect>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_LINETO outside a path bracket",
+            records: line.to_vec(),
+            expected: format!(
+                r#"<path d="M 1 2 L 3 4" fill="none" id="elem6"{STROKE}></path>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_POLYGON",
+            records: vec![record(EMR_POLYGON, &[
+                0, 0, 100, 100, 3, 1, 2, 3, 4, 5, 6,
+            ])],
+            expected: format!(
+                r#"<polygon {FILL} id="elem5" points="1,2 3,4 5,6"{STROKE}></polygon>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_POLYGON16",
+            records: vec![record(EMR_POLYGON16, &[
+                0,
+                0,
+                100,
+                100,
+                3,
+                point_s(1, 2),
+                point_s(3, 4),
+                point_s(5, 6),
+            ])],
+            expected: format!(
+                r#"<polygon {FILL} id="elem5" points="1,2 3,4 5,6"{STROKE}></polygon>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_POLYPOLYGON16",
+            records: vec![record(EMR_POLYPOLYGON16, &[
+                0,
+                0,
+                100,
+                100,
+                1,
+                3,
+                3,
+                point_s(1, 2),
+                point_s(3, 4),
+                point_s(5, 6),
+            ])],
+            expected: format!(
+                r#"<polygon {FILL} id="elem5" points="1,2 3,4 5,6"{STROKE}></polygon>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_POLYLINE16",
+            records: vec![record(EMR_POLYLINE16, &[
+                0,
+                0,
+                100,
+                100,
+                2,
+                point_s(1, 2),
+                point_s(3, 4),
+            ])],
+            expected: format!(
+                r#"<path d="M 1 2 L 3 4" fill="none" id="elem5"{STROKE}></path>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_POLYPOLYLINE",
+            records: vec![record(EMR_POLYPOLYLINE, &[
+                0, 0, 100, 100, 1, 2, 2, 1, 2, 3, 4,
+            ])],
+            expected: format!(
+                r#"<path d="M 1 2 L 3 4" fill="none" id="elem5"{STROKE}></path>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_POLYPOLYLINE16",
+            records: vec![record(EMR_POLYPOLYLINE16, &[
+                0,
+                0,
+                100,
+                100,
+                1,
+                2,
+                2,
+                point_s(1, 2),
+                point_s(3, 4),
+            ])],
+            expected: format!(
+                r#"<path d="M 1 2 L 3 4" fill="none" id="elem5"{STROKE}></path>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_FILLPATH",
+            records: path(&line, EMR_FILLPATH),
+            expected: format!(
+                r#"<path d="M 1 2 L 3 4" {FILL} id="elem9"></path>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_STROKEANDFILLPATH",
+            records: path(&line, EMR_STROKEANDFILLPATH),
+            expected: format!(
+                r#"<path d="M 1 2 L 3 4" {FILL} id="elem9"{STROKE}></path>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_STROKEPATH after records that extend a path",
+            records: path(
+                &[
+                    line[0].clone(),
+                    line[1].clone(),
+                    record(EMR_MOVETOEX, &[5, 6]),
+                    record(EMR_LINETO, &[7, 8]),
+                    record(EMR_POLYBEZIER16, &[
+                        0,
+                        0,
+                        100,
+                        100,
+                        4,
+                        point_s(1, 1),
+                        point_s(2, 2),
+                        point_s(3, 3),
+                        point_s(4, 4),
+                    ]),
+                    record(EMR_POLYBEZIERTO16, &[
+                        0,
+                        0,
+                        100,
+                        100,
+                        3,
+                        point_s(5, 5),
+                        point_s(6, 6),
+                        point_s(7, 7),
+                    ]),
+                    record(EMR_POLYBEZIER, &[
+                        0, 0, 100, 100, 4, 1, 1, 2, 2, 3, 3, 4, 4,
+                    ]),
+                    record(EMR_POLYLINETO16, &[
+                        0,
+                        0,
+                        100,
+                        100,
+                        2,
+                        point_s(8, 8),
+                        point_s(9, 9),
+                    ]),
+                ],
+                EMR_STROKEPATH,
+            ),
+            expected: format!(
+                r#"<path d="M 1 2 L 3 4 M 5 6 L 7 8 M 1 1 C 2 2 3 3 4 4 C 5 5 6 6 7 7 M 1 1 C 2 2 3 3 4 4 L 8 8 L 9 9" fill="none" id="elem15"{STROKE}></path>"#
+            ),
+        },
+        TestCase {
+            desc: "EMR_POLYBEZIERTO16 as the first record of a path",
+            records: path(
+                &[record(EMR_POLYBEZIERTO16, &[
+                    0,
+                    0,
+                    100,
+                    100,
+                    3,
+                    point_s(5, 5),
+                    point_s(6, 6),
+                    point_s(7, 7),
+                ])],
+                EMR_STROKEPATH,
+            ),
+            expected: format!(
+                r#"<path d="M 0 0 C 5 5 6 6 7 7" fill="none" id="elem8"{STROKE}></path>"#
+            ),
+        },
+    ];
+
+    for (i, case) in cases.into_iter().enumerate() {
+        // The header declares a single handle, so both objects take
+        // index 1 in turn; a selected object outlives its table entry.
+        let mut records = vec![
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0x0000_00FF, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_CREATEPEN, &[1, 0, 3, 0, 0x00FF_0000]),
+            record(EMR_SELECTOBJECT, &[1]),
+        ];
+        records.extend(case.records);
+        records.push(record(EMR_EOF, &[0, 0]));
+
+        let svg = emf_core::converter::convert_to_svg(
+            emf_binary(100, 100, &records).as_slice(),
+        )
+        .unwrap_or_else(|err| panic!("case {i}: {}: {err}", case.desc));
+        let svg = String::from_utf8(svg).expect("SVG output is not UTF-8");
+
+        assert_eq!(
+            svg,
+            format!(
+                r#"<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">{}</svg>"#,
+                case.expected,
+            ),
+            "case {i}: {}",
+            case.desc,
+        );
+    }
+}
+
+#[test]
+fn selected_pens_determine_the_stroke() {
+    const EMR_SELECTOBJECT: u32 = 0x0000_0025;
+    const EMR_LINETO: u32 = 0x0000_0036;
+    const EMR_EXTCREATEPEN: u32 = 0x0000_005F;
+    const STOCK_OBJECT_BASE: i32 = i32::MIN;
+
+    // (stock object to select after the created pen, stroke, stroke-width)
+    let cases = [
+        ("Created pen", None, "#0000FF", Some(3)),
+        ("WHITE_PEN", Some(0x06), "#FFFFFF", Some(1)),
+        ("BLACK_PEN", Some(0x07), "#000000", Some(1)),
+        ("NULL_PEN", Some(0x08), "none", None),
+        ("DEFAULT_PALETTE", Some(0x0F), "#0000FF", Some(3)),
+        ("DC_PEN", Some(0x13), "#0000FF", Some(3)),
+    ];
+
+    for (desc, stock_object, stroke, width) in cases {
+        let mut records = vec![
+            // A solid LogPenEx of width 3 without style entries.
+            record(EMR_EXTCREATEPEN, &[
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                3,
+                0,
+                0x00FF_0000,
+                0,
+                0,
+            ]),
+            record(EMR_SELECTOBJECT, &[1]),
+        ];
+
+        if let Some(index) = stock_object {
+            records
+                .push(record(EMR_SELECTOBJECT, &[STOCK_OBJECT_BASE + index]));
+        }
+
+        records.push(record(EMR_LINETO, &[3, 4]));
+        records.push(record(EMR_EOF, &[0, 0]));
+
+        let svg = emf_core::converter::convert_to_svg(
+            emf_binary(100, 100, &records).as_slice(),
+        )
+        .unwrap_or_else(|err| panic!("{desc}: {err}"));
+        let svg = String::from_utf8(svg).expect("SVG output is not UTF-8");
+
+        assert!(
+            svg.contains(&format!(r#" stroke="{stroke}""#)),
+            "{desc}: {svg}",
+        );
+        match width {
+            Some(width) => assert!(
+                svg.contains(&format!(r#"stroke-width="{width}""#)),
+                "{desc}: {svg}",
+            ),
+            None => assert!(!svg.contains("stroke-width"), "{desc}: {svg}"),
+        }
+    }
+}
+
+#[test]
+fn extended_pens_take_the_stroke_from_their_brush() {
+    const EMR_SELECTOBJECT: u32 = 0x0000_0025;
+    const EMR_LINETO: u32 = 0x0000_0036;
+    const EMR_EXTCREATEPEN: u32 = 0x0000_005F;
+    const BLUE: i32 = 0x00FF_0000;
+
+    // (BrushStyle, ColorRef, BrushHatch, stroke)
+    let cases = [
+        ("BS_SOLID", 0, BLUE, 0, "#0000FF"),
+        ("BS_NULL", 1, 0, 0, "none"),
+        ("BS_HATCHED", 2, BLUE, 8, "#0000FF"),
+        ("BS_PATTERN", 3, 0, 0, "#000000"),
+        ("BS_DIBPATTERN", 5, 0, 0, "none"),
+        ("BS_DIBPATTERNPT", 6, 0, 0, "none"),
+    ];
+
+    for (desc, style, color, hatch, stroke) in cases {
+        let records = [
+            record(EMR_EXTCREATEPEN, &[
+                1, 0, 0, 0, 0, 0, 3, style, color, hatch, 0,
+            ]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_LINETO, &[3, 4]),
+            record(EMR_EOF, &[0, 0]),
+        ];
+        let svg = emf_core::converter::convert_to_svg(
+            emf_binary(100, 100, &records).as_slice(),
+        )
+        .unwrap_or_else(|err| panic!("{desc}: {err}"));
+        let svg = String::from_utf8(svg).expect("SVG output is not UTF-8");
+
+        assert!(
+            svg.contains(&format!(r#" stroke="{stroke}""#)),
+            "{desc}: {svg}",
+        );
+    }
+}
+
+#[test]
+fn dib_records_emit_an_image() {
+    const EMR_STRETCHDIBITS: u32 = 0x0000_0051;
+    const EMR_ALPHABLEND: u32 = 0x0000_0072;
+    const SRCCOPY: i32 = 0x00CC_0020;
+    // A 2 x 1 DIB with 32 bits per pixel.
+    const DIB: [i32; 12] =
+        [40, 2, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0x00FF_0000, 0x0000_00FF];
+
+    let mut stretch = vec![
+        0, 0, 100, 100, 5, 6, 0, 0, 2, 1, // Bounds, xDest to cySrc
+        80, 40, 120, 8, 0, SRCCOPY, 2, 1, // offBmiSrc to cyDest
+    ];
+    stretch.extend(DIB);
+    let mut blend = vec![
+        0,
+        0,
+        100,
+        100,
+        5,
+        6,
+        2,
+        1, // Bounds, xDest to cyDest
+        0x00FF_0000,
+        0,
+        0, // BLENDFUNCTION, xSrc, ySrc
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0, // XformSrc, BkColorSrc, UsageSrc
+        108,
+        40,
+        148,
+        8,
+        2,
+        1, // offBmiSrc to cySrc
+    ];
+    blend.extend(DIB);
+
+    for (desc, dib_record) in [
+        ("EMR_STRETCHDIBITS", record(EMR_STRETCHDIBITS, &stretch)),
+        ("EMR_ALPHABLEND", record(EMR_ALPHABLEND, &blend)),
+    ] {
+        let data =
+            emf_binary(100, 100, &[dib_record, record(EMR_EOF, &[0, 0])]);
+        let svg = emf_core::converter::convert_to_svg(data.as_slice())
+            .unwrap_or_else(|err| panic!("{desc}: {err}"));
+        let svg = String::from_utf8(svg).expect("SVG output is not UTF-8");
+
+        assert!(
+            svg.contains(r#"<image height="1" href="data:image/bmp;base64,Qk"#),
+            "{desc}: {svg}",
+        );
+        assert!(
+            svg.contains(r#"id="elem1" width="2" x="5" y="6"></image>"#),
+            "{desc}: {svg}",
+        );
+    }
 }
