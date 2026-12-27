@@ -148,15 +148,20 @@ Converts parsed records into an output format.
   feature, in `svg/mod.rs`) is the shorthand that supplies the SVG
   players of this crate and wmf-core.
 - `playback_device_context.rs` — `PlaybackDeviceContext`: manages the
-  graphics environment and transformation matrix. `EmfObjectTable`
+  graphics environment and the transformation matrix, which combines
+  the world transform with the mapping of the window to the viewport.
+  Extents are signed values that `SizeL` stores as `u32`: a negative
+  one flips the axis. `EmfObjectTable`
   (object storage/retrieval), `SelectedObject` (currently selected
   brush/font/pen, etc.), `GraphicsObject` (enum of all creatable
   object types).
 - `svg/` — SVG conversion implementation (when the `svg` feature is
   enabled):
   - `mod.rs` — `SVGPlayer` struct. Implements the `Player` and
-    `EmfPlusPlayer` traits.
-  - `svg_player.rs` — SVG generation logic for each record.
+    `EmfPlusPlayer` traits, with the SVG generation logic for each
+    record. Line and curve records build their path data and pass it to
+    `draw_figures`, which extends the path inside of a path bracket and
+    strokes the figures right away outside of one.
   - `document.rs` — `Document`: the SVG document under construction.
     Serializes elements and definitions as they are added and assigns
     their ids. Nodes that others refer to get an id derived from their
@@ -291,7 +296,7 @@ and the WMF fallback.
 
 All data is read in little-endian byte order.
 
-Field reads go through three internal helpers in
+Field reads go through internal helpers in
 `core/src/parser/records/mod.rs`:
 
 - `read_field<T>` — reads a fixed-width LE integer (selected via the
@@ -301,6 +306,8 @@ Field reads go through three internal helpers in
   helper and threads the byte count into the tracker.
 - `read_bytes_field` — reads a variable-length byte buffer of `len` bytes
   and tracks the consumption.
+- `read_array_field` — reads a fixed-size byte array without allocating.
+- `discard_bytes_field` — skips `len` bytes and tracks the consumption.
 
 Each parse function brings the helpers it actually uses into scope via a
 function-scoped `use crate::parser::records::{...};` so call sites stay
