@@ -163,7 +163,7 @@ impl SVGPlayer {
 
     /// Returns the start of the figure of a record that draws from the
     /// current position. This is a moveto, unless the path that is under
-    /// construction ends there. Records such as EMR_POLYLINE16 extend the
+    /// construction ends there. Records such as EMR_POLYLINE extend the
     /// path without changing the current position.
     fn figure_from_current_position(&self) -> Data {
         let drawing = &self.context.graphics_environment.drawing;
@@ -278,14 +278,31 @@ impl SVGPlayer {
         let image = Node::new("image")
             .set("preserveAspectRatio", "none")
             .set("href", bitmap.as_data_url());
-        let XForm { m11, m12, m21, m22, dx, dy } = self.context.xform;
-        let image = if m12 == 0.0 && m21 == 0.0 {
+        // The bitmap runs from the first corner of `destination` to the
+        // opposite one, which mirrors it for a negative size, and then
+        // through the transform.
+        let origin = XForm {
+            m11: if destination.right < destination.left { -1.0 } else { 1.0 },
+            m22: if destination.bottom < destination.top { -1.0 } else { 1.0 },
+            dx: destination.left as f32,
+            dy: destination.top as f32,
+            ..XForm::default()
+        };
+        let XForm { m11, m12, m21, m22, dx, dy } =
+            origin.then(&self.context.xform);
+        let is_upright = m11 > 0.0 && m12 == 0.0 && m21 == 0.0 && m22 > 0.0;
+        let image = if is_upright {
             Self::place(image, &self.context.transform_rect(destination))
         } else {
-            Self::place(image, &destination.into()).set(
-                "transform",
-                format!("matrix({m11} {m12} {m21} {m22} {dx} {dy})"),
-            )
+            let area = Area::from(destination);
+
+            image
+                .set("width", area.width().to_string())
+                .set("height", area.height().to_string())
+                .set(
+                    "transform",
+                    format!("matrix({m11} {m12} {m21} {m22} {dx} {dy})"),
+                )
         };
 
         self.document.push_element(record_number, image);
@@ -302,6 +319,26 @@ impl SVGPlayer {
             right: x.saturating_add(width),
             bottom: y.saturating_add(height),
         }
+    }
+
+    /// Turns the corners of `destination` for a source rectangle of a
+    /// negative size: an axis is mirrored when only one of the two sizes
+    /// is negative.
+    fn mirror_with_source(
+        destination: &RectL,
+        (cx_src, cy_src): (i32, i32),
+    ) -> RectL {
+        let RectL { mut left, mut top, mut right, mut bottom } = *destination;
+
+        if cx_src < 0 {
+            core::mem::swap(&mut left, &mut right);
+        }
+
+        if cy_src < 0 {
+            core::mem::swap(&mut top, &mut bottom);
+        }
+
+        RectL { left, top, right, bottom }
     }
 
     /// The extent of the window and the viewport until a record sets them.
@@ -523,9 +560,12 @@ impl crate::converter::Player for SVGPlayer {
             record_number,
             (&record.bmi_src, record.bits_src),
             record.usage_src,
-            &Self::rect_of_size(
-                (record.x_dest, record.y_dest),
-                (record.cx_dest, record.cy_dest),
+            &Self::mirror_with_source(
+                &Self::rect_of_size(
+                    (record.x_dest, record.y_dest),
+                    (record.cx_dest, record.cy_dest),
+                ),
+                (record.cx_src, record.cy_src),
             ),
         )?;
 
@@ -833,13 +873,16 @@ impl crate::converter::Player for SVGPlayer {
         // apply the translation twice. Derive them from the transformed
         // bounding box instead.
         let is_axis_aligned = self.context.xform.is_axis_aligned();
-        let area = if is_axis_aligned {
-            self.context.transform_rect(&record.bx)
+        let area = self.context.transform_rect(&record.bx);
+        let (rx, ry) = if is_axis_aligned {
+            (area.width() / 2, area.height() / 2)
         } else {
-            Area::from(&record.bx)
+            // The outline is transformed as a whole, so only an ellipse
+            // that is flat to begin with has nothing to draw.
+            let area = Area::from(&record.bx);
+
+            (area.width(), area.height())
         };
-        let rx = area.width() / 2;
-        let ry = area.height() / 2;
 
         if rx == 0 || ry == 0 {
             info!(
@@ -1098,9 +1141,6 @@ impl crate::converter::Player for SVGPlayer {
                 )));
             };
 
-            self.context.graphics_environment.drawing.current_position =
-                point.clone();
-
             let point = self.context.transform_point_l(point);
             c.extend([point.x, point.y]);
 
@@ -1157,9 +1197,6 @@ impl crate::converter::Player for SVGPlayer {
                     "aPoints[{i}] is not defined"
                 )));
             };
-
-            self.context.graphics_environment.drawing.current_position =
-                point_s_to_point_l(point);
 
             let point = self.context.transform_point_s(point);
             c.extend([point.x, point.y]);
@@ -1371,9 +1408,6 @@ impl crate::converter::Player for SVGPlayer {
                     )));
                 };
 
-                self.context.graphics_environment.drawing.current_position =
-                    point_s_to_point_l(&point);
-
                 let point = self.context.transform_point_s(&point);
                 points.push(as_point_string_from_point_s(&point));
                 current_point_index += 1;
@@ -1572,9 +1606,6 @@ impl crate::converter::Player for SVGPlayer {
                 )));
             };
 
-            self.context.graphics_environment.drawing.current_position =
-                point.clone();
-
             let point = self.context.transform_point_l(point);
             points.push(as_point_string_from_point_l(&point));
         }
@@ -1620,9 +1651,6 @@ impl crate::converter::Player for SVGPlayer {
                 )));
             };
 
-            self.context.graphics_environment.drawing.current_position =
-                point_s_to_point_l(point);
-
             let point = self.context.transform_point_s(point);
             points.push(as_point_string_from_point_s(&point));
         }
@@ -1667,9 +1695,6 @@ impl crate::converter::Player for SVGPlayer {
                     "aPoints[{i}] is not defined"
                 )));
             };
-
-            self.context.graphics_environment.drawing.current_position =
-                point.clone();
 
             let point = self.context.transform_point_l(point);
             figures = figures.line_to(format!("{} {}", point.x, point.y));

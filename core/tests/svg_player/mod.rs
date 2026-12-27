@@ -887,7 +887,7 @@ fn drawing_records_use_the_selected_brush_and_pen() {
                 EMR_STROKEPATH,
             ),
             expected: format!(
-                r#"<path d="M 1 2 L 3 4 M 5 6 L 7 8 M 1 1 C 2 2 3 3 4 4 C 5 5 6 6 7 7 M 1 1 C 2 2 3 3 4 4 L 8 8 L 9 9" fill="none" id="elem15"{STROKE}></path>"#
+                r#"<path d="M 1 2 L 3 4 M 5 6 L 7 8 M 1 1 C 2 2 3 3 4 4 M 7 8 C 5 5 6 6 7 7 M 1 1 C 2 2 3 3 4 4 M 7 7 L 8 8 L 9 9" fill="none" id="elem15"{STROKE}></path>"#
             ),
         },
         TestCase {

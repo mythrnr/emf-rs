@@ -6,6 +6,7 @@ use emf_core::converter::{ConvertError, convert_to_svg};
 use crate::support::{EMR_EOF, EMR_RECTANGLE, emf_binary, record};
 
 const EMR_POLYBEZIER: u32 = 0x0000_0002;
+const EMR_POLYGON: u32 = 0x0000_0003;
 const EMR_POLYLINE: u32 = 0x0000_0004;
 const EMR_POLYBEZIERTO: u32 = 0x0000_0005;
 const EMR_POLYLINETO: u32 = 0x0000_0006;
@@ -37,10 +38,12 @@ const EMR_STRETCHDIBITS: u32 = 0x0000_0051;
 const EMR_EXTCREATEFONTINDIRECTW: u32 = 0x0000_0052;
 const EMR_EXTTEXTOUTW: u32 = 0x0000_0054;
 const EMR_POLYBEZIER16: u32 = 0x0000_0055;
+const EMR_POLYGON16: u32 = 0x0000_0056;
 const EMR_POLYLINE16: u32 = 0x0000_0057;
 const EMR_POLYBEZIERTO16: u32 = 0x0000_0058;
 const EMR_POLYLINETO16: u32 = 0x0000_0059;
 const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
+const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
 const EMR_EXTCREATEPEN: u32 = 0x0000_005F;
 const EMR_ALPHABLEND: u32 = 0x0000_0072;
 
@@ -267,7 +270,7 @@ fn a_finished_path_is_not_extended() {
 
     assert_eq!(path_data(records), [
         "M 5 6 L 7 8",
-        "M 7 8 L 9 9",
+        "M 3 4 L 9 9",
         "M 1 2 L 3 4",
     ]);
 }
@@ -289,6 +292,7 @@ fn a_path_continues_only_from_the_current_position() {
     ]);
     // These records do not move the current position.
     let cases = [
+        ("EMR_POLYLINE", points(EMR_POLYLINE, &[(10, 10), (20, 20)])),
         ("EMR_POLYLINE16", points_16(EMR_POLYLINE16, &[(10, 10), (20, 20)])),
         ("EMR_POLYPOLYLINE", polylines),
         ("EMR_POLYPOLYLINE16", polylines_16),
@@ -318,6 +322,42 @@ fn a_path_continues_only_from_the_current_position() {
     ]);
     let expected = "M 0 0 L 10 0 L 10 10 Z M 10 10 L 50 50";
     assert_eq!(path_data(records), [expected]);
+
+    // Curves and polygons leave the current position alone as well.
+    let corners = [(60, 60), (90, 60), (90, 90)];
+    let corners_16 = corners.map(|(x, y)| point_s(x, y));
+    let mut polygons_16 = vec![0, 0, 100, 100, 1, 3, 3];
+    polygons_16.extend(corners_16);
+    let polygon = corners.map(|(x, y)| (i32::from(x), i32::from(y)));
+
+    for (desc, shape, figure) in [
+        ("EMR_POLYGON", points(EMR_POLYGON, &polygon), ""),
+        ("EMR_POLYGON16", points_16(EMR_POLYGON16, &corners), ""),
+        ("EMR_POLYPOLYGON16", record(EMR_POLYPOLYGON16, &polygons_16), ""),
+        (
+            "EMR_POLYBEZIER",
+            points(EMR_POLYBEZIER, &[(1, 1), (2, 2), (3, 3), (4, 4)]),
+            " M 1 1 C 2 2 3 3 4 4 M 10 0",
+        ),
+        (
+            "EMR_POLYBEZIER16",
+            points_16(EMR_POLYBEZIER16, &[(1, 1), (2, 2), (3, 3), (4, 4)]),
+            " M 1 1 C 2 2 3 3 4 4 M 10 0",
+        ),
+    ] {
+        let records = stroked_path(&[
+            record(EMR_MOVETOEX, &[0, 0]),
+            record(EMR_LINETO, &[10, 0]),
+            shape,
+            record(EMR_LINETO, &[10, 10]),
+        ]);
+
+        assert_eq!(
+            path_data(records),
+            [format!("M 0 0 L 10 0{figure} L 10 10")],
+            "{desc}",
+        );
+    }
 }
 
 #[test]
@@ -728,14 +768,10 @@ fn a_dib_is_stretched_over_its_destination() {
     // (description, records, image, expected)
     let cases = [
         ("Enlarged", vec![], stretch(80, 60), ["5", "90", "80", "60"]),
-        ("Negative size", vec![], stretch(-4, -30), ["1", "60", "4", "30"]),
         ("y axis pointing up", y_up(), stretch(80, -60), [
             "5", "10", "80", "60",
         ]),
         ("Blended", vec![], blend(80, 60), ["5", "90", "80", "60"]),
-        ("Blended, y axis pointing up", y_up(), blend(80, 60), [
-            "5", "-50", "80", "60",
-        ]),
     ];
 
     for (desc, mut records, image, expected) in cases {
@@ -753,15 +789,62 @@ fn a_dib_is_stretched_over_its_destination() {
         assert!(!svg.contains("<image"), "{cx} x {cy}: {svg}");
     }
 
-    // A rotated image keeps its logical position and is transformed as a
-    // whole.
-    let svg = draw(vec![set_world(ROTATION), stretch(-4, 60)]);
-    assert_eq!(area(&svg), ["1", "90", "4", "60"], "{svg}");
-    assert_eq!(
-        attributes(&svg, "transform"),
-        ["matrix(0.6 0.8 -0.8 0.6 0 0)"],
-        "{svg}",
-    );
+    // (description, records, image, transform)
+    let cases = [
+        ("Mirrored", vec![], stretch(-4, -30), "-1 0 0 -1 5 90"),
+        ("Mirrored along x", vec![], stretch(-4, 30), "-1 0 0 1 5 90"),
+        (
+            "Mirrored by the y axis pointing up",
+            y_up(),
+            stretch(4, 30),
+            "1 0 0 -1 5 10",
+        ),
+        (
+            "Mirrored by the y axis pointing up, blended",
+            y_up(),
+            blend(4, 30),
+            "1 0 0 -1 5 10",
+        ),
+        (
+            "Quarter turn",
+            vec![set_world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])],
+            stretch(4, 30),
+            "0 1 -1 0 -90 5",
+        ),
+        (
+            "Half turn",
+            vec![set_world([-1.0, 0.0, 0.0, -1.0, 100.0, 100.0])],
+            stretch(4, 30),
+            "-1 0 0 -1 95 10",
+        ),
+        (
+            "Upright on a y axis pointing up, then turned",
+            [y_up(), vec![set_world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])]].concat(),
+            stretch(4, -30),
+            "0 -1 1 0 -90 95",
+        ),
+    ];
+
+    for (desc, mut records, image, transform) in cases {
+        records.push(image);
+        let svg = draw(records);
+
+        assert_eq!(
+            attributes(&svg, "transform"),
+            [format!("matrix({transform})")],
+            "{desc}: {svg}",
+        );
+        assert_eq!(attributes(&svg, "width"), ["4"], "{desc}: {svg}");
+        assert_eq!(attributes(&svg, "height"), ["30"], "{desc}: {svg}");
+        assert!(attributes(&svg, "x").is_empty(), "{desc}: {svg}");
+    }
+
+    // The bitmap is upright again when the source is mirrored as well.
+    let mut params = vec![0, 0, 100, 100, 5, 90, 2, 1, -2, -1];
+    params.extend([80, 40, 120, 8, 0, SRCCOPY, -4, -30]);
+    params.extend(DIB);
+    let svg = draw(vec![record(EMR_STRETCHDIBITS, &params)]);
+    assert_eq!(area(&svg), ["1", "60", "4", "30"], "{svg}");
 }
 
 #[test]
@@ -792,6 +875,13 @@ fn shapes_follow_a_rotation() {
         " C -15 -113 46 -104 80 -60 C 113 -15 104 46 60 80 Z",
     );
     assert_eq!(path_data(vec![set_world(ROTATION), circle]), [outline]);
+
+    // Enlarged by 100, so that an ellipse of a single unit is visible.
+    let svg = draw(vec![
+        set_world(ROTATION.map(|v| v * 100.0)),
+        record(EMR_ELLIPSE, &[0, 0, 1, 1]),
+    ]);
+    assert!(svg.contains(r#"d="M 20 110 C "#), "{svg}");
 
     for flat in [[0, 0, 0, 100], [0, 0, 100, 0]] {
         let svg = draw(vec![set_world(ROTATION), record(EMR_ELLIPSE, &flat)]);
