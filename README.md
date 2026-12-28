@@ -155,6 +155,9 @@ make serve
 # Open http://localhost:8080
 ```
 
+The demo answers on this machine only. To open it from other devices, start it
+with `make serve host=0.0.0.0`.
+
 Pre-built artifacts (`emf_wasm_bg.wasm`, `emf_wasm.js`, `emf_wasm.d.ts`) are
 attached to each release on the
 [GitHub Releases](https://github.com/mythrnr/emf-rs/releases) page in two
