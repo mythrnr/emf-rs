@@ -100,10 +100,12 @@ release:
 	&& echo "Version bumped." \
 	&& echo "Commit and open a PR; merging to master triggers the release."
 
+# Usage: make serve [host=<address>]
+# Without a host, `serve` would listen on every network interface.
 .PHONY: serve
 serve: wasm
 	pnpm install
-	pnpm run serve -p 8080 wasm/dist/
+	pnpm run serve -l "tcp://$(or $(host),localhost):8080" wasm/dist/
 
 .PHONY: spell-check
 spell-check:

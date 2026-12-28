@@ -63,6 +63,9 @@ make serve
 # Open http://localhost:8080
 ```
 
+The demo answers on this machine only. To open it from other devices, start it
+with `make serve host=0.0.0.0`.
+
 ## API
 
 - `convertEmf2Svg(buf: Uint8Array): string` - Converts EMF binary data to an
