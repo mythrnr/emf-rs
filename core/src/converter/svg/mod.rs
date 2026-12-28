@@ -5,13 +5,13 @@ mod util;
 
 use alloc::sync::Arc;
 
-use wmf_core::parser::{PointL, SizeL};
+use wmf_core::parser::{PointL, RectL, SizeL};
 
 use crate::{
     converter::{
         ConvertError, EmfPlusDispatcher, EmfPlusPlayer, PlayError,
         playback_device_context::{
-            EmfObjectTable, GraphicsEnvironment, GraphicsObject,
+            Area, EmfObjectTable, GraphicsEnvironment, GraphicsObject,
             PlaybackDeviceContext, PlaybackStateColors, PlaybackStateDrawing,
             PlaybackStateRegions, PlaybackStateText, SelectedObject, Viewport,
             Window, point_s_to_point_l,
@@ -64,7 +64,8 @@ where
 }
 
 pub struct SVGPlayer {
-    context_stack: Vec<PlaybackDeviceContext>,
+    // The selected objects are part of the state that EMR_SAVEDC saves.
+    context_stack: Vec<(PlaybackDeviceContext, SelectedObject)>,
     context: PlaybackDeviceContext,
     document: document::Document,
     emf_object_table: EmfObjectTable,
@@ -76,6 +77,9 @@ pub struct SVGPlayer {
     emf_plus_dispatcher: EmfPlusDispatcher,
     selected_emf_object: SelectedObject,
     path: Data,
+    // Where `path` ends, in logical coordinates. Nothing continues the path
+    // from there once its figure is closed.
+    path_end: Option<PointL>,
     window: Window,
 }
 
@@ -90,6 +94,7 @@ impl Default for SVGPlayer {
             emf_plus_dispatcher: EmfPlusDispatcher::new(),
             selected_emf_object: SelectedObject::default(),
             path: Data::new(),
+            path_end: None,
             window: Window {
                 extent: wmf_core::parser::SizeL { cx: 0, cy: 0 },
                 origin: wmf_core::parser::PointL { x: 0, y: 0 },
@@ -134,11 +139,231 @@ impl SVGPlayer {
         Stroke::from(self.selected_emf_object.pen.as_ref())
     }
 
+    /// Draws the figures of a line or curve record, the last of which ends
+    /// at `end`: they extend the path that is under construction, or are
+    /// stroked right away outside of a path bracket.
+    fn draw_figures(
+        &mut self,
+        record_number: usize,
+        figures: &Data,
+        end: Option<PointL>,
+    ) {
+        if self.context.graphics_environment.drawing.path_bracket {
+            self.path = core::mem::take(&mut self.path).append(figures);
+            self.path_end = end;
+            return;
+        }
+
+        let path =
+            Node::new("path").set("fill", "none").set("d", figures.to_string());
+        let path = self.current_stroke().set_props(&self.context, path);
+
+        self.document.push_element(record_number, path);
+    }
+
+    /// Returns the start of the figure of a record that draws from the
+    /// current position. This is a moveto, unless the path that is under
+    /// construction ends there. Records such as EMR_POLYLINE extend the
+    /// path without changing the current position.
+    fn figure_from_current_position(&self) -> Data {
+        let drawing = &self.context.graphics_environment.drawing;
+        let position = &drawing.current_position;
+        let continues_path = drawing.path_bracket
+            && !self.path.is_empty()
+            && self
+                .path_end
+                .as_ref()
+                .is_some_and(|end| (end.x, end.y) == (position.x, position.y));
+
+        if continues_path {
+            return Data::new();
+        }
+
+        let start = self.context.transform_point_l(position);
+
+        Data::new().move_to(format!("{} {}", start.x, start.y))
+    }
+
+    /// Places a `rect` or `image` element.
+    fn place(node: Node, area: &Area) -> Node {
+        node.set("x", area.left.to_string())
+            .set("y", area.top.to_string())
+            .set("width", area.width().to_string())
+            .set("height", area.height().to_string())
+    }
+
+    /// Returns the element that outlines `rect`.
+    fn rectangle_node(&self, rect: &RectL) -> Node {
+        if self.context.xform.is_axis_aligned() {
+            return Self::place(
+                Node::new("rect"),
+                &self.context.transform_rect(rect),
+            );
+        }
+
+        let corners = self.context.transform_corners(rect);
+
+        Node::new("polygon").set(
+            "points",
+            corners
+                .iter()
+                .map(as_point_string_from_point_l)
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
+    /// Returns the outline of the ellipse inside of `rect`, with a curve
+    /// for each quarter. A curve can be transformed by its points, while an
+    /// `ellipse` element has no way to express a rotation other than a
+    /// transform, which would also distort its stroke.
+    fn ellipse_outline(&self, rect: &RectL) -> Data {
+        /// Distance of the control points from the ends of a quarter, which
+        /// makes the curve follow a circle of radius 1.
+        const KAPPA: f64 = 0.552_284_749_8;
+
+        let area = Area::from(rect);
+        let (rx, ry) =
+            (f64::from(area.width()) / 2.0, f64::from(area.height()) / 2.0);
+        let (cx, cy) = (f64::from(area.left) + rx, f64::from(area.top) + ry);
+        let point = |x: f64, y: f64| {
+            let (x, y) = self.context.transform(cx + x * rx, cy + y * ry);
+
+            format!("{} {}", x as i32, y as i32)
+        };
+
+        // The starts of the quarters. The next one is a quarter turn away.
+        [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+            .into_iter()
+            .fold(Data::new().move_to(point(1.0, 0.0)), |data, (x, y)| {
+                data.curve_to(vec![
+                    point(x - KAPPA * y, y + KAPPA * x),
+                    point(KAPPA * x - y, x + KAPPA * y),
+                    point(-y, x),
+                ])
+            })
+            .close()
+    }
+
+    /// Stretches the DIB of a record, made up of its header with the colors
+    /// and its pixels, over `destination`.
+    fn draw_dib(
+        &mut self,
+        record_number: usize,
+        (bmi_src, bits_src): (&[u8], Vec<u8>),
+        usage_src: DIBColors,
+        destination: &RectL,
+    ) -> Result<(), PlayError> {
+        let (dib_header_info, _) =
+            wmf_core::parser::BitmapInfoHeader::parse(&mut &bmi_src[..])
+                .map_err(|err| PlayError::invalid_record(err.to_string()))?;
+        let (colors, _) = wmf_core::parser::Colors::parse(
+            &mut &bmi_src[dib_header_info.header_size() as usize..],
+            usage_src.into(),
+            &dib_header_info,
+        )
+        .map_err(|err| PlayError::invalid_record(err.to_string()))?;
+        let bitmap: wmf_core::converter::Bitmap =
+            wmf_core::parser::DeviceIndependentBitmap {
+                dib_header_info,
+                colors,
+                bitmap_buffer: wmf_core::parser::BitmapBuffer {
+                    a_data: bits_src,
+                },
+            }
+            .into();
+
+        // Without preserveAspectRatio, SVG would fit the bitmap into the
+        // area instead of stretching it.
+        let image = Node::new("image")
+            .set("preserveAspectRatio", "none")
+            .set("href", bitmap.as_data_url());
+        // The bitmap runs from the first corner of `destination` to the
+        // opposite one, which mirrors it for a negative size, and then
+        // through the transform.
+        let origin = XForm {
+            m11: if destination.right < destination.left { -1.0 } else { 1.0 },
+            m22: if destination.bottom < destination.top { -1.0 } else { 1.0 },
+            dx: destination.left as f32,
+            dy: destination.top as f32,
+            ..XForm::default()
+        };
+        let XForm { m11, m12, m21, m22, dx, dy } =
+            origin.then(&self.context.xform);
+        let is_upright = m11 > 0.0 && m12 == 0.0 && m21 == 0.0 && m22 > 0.0;
+        let image = if is_upright {
+            Self::place(image, &self.context.transform_rect(destination))
+        } else {
+            let area = Area::from(destination);
+
+            image
+                .set("width", area.width().to_string())
+                .set("height", area.height().to_string())
+                .set(
+                    "transform",
+                    format!("matrix({m11} {m12} {m21} {m22} {dx} {dy})"),
+                )
+        };
+
+        self.document.push_element(record_number, image);
+
+        Ok(())
+    }
+
+    /// Returns the rectangle at (`x`, `y`) that a record gives by its size.
+    /// A negative size extends to the left or upwards.
+    fn rect_of_size((x, y): (i32, i32), (width, height): (i32, i32)) -> RectL {
+        RectL {
+            left: x,
+            top: y,
+            right: x.saturating_add(width),
+            bottom: y.saturating_add(height),
+        }
+    }
+
+    /// Turns the corners of `destination` for a source rectangle of a
+    /// negative size: an axis is mirrored when only one of the two sizes
+    /// is negative.
+    fn mirror_with_source(
+        destination: &RectL,
+        (cx_src, cy_src): (i32, i32),
+    ) -> RectL {
+        let RectL { mut left, mut top, mut right, mut bottom } = *destination;
+
+        if cx_src < 0 {
+            core::mem::swap(&mut left, &mut right);
+        }
+
+        if cy_src < 0 {
+            core::mem::swap(&mut top, &mut bottom);
+        }
+
+        RectL { left, top, right, bottom }
+    }
+
+    /// The extent of the window and the viewport until a record sets them.
+    /// The bounds can be wider than i32, but a mapping reads an extent past
+    /// that as a negative one.
+    fn initial_extent(&self) -> SizeL {
+        let SizeL { cx, cy } = self.window.extent;
+        let max = i32::MAX.cast_unsigned();
+
+        SizeL { cx: cx.min(max), cy: cy.min(max) }
+    }
+
+    /// Whether the mapping mode allows records to change the extents of
+    /// the window and the viewport. They are fixed in every other mode.
+    fn has_variable_extents(&self) -> bool {
+        matches!(
+            self.context.graphics_environment.drawing.mapping_mode,
+            MapMode::MM_ISOTROPIC | MapMode::MM_ANISOTROPIC,
+        )
+    }
+
     /// Scales `extent` by `x_num / x_denom` and `y_num / y_denom`.
     ///
     /// The factors come straight from the file, so the product is computed
-    /// in i64 and the result is clamped to `i32::MAX`, the largest value
-    /// that a later call does not read as a negative extent. The
+    /// in i64 and the result is clamped to the range of i32. The
     /// denominators must not be zero; the record parsers reject such
     /// records.
     fn scale_extent(
@@ -151,7 +376,7 @@ impl SVGPlayer {
             let scaled =
                 i64::from(value as i32) * i64::from(num) / i64::from(denom);
 
-            scaled.unsigned_abs().min(i32::MAX as u64) as u32
+            scaled.clamp(i32::MIN.into(), i32::MAX.into()) as i32 as u32
         };
 
         SizeL {
@@ -195,53 +420,15 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_ALPHABLEND,
     ) -> Result<Self, PlayError> {
-        let dib_header_info = {
-            let mut buf = &record.bmi_src[..];
-            let (dib_header_info, _) =
-                wmf_core::parser::BitmapInfoHeader::parse(&mut buf).map_err(
-                    |err| PlayError::invalid_record(err.to_string()),
-                )?;
-
-            dib_header_info
-        };
-        let colors = {
-            let mut buf =
-                &record.bmi_src[dib_header_info.header_size() as usize..];
-            let (colors, _) = wmf_core::parser::Colors::parse(
-                &mut buf,
-                record.usage_src.into(),
-                &dib_header_info,
-            )
-            .map_err(|err| PlayError::invalid_record(err.to_string()))?;
-
-            colors
-        };
-
-        let (width, height) =
-            (dib_header_info.width(), dib_header_info.height());
-        let bitmap: wmf_core::converter::Bitmap =
-            wmf_core::parser::DeviceIndependentBitmap {
-                dib_header_info,
-                colors,
-                bitmap_buffer: wmf_core::parser::BitmapBuffer {
-                    a_data: record.bits_src,
-                },
-            }
-            .into();
-
-        let point = self.context.transform_point_l(&wmf_core::parser::PointL {
-            x: record.x_dest,
-            y: record.y_dest,
-        });
-
-        let image = Node::new("image")
-            .set("x", point.x.to_string())
-            .set("y", point.y.to_string())
-            .set("width", width.to_string())
-            .set("height", height.to_string())
-            .set("href", bitmap.as_data_url());
-
-        self.document.push_element(record_number, image);
+        self.draw_dib(
+            record_number,
+            (&record.bmi_src, record.bits_src),
+            record.usage_src,
+            &Self::rect_of_size(
+                (record.x_dest, record.y_dest),
+                (record.cx_dest, record.cy_dest),
+            ),
+        )?;
 
         Ok(self)
     }
@@ -267,22 +454,6 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        // Transform both corners and derive width/height from the
-        // difference. Sizes are vectors, so transforming them as points
-        // would erroneously double-apply the translation offset.
-        let top_left = self
-            .context
-            .transform_point_l(&PointL { x: record.x_dest, y: record.y_dest });
-        let bottom_right = self.context.transform_point_l(&PointL {
-            x: record.x_dest + record.cx_dest,
-            y: record.y_dest + record.cy_dest,
-        });
-
-        let x = top_left.x.min(bottom_right.x);
-        let y = top_left.y.min(bottom_right.y);
-        let width = (bottom_right.x - top_left.x).abs();
-        let height = (bottom_right.y - top_left.y).abs();
-
         // Approximate ROP3 operations that do not consume a source
         // bitmap as a filled rectangle. Source-dependent operations
         // such as SRCCOPY are not implemented and only logged.
@@ -296,13 +467,13 @@ impl crate::converter::Player for SVGPlayer {
             }
         };
 
-        let rect = Node::new("rect")
+        let rect = self
+            .rectangle_node(&Self::rect_of_size(
+                (record.x_dest, record.y_dest),
+                (record.cx_dest, record.cy_dest),
+            ))
             .set("fill", fill.as_str())
-            .set("stroke", "none")
-            .set("x", x.to_string())
-            .set("y", y.to_string())
-            .set("width", width.to_string())
-            .set("height", height.to_string());
+            .set("stroke", "none");
 
         self.document.push_element(record_number, rect);
 
@@ -375,53 +546,28 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_STRETCHDIBITS,
     ) -> Result<Self, PlayError> {
-        let dib_header_info = {
-            let mut buf = &record.bmi_src[..];
-            let (dib_header_info, _) =
-                wmf_core::parser::BitmapInfoHeader::parse(&mut buf).map_err(
-                    |err| PlayError::invalid_record(err.to_string()),
-                )?;
+        if record.cx_dest == 0 || record.cy_dest == 0 {
+            info!(
+                cx_dest = %record.cx_dest,
+                cy_dest = %record.cy_dest,
+                "EMR_STRETCHDIBITS is skipped because cx_dest or cy_dest is \
+                 zero.",
+            );
+            return Ok(self);
+        }
 
-            dib_header_info
-        };
-        let colors = {
-            let mut buf =
-                &record.bmi_src[dib_header_info.header_size() as usize..];
-            let (colors, _) = wmf_core::parser::Colors::parse(
-                &mut buf,
-                record.usage_src.into(),
-                &dib_header_info,
-            )
-            .map_err(|err| PlayError::invalid_record(err.to_string()))?;
-
-            colors
-        };
-
-        let (width, height) =
-            (dib_header_info.width(), dib_header_info.height());
-        let bitmap: wmf_core::converter::Bitmap =
-            wmf_core::parser::DeviceIndependentBitmap {
-                dib_header_info,
-                colors,
-                bitmap_buffer: wmf_core::parser::BitmapBuffer {
-                    a_data: record.bits_src,
-                },
-            }
-            .into();
-
-        let point = self.context.transform_point_l(&wmf_core::parser::PointL {
-            x: record.x_dest,
-            y: record.y_dest,
-        });
-
-        let image = Node::new("image")
-            .set("x", point.x.to_string())
-            .set("y", point.y.to_string())
-            .set("width", width.to_string())
-            .set("height", height.to_string())
-            .set("href", bitmap.as_data_url());
-
-        self.document.push_element(record_number, image);
+        self.draw_dib(
+            record_number,
+            (&record.bmi_src, record.bits_src),
+            record.usage_src,
+            &Self::mirror_with_source(
+                &Self::rect_of_size(
+                    (record.x_dest, record.y_dest),
+                    (record.cx_dest, record.cy_dest),
+                ),
+                (record.cx_src, record.cy_src),
+            ),
+        )?;
 
         Ok(self)
     }
@@ -598,16 +744,13 @@ impl crate::converter::Player for SVGPlayer {
 
         // Picture-frame rectangle in device units. Used for the SVG
         // viewBox so the recorded drawing maps directly to that area.
+        // The width of a valid rectangle always fits u32, but not i32.
+        let bounds = &record.emf_header.bounds;
         let viewbox_extent = SizeL {
-            cx: (record.emf_header.bounds.right - record.emf_header.bounds.left)
-                as u32,
-            cy: (record.emf_header.bounds.bottom - record.emf_header.bounds.top)
-                as u32,
+            cx: bounds.right.wrapping_sub(bounds.left) as u32,
+            cy: bounds.bottom.wrapping_sub(bounds.top) as u32,
         };
-        let viewbox_origin = PointL {
-            x: record.emf_header.bounds.left,
-            y: record.emf_header.bounds.top,
-        };
+        let viewbox_origin = PointL { x: bounds.left, y: bounds.top };
 
         let color = if let Some(record_buffer) = record.emf_header_record_buffer
         {
@@ -628,8 +771,8 @@ impl crate::converter::Player for SVGPlayer {
             PlaybackStateColors::default()
         };
 
-        self.window =
-            Window { extent: viewbox_extent.clone(), origin: viewbox_origin };
+        self.window = Window { extent: viewbox_extent, origin: viewbox_origin };
+        let extent = self.initial_extent();
         // The window-to-viewport mapping starts as identity (Windows
         // GDI defaults: MM_TEXT, viewport/window origin (0, 0), extent
         // (1, 1)). Seeding viewport/window origin from the bounds
@@ -642,13 +785,10 @@ impl crate::converter::Player for SVGPlayer {
                 // clipping: None,
                 // meta_clipping: None,
                 viewport: Viewport {
-                    extent: viewbox_extent.clone(),
+                    extent: extent.clone(),
                     origin: PointL { x: 0, y: 0 },
                 },
-                window: Window {
-                    extent: viewbox_extent,
-                    origin: PointL { x: 0, y: 0 },
-                },
+                window: Window { extent, origin: PointL { x: 0, y: 0 } },
             },
             color,
             text: PlaybackStateText::default(),
@@ -729,24 +869,20 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_ELLIPSE,
     ) -> Result<Self, PlayError> {
-        // Transform both corners of the bounding box and derive the
-        // center and radii from them. The radius is a direction vector,
-        // so transforming it as a point would double-apply the
-        // translation offset; computing it from the transformed corner
-        // difference avoids that.
-        let top_left =
-            self.context.transform_point_l(&wmf_core::parser::PointL {
-                x: record.bx.left,
-                y: record.bx.top,
-            });
-        let bottom_right =
-            self.context.transform_point_l(&wmf_core::parser::PointL {
-                x: record.bx.right,
-                y: record.bx.bottom,
-            });
+        // The radii are vectors, so transforming them as points would
+        // apply the translation twice. Derive them from the transformed
+        // bounding box instead.
+        let is_axis_aligned = self.context.xform.is_axis_aligned();
+        let area = self.context.transform_rect(&record.bx);
+        let (rx, ry) = if is_axis_aligned {
+            (area.width() / 2, area.height() / 2)
+        } else {
+            // The outline is transformed as a whole, so only an ellipse
+            // that is flat to begin with has nothing to draw.
+            let area = Area::from(&record.bx);
 
-        let rx = (bottom_right.x - top_left.x).abs() / 2;
-        let ry = (bottom_right.y - top_left.y).abs() / 2;
+            (area.width(), area.height())
+        };
 
         if rx == 0 || ry == 0 {
             info!(
@@ -757,8 +893,16 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let cx = i32::midpoint(top_left.x, bottom_right.x);
-        let cy = i32::midpoint(top_left.y, bottom_right.y);
+        let ellipse = if is_axis_aligned {
+            Node::new("ellipse")
+                .set("cx", i32::midpoint(area.left, area.right).to_string())
+                .set("cy", i32::midpoint(area.top, area.bottom).to_string())
+                .set("rx", rx.to_string())
+                .set("ry", ry.to_string())
+        } else {
+            Node::new("path")
+                .set("d", self.ellipse_outline(&record.bx).to_string())
+        };
 
         let stroke = self.current_stroke();
         let fill = self.current_fill();
@@ -766,13 +910,9 @@ impl crate::converter::Player for SVGPlayer {
             self.context.graphics_environment.drawing.polyfill_mode,
         );
 
-        let ellipse = Node::new("ellipse")
+        let ellipse = ellipse
             .set("fill", fill.as_str())
-            .set("fill-rule", fill_rule.as_str())
-            .set("cx", cx.to_string())
-            .set("cy", cy.to_string())
-            .set("rx", rx.to_string())
-            .set("ry", ry.to_string());
+            .set("fill-rule", fill_rule.as_str());
         let ellipse = stroke.set_props(&self.context, ellipse);
 
         self.document.push_element(record_number, ellipse);
@@ -818,15 +958,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_EXTTEXTOUTW,
     ) -> Result<Self, PlayError> {
-        let font = if let Some(ref font) = self.selected_emf_object.font_ex_dv {
-            &font.log_font_ex.log_font
-        } else if let Some(ref font) = self.selected_emf_object.font {
-            font
-        } else {
-            return Err(PlayError::UnexpectedGraphicsObject {
-                cause: "font is not selected".to_owned(),
-            });
-        };
+        let font = &self.selected_emf_object.font;
         let color = color_from_color_ref(
             &self.context.graphics_environment.drawing.text_color,
         );
@@ -932,36 +1064,16 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_LINETO,
     ) -> Result<Self, PlayError> {
-        // Transform the start (current position, in logical coords)
-        // and the end point.
-        let from = self.context.transform_point_l(
-            &self.context.graphics_environment.drawing.current_position,
-        );
         let to = self.context.transform_point_l(&record.point);
+        let figures = self
+            .figure_from_current_position()
+            .line_to(format!("{} {}", to.x, to.y));
 
         // EMR_LINETO updates the current position to the specified
         // point after drawing (MS-EMF 2.3.5.13).
         self.context.graphics_environment.drawing.current_position =
             record.point.clone();
-
-        if self.context.graphics_environment.drawing.path_bracket {
-            // Inside a path bracket, accumulate into the shared path
-            // instead of emitting an element.
-            self.path = self.path.line_to(format!("{} {}", to.x, to.y));
-        } else {
-            // Outside a path bracket the line must be rendered
-            // immediately.
-            let stroke = self.current_stroke();
-            let data = Data::new()
-                .move_to(format!("{} {}", from.x, from.y))
-                .line_to(format!("{} {}", to.x, to.y));
-            let path = Node::new("path")
-                .set("fill", "none")
-                .set("d", data.to_string());
-            let path = stroke.set_props(&self.context, path);
-
-            self.document.push_element(record_number, path);
-        }
+        self.draw_figures(record_number, &figures, Some(record.point));
 
         Ok(self)
     }
@@ -1017,7 +1129,8 @@ impl crate::converter::Player for SVGPlayer {
             return Err(PlayError::invalid_record("aPoints[0] is not defined"));
         };
         let point = self.context.transform_point_l(point);
-        self.path = self.path.move_to(format!("{} {}", point.x, point.y));
+        let mut figures =
+            Data::new().move_to(format!("{} {}", point.x, point.y));
 
         let mut c = vec![];
 
@@ -1028,14 +1141,11 @@ impl crate::converter::Player for SVGPlayer {
                 )));
             };
 
-            self.context.graphics_environment.drawing.current_position =
-                point.clone();
-
             let point = self.context.transform_point_l(point);
             c.extend([point.x, point.y]);
 
             if c.len() % 3 == 0 {
-                self.path = self.path.curve_to(
+                figures = figures.curve_to(
                     c.iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
@@ -1046,6 +1156,9 @@ impl crate::converter::Player for SVGPlayer {
                 c = vec![];
             }
         }
+
+        let end = record.a_points.last().cloned();
+        self.draw_figures(record_number, &figures, end);
 
         Ok(self)
     }
@@ -1073,7 +1186,8 @@ impl crate::converter::Player for SVGPlayer {
             return Err(PlayError::invalid_record("aPoints[0] is not defined"));
         };
         let point = self.context.transform_point_s(point);
-        self.path = self.path.move_to(format!("{} {}", point.x, point.y));
+        let mut figures =
+            Data::new().move_to(format!("{} {}", point.x, point.y));
 
         let mut c = vec![];
 
@@ -1084,14 +1198,11 @@ impl crate::converter::Player for SVGPlayer {
                 )));
             };
 
-            self.context.graphics_environment.drawing.current_position =
-                point_s_to_point_l(point);
-
             let point = self.context.transform_point_s(point);
             c.extend([point.x, point.y]);
 
             if c.len() % 3 == 0 {
-                self.path = self.path.curve_to(
+                figures = figures.curve_to(
                     c.iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
@@ -1100,6 +1211,9 @@ impl crate::converter::Player for SVGPlayer {
                 c = vec![];
             }
         }
+
+        let end = record.a_points.last().map(point_s_to_point_l);
+        self.draw_figures(record_number, &figures, end);
 
         Ok(self)
     }
@@ -1120,22 +1234,7 @@ impl crate::converter::Player for SVGPlayer {
         }
 
         // MS-EMF 2.3.5.18: the curve starts from the current position.
-        // When the shared path buffer is still empty (e.g. PolyBezierTo
-        // is the first command after BeginPath, or it is emitted
-        // outside any path bracket), seed it with M(current position)
-        // so the resulting path data does not start with a curveto,
-        // which is invalid SVG.
-        if self.path.is_empty() {
-            let start = self.context.transform_point_l(
-                &self
-                    .context
-                    .graphics_environment
-                    .drawing
-                    .current_position
-                    .clone(),
-            );
-            self.path = self.path.move_to(format!("{} {}", start.x, start.y));
-        }
+        let mut figures = self.figure_from_current_position();
 
         let mut c = vec![];
 
@@ -1153,7 +1252,7 @@ impl crate::converter::Player for SVGPlayer {
             c.extend([point.x, point.y]);
 
             if c.len() % 3 == 0 {
-                self.path = self.path.curve_to(
+                figures = figures.curve_to(
                     c.iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
@@ -1162,6 +1261,9 @@ impl crate::converter::Player for SVGPlayer {
                 c = vec![];
             }
         }
+
+        let end = record.a_points.last().cloned();
+        self.draw_figures(record_number, &figures, end);
 
         Ok(self)
     }
@@ -1182,22 +1284,7 @@ impl crate::converter::Player for SVGPlayer {
         }
 
         // MS-EMF 2.3.5.19: the curve starts from the current position.
-        // When the shared path buffer is still empty (e.g. PolyBezierTo16
-        // is the first command after BeginPath, or it is emitted
-        // outside any path bracket), seed it with M(current position)
-        // so the resulting path data does not start with a curveto,
-        // which is invalid SVG.
-        if self.path.is_empty() {
-            let start = self.context.transform_point_l(
-                &self
-                    .context
-                    .graphics_environment
-                    .drawing
-                    .current_position
-                    .clone(),
-            );
-            self.path = self.path.move_to(format!("{} {}", start.x, start.y));
-        }
+        let mut figures = self.figure_from_current_position();
 
         let mut c = vec![];
 
@@ -1215,7 +1302,7 @@ impl crate::converter::Player for SVGPlayer {
             c.extend([point.x, point.y]);
 
             if c.len() % 3 == 0 {
-                self.path = self.path.curve_to(
+                figures = figures.curve_to(
                     c.iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
@@ -1224,6 +1311,9 @@ impl crate::converter::Player for SVGPlayer {
                 c = vec![];
             }
         }
+
+        let end = record.a_points.last().map(point_s_to_point_l);
+        self.draw_figures(record_number, &figures, end);
 
         Ok(self)
     }
@@ -1318,9 +1408,6 @@ impl crate::converter::Player for SVGPlayer {
                     )));
                 };
 
-                self.context.graphics_environment.drawing.current_position =
-                    point_s_to_point_l(&point);
-
                 let point = self.context.transform_point_s(&point);
                 points.push(as_point_string_from_point_s(&point));
                 current_point_index += 1;
@@ -1353,8 +1440,6 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = self.current_stroke();
-
         let mut point_index: usize = 0;
 
         for polyline_i in 0..record.number_of_polylines {
@@ -1369,7 +1454,7 @@ impl crate::converter::Player for SVGPlayer {
                 continue;
             }
 
-            let mut data = Data::new();
+            let mut figures = Data::new();
 
             let Some(first_point) = record.a_points.get(point_index) else {
                 return Err(PlayError::invalid_record(format!(
@@ -1378,7 +1463,8 @@ impl crate::converter::Player for SVGPlayer {
             };
 
             let first_point = self.context.transform_point_l(first_point);
-            data = data.move_to(format!("{} {}", first_point.x, first_point.y));
+            figures =
+                figures.move_to(format!("{} {}", first_point.x, first_point.y));
 
             for j in 1..point_count {
                 let idx = point_index + j as usize;
@@ -1389,16 +1475,12 @@ impl crate::converter::Player for SVGPlayer {
                 };
 
                 let point = self.context.transform_point_l(point);
-                data = data.line_to(format!("{} {}", point.x, point.y));
+                figures = figures.line_to(format!("{} {}", point.x, point.y));
             }
 
-            let path = Node::new("path")
-                .set("fill", "none")
-                .set("d", data.to_string());
-            let path = stroke.set_props(&self.context, path);
-
-            self.document.push_element(record_number, path);
             point_index += point_count as usize;
+            let end = record.a_points.get(point_index - 1).cloned();
+            self.draw_figures(record_number, &figures, end);
         }
 
         Ok(self)
@@ -1419,8 +1501,6 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = self.current_stroke();
-
         let mut point_index: usize = 0;
 
         for polyline_i in 0..record.number_of_polylines {
@@ -1435,7 +1515,7 @@ impl crate::converter::Player for SVGPlayer {
                 continue;
             }
 
-            let mut data = Data::new();
+            let mut figures = Data::new();
 
             let Some(first_point) = record.a_points.get(point_index) else {
                 return Err(PlayError::invalid_record(format!(
@@ -1444,7 +1524,8 @@ impl crate::converter::Player for SVGPlayer {
             };
 
             let first_point = self.context.transform_point_s(first_point);
-            data = data.move_to(format!("{} {}", first_point.x, first_point.y));
+            figures =
+                figures.move_to(format!("{} {}", first_point.x, first_point.y));
 
             for j in 1..point_count {
                 let idx = point_index + j as usize;
@@ -1455,16 +1536,13 @@ impl crate::converter::Player for SVGPlayer {
                 };
 
                 let point = self.context.transform_point_s(point);
-                data = data.line_to(format!("{} {}", point.x, point.y));
+                figures = figures.line_to(format!("{} {}", point.x, point.y));
             }
 
-            let path = Node::new("path")
-                .set("fill", "none")
-                .set("d", data.to_string());
-            let path = stroke.set_props(&self.context, path);
-
-            self.document.push_element(record_number, path);
             point_index += point_count as usize;
+            let end =
+                record.a_points.get(point_index - 1).map(point_s_to_point_l);
+            self.draw_figures(record_number, &figures, end);
         }
 
         Ok(self)
@@ -1528,9 +1606,6 @@ impl crate::converter::Player for SVGPlayer {
                 )));
             };
 
-            self.context.graphics_environment.drawing.current_position =
-                point.clone();
-
             let point = self.context.transform_point_l(point);
             points.push(as_point_string_from_point_l(&point));
         }
@@ -1576,9 +1651,6 @@ impl crate::converter::Player for SVGPlayer {
                 )));
             };
 
-            self.context.graphics_environment.drawing.current_position =
-                point_s_to_point_l(point);
-
             let point = self.context.transform_point_s(point);
             points.push(as_point_string_from_point_s(&point));
         }
@@ -1614,7 +1686,8 @@ impl crate::converter::Player for SVGPlayer {
         };
 
         let point = self.context.transform_point_l(point);
-        self.path = self.path.move_to(format!("{} {}", point.x, point.y));
+        let mut figures =
+            Data::new().move_to(format!("{} {}", point.x, point.y));
 
         for i in 1..record.count {
             let Some(point) = record.a_points.get(i as usize) else {
@@ -1623,12 +1696,12 @@ impl crate::converter::Player for SVGPlayer {
                 )));
             };
 
-            self.context.graphics_environment.drawing.current_position =
-                point.clone();
-
             let point = self.context.transform_point_l(point);
-            self.path = self.path.line_to(format!("{} {}", point.x, point.y));
+            figures = figures.line_to(format!("{} {}", point.x, point.y));
         }
+
+        let end = record.a_points.last().cloned();
+        self.draw_figures(record_number, &figures, end);
 
         Ok(self)
     }
@@ -1648,9 +1721,9 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let mut data = Data::new();
+        let mut figures = Data::new();
 
-        data = {
+        figures = {
             let Some(point) = record.a_points.first() else {
                 return Err(PlayError::invalid_record(
                     "aPoints[0] is not defined",
@@ -1659,7 +1732,7 @@ impl crate::converter::Player for SVGPlayer {
 
             let point = self.context.transform_point_s(point);
 
-            data.move_to(format!("{} {}", point.x, point.y))
+            figures.move_to(format!("{} {}", point.x, point.y))
         };
 
         for i in 1..record.count {
@@ -1670,15 +1743,11 @@ impl crate::converter::Player for SVGPlayer {
             };
 
             let point = self.context.transform_point_s(point);
-            data = data.line_to(format!("{} {}", point.x, point.y));
+            figures = figures.line_to(format!("{} {}", point.x, point.y));
         }
 
-        let stroke = self.current_stroke();
-        let path =
-            Node::new("path").set("fill", "none").set("d", data.to_string());
-        let path = stroke.set_props(&self.context, path);
-
-        self.document.push_element(record_number, path);
+        let end = record.a_points.last().map(point_s_to_point_l);
+        self.draw_figures(record_number, &figures, end);
 
         Ok(self)
     }
@@ -1698,6 +1767,8 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
+        let mut figures = self.figure_from_current_position();
+
         for i in 0..record.count {
             let Some(point) = record.a_points.get(i as usize) else {
                 return Err(PlayError::invalid_record(format!(
@@ -1709,8 +1780,11 @@ impl crate::converter::Player for SVGPlayer {
                 point.clone();
 
             let point = self.context.transform_point_l(point);
-            self.path = self.path.line_to(format!("{} {}", point.x, point.y));
+            figures = figures.line_to(format!("{} {}", point.x, point.y));
         }
+
+        let end = record.a_points.last().cloned();
+        self.draw_figures(record_number, &figures, end);
 
         Ok(self)
     }
@@ -1730,6 +1804,8 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
+        let mut figures = self.figure_from_current_position();
+
         for i in 0..record.count {
             let Some(point) = record.a_points.get(i as usize) else {
                 return Err(PlayError::invalid_record(format!(
@@ -1741,8 +1817,11 @@ impl crate::converter::Player for SVGPlayer {
                 point_s_to_point_l(point);
 
             let point = self.context.transform_point_s(point);
-            self.path = self.path.line_to(format!("{} {}", point.x, point.y));
+            figures = figures.line_to(format!("{} {}", point.x, point.y));
         }
+
+        let end = record.a_points.last().map(point_s_to_point_l);
+        self.draw_figures(record_number, &figures, end);
 
         Ok(self)
     }
@@ -1763,24 +1842,10 @@ impl crate::converter::Player for SVGPlayer {
             self.context.graphics_environment.drawing.polyfill_mode,
         );
 
-        let top_left =
-            self.context.transform_point_l(&wmf_core::parser::PointL {
-                x: record.bx.left,
-                y: record.bx.top,
-            });
-        let bottom_right =
-            self.context.transform_point_l(&wmf_core::parser::PointL {
-                x: record.bx.right,
-                y: record.bx.bottom,
-            });
-
-        let rect = Node::new("rect")
+        let rect = self
+            .rectangle_node(&record.bx)
             .set("fill", fill.as_str())
-            .set("fill-rule", fill_rule.as_str())
-            .set("x", top_left.x.to_string())
-            .set("y", top_left.y.to_string())
-            .set("width", (bottom_right.x - top_left.x).to_string())
-            .set("height", (bottom_right.y - top_left.y).to_string());
+            .set("fill-rule", fill_rule.as_str());
         let rect = stroke.set_props(&self.context, rect);
 
         self.document.push_element(record_number, rect);
@@ -1853,7 +1918,7 @@ impl crate::converter::Player for SVGPlayer {
         let path = Node::new("path")
             .set("fill", fill.as_str())
             .set("fill-rule", fill_rule.as_str())
-            .set("d", self.path.to_string());
+            .set("d", self.path.close_open_figures().to_string());
         let path = stroke.set_props(&self.context, path);
 
         self.document.push_element(record_number, path);
@@ -2066,13 +2131,17 @@ impl crate::converter::Player for SVGPlayer {
     ) -> Result<Self, PlayError> {
         let font = match record.elw {
             crate::parser::ELW::LogFontExDv(v) => {
-                v.first().expect("should be set").clone()
+                let font = v.into_iter().next().expect("should be set");
+
+                font.log_font_ex.log_font
             }
-            crate::parser::ELW::LogFontPanose(v) => v.into(),
+            crate::parser::ELW::LogFontPanose(v) => v.log_font,
         };
 
-        self.emf_object_table
-            .set(record.ih_fonts as usize, GraphicsObject::LogFontExDv(font))?;
+        self.emf_object_table.set(
+            record.ih_fonts as usize,
+            GraphicsObject::LogFont(Arc::new(font)),
+        )?;
 
         Ok(self)
     }
@@ -2201,10 +2270,7 @@ impl crate::converter::Player for SVGPlayer {
             //     self.selected_emf_object.color_space_w = v.into();
             // }
             GraphicsObject::LogFont(v) => {
-                self.selected_emf_object.font = v.into();
-            }
-            GraphicsObject::LogFontExDv(v) => {
-                self.selected_emf_object.font_ex_dv = v.into();
+                self.selected_emf_object.font = v;
             }
             GraphicsObject::LogPalette(v) => {
                 self.selected_emf_object.palette = v.into();
@@ -2359,6 +2425,7 @@ impl crate::converter::Player for SVGPlayer {
         // until EndPath or AbortPath. Subsequent MoveToEx/LineTo
         // records must keep accumulating into the same path.
         self.path = self.path.close();
+        self.path_end = None;
 
         Ok(self)
     }
@@ -2477,6 +2544,7 @@ impl crate::converter::Player for SVGPlayer {
             let point = self.context.transform_point_l(&record.offset);
 
             self.path = self.path.move_to(format!("{} {}", point.x, point.y));
+            self.path_end = Some(record.offset);
         }
 
         Ok(self)
@@ -2525,13 +2593,13 @@ impl crate::converter::Player for SVGPlayer {
         let mut current = record.saved_dc;
 
         while current < 0 {
-            let Some(context) = self.context_stack.pop() else {
+            let Some(saved) = self.context_stack.pop() else {
                 return Err(PlayError::invalid_record(
                     "device context to restore is not saved.",
                 ));
             };
 
-            self.context = context;
+            (self.context, self.selected_emf_object) = saved;
             current += 1;
         }
 
@@ -2555,7 +2623,8 @@ impl crate::converter::Player for SVGPlayer {
             )));
         }
 
-        self.context_stack.push(self.context.clone());
+        self.context_stack
+            .push((self.context.clone(), self.selected_emf_object.clone()));
 
         Ok(self)
     }
@@ -2570,14 +2639,18 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SCALEVIEWPORTEXTEX,
     ) -> Result<Self, PlayError> {
-        let extent =
-            &mut self.context.graphics_environment.regions.viewport.extent;
+        if self.has_variable_extents() {
+            let extent =
+                &mut self.context.graphics_environment.regions.viewport.extent;
 
-        *extent = Self::scale_extent(
-            extent,
-            (record.x_num, record.x_denom),
-            (record.y_num, record.y_denom),
-        );
+            *extent = Self::scale_extent(
+                extent,
+                (record.x_num, record.x_denom),
+                (record.y_num, record.y_denom),
+            );
+
+            self.context.apply_transformation();
+        }
 
         Ok(self)
     }
@@ -2592,14 +2665,18 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SCALEWINDOWEXTEX,
     ) -> Result<Self, PlayError> {
-        let extent =
-            &mut self.context.graphics_environment.regions.window.extent;
+        if self.has_variable_extents() {
+            let extent =
+                &mut self.context.graphics_environment.regions.window.extent;
 
-        *extent = Self::scale_extent(
-            extent,
-            (record.x_num, record.x_denom),
-            (record.y_num, record.y_denom),
-        );
+            *extent = Self::scale_extent(
+                extent,
+                (record.x_num, record.x_denom),
+                (record.y_num, record.y_denom),
+            );
+
+            self.context.apply_transformation();
+        }
 
         Ok(self)
     }
@@ -2767,6 +2844,17 @@ impl crate::converter::Player for SVGPlayer {
         self.context.graphics_environment.drawing.mapping_mode =
             record.map_mode;
 
+        // MM_TEXT maps a unit to a pixel, whatever extents a previous mode
+        // has left behind.
+        if record.map_mode == MapMode::MM_TEXT {
+            let extent = self.initial_extent();
+            let regions = &mut self.context.graphics_environment.regions;
+
+            regions.viewport.extent = extent.clone();
+            regions.window.extent = extent;
+            self.context.apply_transformation();
+        }
+
         Ok(self)
     }
 
@@ -2907,10 +2995,7 @@ impl crate::converter::Player for SVGPlayer {
         // the mapping mode is MM_ISOTROPIC or MM_ANISOTROPIC. In every
         // other mapping mode the extent is fixed and this record is
         // ignored.
-        if matches!(
-            self.context.graphics_environment.drawing.mapping_mode,
-            MapMode::MM_ISOTROPIC | MapMode::MM_ANISOTROPIC
-        ) {
+        if self.has_variable_extents() {
             self.context.graphics_environment.regions.viewport.extent =
                 record.extent;
 
@@ -2954,10 +3039,7 @@ impl crate::converter::Player for SVGPlayer {
         // mapping mode is MM_ISOTROPIC or MM_ANISOTROPIC. In every
         // other mapping mode the extent is fixed and this record is
         // ignored.
-        if matches!(
-            self.context.graphics_environment.drawing.mapping_mode,
-            MapMode::MM_ISOTROPIC | MapMode::MM_ANISOTROPIC
-        ) {
+        if self.has_variable_extents() {
             self.context.graphics_environment.regions.window.extent =
                 record.extent;
 
@@ -3001,31 +3083,20 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_MODIFYWORLDTRANSFORM,
     ) -> Result<Self, PlayError> {
-        let (a, b) = match record.modify_world_transform_mode {
-            ModifyWorldTransformMode::MWT_IDENTITY => {
-                // NOOP
-                return Ok(self);
-            }
+        let world = &self.context.world_transform;
+
+        self.context.world_transform = match record.modify_world_transform_mode
+        {
+            ModifyWorldTransformMode::MWT_IDENTITY => XForm::default(),
             ModifyWorldTransformMode::MWT_LEFTMULTIPLY => {
-                (record.x_form, self.context.xform.clone())
+                record.x_form.then(world)
             }
             ModifyWorldTransformMode::MWT_RIGHTMULTIPLY => {
-                (self.context.xform.clone(), record.x_form)
+                world.then(&record.x_form)
             }
-            ModifyWorldTransformMode::MWT_SET => {
-                self.context.xform = record.x_form;
-                return Ok(self);
-            }
+            ModifyWorldTransformMode::MWT_SET => record.x_form,
         };
-
-        self.context.xform = XForm {
-            m11: a.m11 * b.m11 + a.m12 * b.m21,
-            m12: a.m11 * b.m12 + a.m12 * b.m22,
-            m21: a.m21 * b.m11 + a.m22 * b.m21,
-            m22: a.m21 * b.m12 + a.m22 * b.m22,
-            dx: a.dx * b.m11 + a.dy * b.m21 + b.dx,
-            dy: a.dy * b.m12 + a.dy * b.m22 + b.dy,
-        };
+        self.context.apply_transformation();
 
         Ok(self)
     }
@@ -3040,7 +3111,8 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SETWORLDTRANSFORM,
     ) -> Result<Self, PlayError> {
-        self.context.xform = record.x_form;
+        self.context.world_transform = record.x_form;
+        self.context.apply_transformation();
 
         Ok(self)
     }
@@ -3124,34 +3196,34 @@ mod tests {
 
     #[test]
     fn scale_extent_keeps_extreme_factors_in_range() {
-        const NEGATIVE_100: u32 = (-100_i32).cast_unsigned();
-        const MAX: u32 = i32::MAX.cast_unsigned();
-
         // (extent, num, denom, expected)
         let cases = [
-            (100, 2, 1, 200),
+            (100_i32, 2, 1, 200),
             (100, 1, 3, 33),
-            (100, -1, 2, 50),
-            (NEGATIVE_100, 2, 1, 200),
+            // A negative extent flips the axis, so the sign is kept.
+            (100, -1, 2, -50),
+            (-100, 2, 1, -200),
+            (-100, -2, 1, 200),
             (0, i32::MAX, 1, 0),
-            (1, i32::MIN, -1, MAX),
+            (1, i32::MIN, -1, i32::MAX),
             (1, 1, i32::MIN, 0),
             // The product exceeds i32 but the result does not.
             (100_000, 100_000, 100_000, 100_000),
-            (1, i32::MAX, 1, MAX),
-            (2, i32::MAX, 1, MAX),
-            (0x8000_0000, i32::MIN, 1, MAX),
+            (1, i32::MAX, 1, i32::MAX),
+            (2, i32::MAX, 1, i32::MAX),
+            (-2, i32::MAX, 1, i32::MIN),
+            (i32::MIN, i32::MIN, 1, i32::MAX),
         ];
 
         for (extent, num, denom, expected) in cases {
             let scaled = SVGPlayer::scale_extent(
-                &SizeL { cx: extent, cy: 1 },
+                &SizeL { cx: extent.cast_unsigned(), cy: 1 },
                 (num, denom),
                 (1, 1),
             );
 
             assert_eq!(
-                (scaled.cx, scaled.cy),
+                (scaled.cx.cast_signed(), scaled.cy),
                 (expected, 1),
                 "{extent} * {num} / {denom}",
             );

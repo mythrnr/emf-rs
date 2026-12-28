@@ -256,3 +256,107 @@ fn convert_drives_player_default_handlers() {
         "rectangle:1",
     );
 }
+
+/// Hands out at most `chunk` bytes per call, as pipes and sockets do.
+struct ChunkedReader<'a> {
+    data: &'a [u8],
+    chunk: usize,
+}
+
+impl embedded_io::ErrorType for ChunkedReader<'_> {
+    type Error = core::convert::Infallible;
+}
+
+impl emf_core::Read for ChunkedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let len = self.data.len().min(self.chunk).min(buf.len());
+        let (head, tail) = self.data.split_at(len);
+        buf[..len].copy_from_slice(head);
+        self.data = tail;
+
+        Ok(len)
+    }
+}
+
+#[test]
+fn input_is_read_to_the_end_whatever_the_size_of_a_read() {
+    let mut records =
+        vec![crate::support::record(EMR_RECTANGLE, &[10, 20, 150, 120]); 1000];
+    records.push(crate::support::record(crate::support::EMR_EOF, &[0, 0]));
+    let data = emf_binary(100, 100, &records);
+    let expected = emf_core::converter::convert_to_svg(data.as_slice())
+        .expect("conversion failed");
+
+    for chunk in [1, 100, 8191, 8192, 8193] {
+        let reader = ChunkedReader { data: &data, chunk };
+        let svg = emf_core::converter::convert_to_svg(reader)
+            .unwrap_or_else(|err| panic!("chunks of {chunk} bytes: {err}"));
+
+        assert_eq!(svg, expected, "chunks of {chunk} bytes");
+    }
+}
+
+#[test]
+fn a_further_header_is_skipped() {
+    let data = emf_binary(100, 100, &[
+        crate::support::emf_header(50, 50),
+        crate::support::record(EMR_RECTANGLE, &[10, 20, 150, 120]),
+        crate::support::record(crate::support::EMR_EOF, &[0, 0]),
+    ]);
+    let svg = emf_core::converter::convert_to_svg(data.as_slice())
+        .expect("conversion failed");
+    let svg = String::from_utf8(svg).expect("SVG output is not UTF-8");
+
+    assert!(svg.contains(r#"viewBox="0 0 100 100""#), "{svg}");
+    assert_eq!(svg.matches("<rect ").count(), 1, "{svg}");
+}
+
+/// Fails once it has handed out all of its data.
+struct FailingReader<'a>(&'a [u8]);
+
+#[derive(Debug)]
+struct Disconnected;
+
+impl core::fmt::Display for Disconnected {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("disconnected")
+    }
+}
+
+impl core::error::Error for Disconnected {}
+
+impl embedded_io::Error for Disconnected {
+    fn kind(&self) -> embedded_io::ErrorKind {
+        embedded_io::ErrorKind::ConnectionReset
+    }
+}
+
+impl embedded_io::ErrorType for FailingReader<'_> {
+    type Error = Disconnected;
+}
+
+impl emf_core::Read for FailingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        if self.0.is_empty() {
+            return Err(Disconnected);
+        }
+
+        let len = self.0.len().min(buf.len());
+        let (head, tail) = self.0.split_at(len);
+        buf[..len].copy_from_slice(head);
+        self.0 = tail;
+
+        Ok(len)
+    }
+}
+
+#[test]
+fn a_failed_read_is_not_taken_for_the_end_of_the_input() {
+    let data = emf_binary(100, 100, &[crate::support::record(
+        crate::support::EMR_EOF,
+        &[0, 0],
+    )]);
+    let result = emf_core::converter::convert_to_svg(FailingReader(&data));
+
+    assert!(matches!(result, Err(ConvertError::IoError { .. })), "{result:?}");
+}

@@ -144,14 +144,43 @@ impl Data {
         self.0.push_str(&param.0);
     }
 
-    /// https://www.w3.org/TR/SVG/paths.html#PathDataClosePathCommand
-    pub fn close(mut self) -> Self {
-        if !self.0.is_empty() {
+    /// Adds the commands of `other` behind those of `self`.
+    pub fn append(mut self, other: &Self) -> Self {
+        if !self.0.is_empty() && !other.0.is_empty() {
             self.0.push(' ');
         }
 
-        self.0.push('Z');
+        self.0.push_str(&other.0);
         self
+    }
+
+    /// Closes the current figure. Empty path data has none, and a
+    /// close command at its start would make it invalid.
+    ///
+    /// https://www.w3.org/TR/SVG/paths.html#PathDataClosePathCommand
+    pub fn close(mut self) -> Self {
+        if !self.0.is_empty() {
+            self.0.push_str(" Z");
+        }
+
+        self
+    }
+
+    /// Closes every figure that is still open. A figure without lines and
+    /// curves has nothing to close: with square line caps,
+    /// closing it would make it visible as a dot.
+    pub fn close_open_figures(&self) -> Self {
+        self.0
+            .split('M')
+            .map(str::trim)
+            .filter(|figure| !figure.is_empty())
+            .fold(Self::new(), |data, figure| {
+                let is_open =
+                    figure.contains(['L', 'C', 'A']) && !figure.ends_with('Z');
+                let data = data.move_to(figure);
+
+                if is_open { data.close() } else { data }
+            })
     }
 
     /// https://www.w3.org/TR/SVG/paths.html#PathDataCubicBezierCommands

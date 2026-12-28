@@ -1,0 +1,1135 @@
+//! Checks that the state of the playback device context (path bracket,
+//! transforms, selected objects) reaches the elements that are drawn.
+
+use emf_core::converter::{ConvertError, convert_to_svg};
+
+use crate::support::{EMR_EOF, EMR_RECTANGLE, emf_binary, record};
+
+const EMR_POLYBEZIER: u32 = 0x0000_0002;
+const EMR_POLYGON: u32 = 0x0000_0003;
+const EMR_POLYLINE: u32 = 0x0000_0004;
+const EMR_POLYBEZIERTO: u32 = 0x0000_0005;
+const EMR_POLYLINETO: u32 = 0x0000_0006;
+const EMR_POLYPOLYLINE: u32 = 0x0000_0007;
+const EMR_SETWINDOWEXTEX: u32 = 0x0000_0009;
+const EMR_SETWINDOWORGEX: u32 = 0x0000_000A;
+const EMR_SETVIEWPORTEXTEX: u32 = 0x0000_000B;
+const EMR_SETVIEWPORTORGEX: u32 = 0x0000_000C;
+const EMR_SETMAPMODE: u32 = 0x0000_0011;
+const EMR_MOVETOEX: u32 = 0x0000_001B;
+const EMR_SCALEVIEWPORTEXTEX: u32 = 0x0000_001F;
+const EMR_SCALEWINDOWEXTEX: u32 = 0x0000_0020;
+const EMR_SAVEDC: u32 = 0x0000_0021;
+const EMR_RESTOREDC: u32 = 0x0000_0022;
+const EMR_SETWORLDTRANSFORM: u32 = 0x0000_0023;
+const EMR_MODIFYWORLDTRANSFORM: u32 = 0x0000_0024;
+const EMR_SELECTOBJECT: u32 = 0x0000_0025;
+const EMR_CREATEPEN: u32 = 0x0000_0026;
+const EMR_CREATEBRUSHINDIRECT: u32 = 0x0000_0027;
+const EMR_ELLIPSE: u32 = 0x0000_002A;
+const EMR_LINETO: u32 = 0x0000_0036;
+const EMR_BEGINPATH: u32 = 0x0000_003B;
+const EMR_ENDPATH: u32 = 0x0000_003C;
+const EMR_CLOSEFIGURE: u32 = 0x0000_003D;
+const EMR_STROKEANDFILLPATH: u32 = 0x0000_003F;
+const EMR_STROKEPATH: u32 = 0x0000_0040;
+const EMR_BITBLT: u32 = 0x0000_004C;
+const EMR_STRETCHDIBITS: u32 = 0x0000_0051;
+const EMR_EXTCREATEFONTINDIRECTW: u32 = 0x0000_0052;
+const EMR_EXTTEXTOUTW: u32 = 0x0000_0054;
+const EMR_POLYBEZIER16: u32 = 0x0000_0055;
+const EMR_POLYGON16: u32 = 0x0000_0056;
+const EMR_POLYLINE16: u32 = 0x0000_0057;
+const EMR_POLYBEZIERTO16: u32 = 0x0000_0058;
+const EMR_POLYLINETO16: u32 = 0x0000_0059;
+const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
+const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
+const EMR_EXTCREATEPEN: u32 = 0x0000_005F;
+const EMR_ALPHABLEND: u32 = 0x0000_0072;
+
+const MM_TEXT: i32 = 1;
+const MM_ISOTROPIC: i32 = 7;
+const MM_ANISOTROPIC: i32 = 8;
+const MWT_RIGHTMULTIPLY: i32 = 3;
+const SYSTEM_FONT: i32 = i32::MIN + 0x0D;
+
+fn convert(mut records: Vec<Vec<u8>>) -> Result<String, ConvertError> {
+    records.push(record(EMR_EOF, &[0, 0]));
+
+    convert_to_svg(emf_binary(100, 100, &records).as_slice())
+        .map(|svg| String::from_utf8(svg).expect("SVG output is not UTF-8"))
+}
+
+fn draw(records: Vec<Vec<u8>>) -> String {
+    convert(records).expect("conversion failed")
+}
+
+/// Returns the values of every attribute called `name`, in document order.
+fn attributes<'a>(svg: &'a str, name: &str) -> Vec<&'a str> {
+    svg.split(&format!(r#" {name}=""#))
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap_or_default())
+        .collect()
+}
+
+fn path_data(records: Vec<Vec<u8>>) -> Vec<String> {
+    attributes(&draw(records), "d").into_iter().map(str::to_owned).collect()
+}
+
+/// Turns by about 53 degrees, with coordinates that stay integers for
+/// multiples of five.
+const ROTATION: [f32; 6] = [0.6, 0.8, -0.8, 0.6, 0.0, 0.0];
+
+fn point_s(x: i16, y: i16) -> i32 {
+    i32::from(y) << 16 | i32::from(x.cast_unsigned())
+}
+
+/// Builds a record of Bounds, the number of points and the points.
+fn points(record_type: u32, points: &[(i32, i32)]) -> Vec<u8> {
+    let mut params = vec![0, 0, 100, 100];
+    params.push(i32::try_from(points.len()).expect("too many points"));
+    params.extend(points.iter().flat_map(|(x, y)| [*x, *y]));
+    record(record_type, &params)
+}
+
+/// The 16-bit variant of `points`.
+fn points_16(record_type: u32, points: &[(i16, i16)]) -> Vec<u8> {
+    let mut params = vec![0, 0, 100, 100];
+    params.push(i32::try_from(points.len()).expect("too many points"));
+    params.extend(points.iter().map(|(x, y)| point_s(*x, *y)));
+    record(record_type, &params)
+}
+
+/// Wraps `records` in a path bracket and strokes the path.
+fn stroked_path(records: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut all = vec![record(EMR_BEGINPATH, &[])];
+    all.extend_from_slice(records);
+    all.push(record(EMR_ENDPATH, &[]));
+    all.push(record(EMR_STROKEPATH, &[0, 0, 100, 100]));
+    all
+}
+
+fn transform(m: [f32; 6]) -> Vec<i32> {
+    m.map(|v| v.to_bits().cast_signed()).to_vec()
+}
+
+fn set_world(m: [f32; 6]) -> Vec<u8> {
+    record(EMR_SETWORLDTRANSFORM, &transform(m))
+}
+
+fn modify_world(m: [f32; 6], mode: i32) -> Vec<u8> {
+    let mut params = transform(m);
+    params.push(mode);
+    record(EMR_MODIFYWORLDTRANSFORM, &params)
+}
+
+/// Creates the font "A" at index 1 of the object table.
+fn create_font(height: i32, escapement: i32, orientation: i32) -> Vec<u8> {
+    let mut params = vec![1, height, 0, escapement, orientation, 400, 0, 0];
+    params.push(i32::from(b'A'));
+    params.resize(81, 0);
+    record(EMR_EXTCREATEFONTINDIRECTW, &params)
+}
+
+/// Draws "Hi" at (`x`, `y`).
+fn text(x: i32, y: i32) -> Vec<u8> {
+    record(EMR_EXTTEXTOUTW, &[
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        x,
+        y,
+        2,
+        60,
+        0,
+        64,
+        0x0069_0048,
+        5,
+        5,
+    ])
+}
+
+#[test]
+fn lines_and_curves_are_drawn_in_and_outside_of_a_path() {
+    let cases = [
+        ("EMR_LINETO", record(EMR_LINETO, &[3, 4]), "M 1 2 L 3 4"),
+        (
+            "EMR_POLYLINETO",
+            points(EMR_POLYLINETO, &[(3, 4), (5, 6)]),
+            "M 1 2 L 3 4 L 5 6",
+        ),
+        (
+            "EMR_POLYLINETO16",
+            points_16(EMR_POLYLINETO16, &[(3, 4), (5, 6)]),
+            "M 1 2 L 3 4 L 5 6",
+        ),
+        (
+            "EMR_POLYBEZIERTO",
+            points(EMR_POLYBEZIERTO, &[(3, 4), (5, 6), (7, 8)]),
+            "M 1 2 C 3 4 5 6 7 8",
+        ),
+        (
+            "EMR_POLYBEZIERTO16",
+            points_16(EMR_POLYBEZIERTO16, &[(3, 4), (5, 6), (7, 8)]),
+            "M 1 2 C 3 4 5 6 7 8",
+        ),
+        (
+            "EMR_POLYLINE",
+            points(EMR_POLYLINE, &[(3, 4), (5, 6)]),
+            "M 3 4 L 5 6",
+        ),
+        (
+            "EMR_POLYLINE16",
+            points_16(EMR_POLYLINE16, &[(3, 4), (5, 6)]),
+            "M 3 4 L 5 6",
+        ),
+        (
+            "EMR_POLYBEZIER",
+            points(EMR_POLYBEZIER, &[(1, 1), (3, 4), (5, 6), (7, 8)]),
+            "M 1 1 C 3 4 5 6 7 8",
+        ),
+        (
+            "EMR_POLYBEZIER16",
+            points_16(EMR_POLYBEZIER16, &[(1, 1), (3, 4), (5, 6), (7, 8)]),
+            "M 1 1 C 3 4 5 6 7 8",
+        ),
+    ];
+
+    for (desc, drawing, expected) in cases {
+        let start = record(EMR_MOVETOEX, &[1, 2]);
+
+        assert_eq!(
+            path_data(vec![start.clone(), drawing.clone()]),
+            [expected],
+            "{desc} outside of a path",
+        );
+
+        let mut records = vec![start];
+        records.extend(stroked_path(&[drawing]));
+        assert_eq!(path_data(records), [expected], "{desc} in a path");
+    }
+}
+
+#[test]
+fn polylines_are_separate_elements_only_outside_of_a_path() {
+    let cases = [
+        (
+            "EMR_POLYPOLYLINE",
+            record(EMR_POLYPOLYLINE, &[
+                0, 0, 100, 100, 2, 4, 2, 2, 1, 2, 3, 4, 5, 6, 7, 8,
+            ]),
+        ),
+        (
+            "EMR_POLYPOLYLINE16",
+            record(EMR_POLYPOLYLINE16, &[
+                0,
+                0,
+                100,
+                100,
+                2,
+                4,
+                2,
+                2,
+                point_s(1, 2),
+                point_s(3, 4),
+                point_s(5, 6),
+                point_s(7, 8),
+            ]),
+        ),
+    ];
+
+    for (desc, drawing) in cases {
+        assert_eq!(
+            path_data(vec![drawing.clone()]),
+            ["M 1 2 L 3 4", "M 5 6 L 7 8"],
+            "{desc} outside of a path",
+        );
+        assert_eq!(
+            path_data(stroked_path(&[drawing])),
+            ["M 1 2 L 3 4 M 5 6 L 7 8"],
+            "{desc} in a path",
+        );
+    }
+}
+
+#[test]
+fn a_finished_path_is_not_extended() {
+    let records = vec![
+        record(EMR_BEGINPATH, &[]),
+        record(EMR_MOVETOEX, &[1, 2]),
+        record(EMR_LINETO, &[3, 4]),
+        record(EMR_ENDPATH, &[]),
+        points(EMR_POLYLINE, &[(5, 6), (7, 8)]),
+        points(EMR_POLYLINETO, &[(9, 9)]),
+        record(EMR_STROKEPATH, &[0, 0, 100, 100]),
+    ];
+
+    assert_eq!(path_data(records), [
+        "M 5 6 L 7 8",
+        "M 3 4 L 9 9",
+        "M 1 2 L 3 4",
+    ]);
+}
+
+#[test]
+fn a_path_continues_only_from_the_current_position() {
+    let polylines =
+        record(EMR_POLYPOLYLINE, &[0, 0, 100, 100, 1, 2, 2, 10, 10, 20, 20]);
+    let polylines_16 = record(EMR_POLYPOLYLINE16, &[
+        0,
+        0,
+        100,
+        100,
+        1,
+        2,
+        2,
+        point_s(10, 10),
+        point_s(20, 20),
+    ]);
+    // These records do not move the current position.
+    let cases = [
+        ("EMR_POLYLINE", points(EMR_POLYLINE, &[(10, 10), (20, 20)])),
+        ("EMR_POLYLINE16", points_16(EMR_POLYLINE16, &[(10, 10), (20, 20)])),
+        ("EMR_POLYPOLYLINE", polylines),
+        ("EMR_POLYPOLYLINE16", polylines_16),
+    ];
+
+    for (desc, polyline) in cases {
+        let records = stroked_path(&[
+            record(EMR_MOVETOEX, &[1, 2]),
+            polyline,
+            record(EMR_LINETO, &[30, 0]),
+            record(EMR_LINETO, &[40, 0]),
+        ]);
+
+        assert_eq!(
+            path_data(records),
+            ["M 1 2 M 10 10 L 20 20 M 1 2 L 30 0 L 40 0"],
+            "{desc}",
+        );
+    }
+
+    let records = stroked_path(&[
+        record(EMR_MOVETOEX, &[0, 0]),
+        record(EMR_LINETO, &[10, 0]),
+        record(EMR_LINETO, &[10, 10]),
+        record(EMR_CLOSEFIGURE, &[]),
+        record(EMR_LINETO, &[50, 50]),
+    ]);
+    let expected = "M 0 0 L 10 0 L 10 10 Z M 10 10 L 50 50";
+    assert_eq!(path_data(records), [expected]);
+
+    // Curves and polygons leave the current position alone as well.
+    let corners = [(60, 60), (90, 60), (90, 90)];
+    let corners_16 = corners.map(|(x, y)| point_s(x, y));
+    let mut polygons_16 = vec![0, 0, 100, 100, 1, 3, 3];
+    polygons_16.extend(corners_16);
+    let polygon = corners.map(|(x, y)| (i32::from(x), i32::from(y)));
+
+    for (desc, shape, figure) in [
+        ("EMR_POLYGON", points(EMR_POLYGON, &polygon), ""),
+        ("EMR_POLYGON16", points_16(EMR_POLYGON16, &corners), ""),
+        ("EMR_POLYPOLYGON16", record(EMR_POLYPOLYGON16, &polygons_16), ""),
+        (
+            "EMR_POLYBEZIER",
+            points(EMR_POLYBEZIER, &[(1, 1), (2, 2), (3, 3), (4, 4)]),
+            " M 1 1 C 2 2 3 3 4 4 M 10 0",
+        ),
+        (
+            "EMR_POLYBEZIER16",
+            points_16(EMR_POLYBEZIER16, &[(1, 1), (2, 2), (3, 3), (4, 4)]),
+            " M 1 1 C 2 2 3 3 4 4 M 10 0",
+        ),
+    ] {
+        let records = stroked_path(&[
+            record(EMR_MOVETOEX, &[0, 0]),
+            record(EMR_LINETO, &[10, 0]),
+            shape,
+            record(EMR_LINETO, &[10, 10]),
+        ]);
+
+        assert_eq!(
+            path_data(records),
+            [format!("M 0 0 L 10 0{figure} L 10 10")],
+            "{desc}",
+        );
+    }
+}
+
+#[test]
+fn open_figures_are_closed_when_a_path_is_stroked_and_filled() {
+    let figures = [
+        record(EMR_MOVETOEX, &[0, 0]),
+        record(EMR_LINETO, &[10, 0]),
+        record(EMR_LINETO, &[10, 10]),
+        record(EMR_CLOSEFIGURE, &[]),
+        record(EMR_MOVETOEX, &[20, 0]),
+        record(EMR_LINETO, &[30, 0]),
+        record(EMR_LINETO, &[30, 10]),
+        record(EMR_MOVETOEX, &[40, 40]),
+    ];
+    let path = |draw: u32| {
+        let mut records = vec![record(EMR_BEGINPATH, &[])];
+        records.extend_from_slice(&figures);
+        records.push(record(EMR_ENDPATH, &[]));
+        records.push(record(draw, &[0, 0, 100, 100]));
+        records
+    };
+
+    // A figure without a line has nothing to close.
+    let closed = "M 0 0 L 10 0 L 10 10 Z M 20 0 L 30 0 L 30 10 Z M 40 40";
+    assert_eq!(path_data(path(EMR_STROKEANDFILLPATH)), [closed]);
+    let open = "M 0 0 L 10 0 L 10 10 Z M 20 0 L 30 0 L 30 10 M 40 40";
+    assert_eq!(path_data(path(EMR_STROKEPATH)), [open]);
+
+    let curve = points(EMR_POLYBEZIER, &[(1, 1), (3, 4), (5, 6), (7, 8)]);
+    assert_eq!(
+        path_data(vec![
+            record(EMR_BEGINPATH, &[]),
+            curve,
+            record(EMR_ENDPATH, &[]),
+            record(EMR_STROKEANDFILLPATH, &[0, 0, 100, 100]),
+        ]),
+        ["M 1 1 C 3 4 5 6 7 8 Z"],
+    );
+}
+
+#[test]
+fn closing_a_figure_of_an_empty_path_draws_nothing() {
+    let svg = draw(stroked_path(&[record(EMR_CLOSEFIGURE, &[])]));
+
+    assert!(!svg.contains("<path"), "{svg}");
+}
+
+/// Returns x, y, width and height of the only shape in `svg`.
+fn area(svg: &str) -> [&str; 4] {
+    ["x", "y", "width", "height"].map(|name| {
+        let values = attributes(svg, name);
+        assert_eq!(values.len(), 1, "{name}: {svg}");
+        values[0]
+    })
+}
+
+#[test]
+fn mapping_records_place_a_rectangle() {
+    let anisotropic = || record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]);
+    // (description, records, expected x, y, width, height)
+    let cases = [
+        (
+            "Window with the y axis pointing up",
+            vec![
+                anisotropic(),
+                record(EMR_SETWINDOWEXTEX, &[100, -100]),
+                record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+            ],
+            ["10", "50", "20", "30"],
+        ),
+        (
+            "Viewport with the x axis pointing left",
+            vec![
+                anisotropic(),
+                record(EMR_SETVIEWPORTEXTEX, &[-100, 100]),
+                record(EMR_SETVIEWPORTORGEX, &[100, 0]),
+            ],
+            ["70", "20", "20", "30"],
+        ),
+        (
+            "Scaled viewport",
+            vec![anisotropic(), record(EMR_SCALEVIEWPORTEXTEX, &[2, 1, 4, 1])],
+            ["20", "80", "40", "120"],
+        ),
+        (
+            "Scaled window",
+            vec![anisotropic(), record(EMR_SCALEWINDOWEXTEX, &[2, 1, 10, 1])],
+            ["5", "2", "10", "3"],
+        ),
+        (
+            "Scaled window with the y axis pointing up",
+            vec![
+                anisotropic(),
+                record(EMR_SETWINDOWEXTEX, &[100, -100]),
+                record(EMR_SCALEWINDOWEXTEX, &[1, 1, 1, 10]),
+                record(EMR_SETVIEWPORTORGEX, &[0, 500]),
+            ],
+            ["10", "0", "20", "300"],
+        ),
+        (
+            "Scaled viewport of the isotropic mode",
+            vec![
+                record(EMR_SETMAPMODE, &[MM_ISOTROPIC]),
+                record(EMR_SCALEVIEWPORTEXTEX, &[2, 1, 4, 1]),
+            ],
+            ["20", "80", "40", "120"],
+        ),
+        (
+            "Window with an origin",
+            vec![
+                anisotropic(),
+                record(EMR_SETVIEWPORTEXTEX, &[200, 300]),
+                record(EMR_SETWINDOWORGEX, &[5, 6]),
+            ],
+            ["10", "42", "40", "90"],
+        ),
+        (
+            "Window without an extent",
+            vec![anisotropic(), record(EMR_SETWINDOWEXTEX, &[0, 0])],
+            ["10", "20", "20", "30"],
+        ),
+        (
+            "Extents are ignored in a fixed mapping mode",
+            vec![
+                record(EMR_SETMAPMODE, &[MM_TEXT]),
+                record(EMR_SETWINDOWEXTEX, &[50, 50]),
+                record(EMR_SETVIEWPORTEXTEX, &[300, 300]),
+            ],
+            ["10", "20", "20", "30"],
+        ),
+        (
+            "Extents are reset by the text mode",
+            vec![
+                anisotropic(),
+                record(EMR_SETVIEWPORTEXTEX, &[200, 200]),
+                record(EMR_SETMAPMODE, &[MM_TEXT]),
+            ],
+            ["10", "20", "20", "30"],
+        ),
+        (
+            "Scale records are ignored in a fixed mapping mode",
+            vec![
+                record(EMR_SETMAPMODE, &[MM_TEXT]),
+                record(EMR_SCALEVIEWPORTEXTEX, &[2, 1, 4, 1]),
+                record(EMR_SCALEWINDOWEXTEX, &[5, 1, 5, 1]),
+            ],
+            ["10", "20", "20", "30"],
+        ),
+    ];
+
+    for (desc, mut records, expected) in cases {
+        records.push(record(EMR_RECTANGLE, &[10, 20, 30, 50]));
+
+        assert_eq!(area(&draw(records)), expected, "{desc}");
+    }
+}
+
+#[test]
+fn a_flipped_axis_keeps_the_size_of_pens_and_fonts() {
+    let svg = draw(vec![
+        record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+        record(EMR_SETWINDOWEXTEX, &[50, -50]),
+        record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+        record(EMR_CREATEPEN, &[1, 0, 3, 0, 0]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_LINETO, &[10, 10]),
+        create_font(-12, 0, 0),
+        record(EMR_SELECTOBJECT, &[1]),
+        text(10, 20),
+    ]);
+
+    assert_eq!(attributes(&svg, "stroke-width"), ["6"], "{svg}");
+    assert_eq!(attributes(&svg, "font-size"), ["24"], "{svg}");
+    assert_eq!(attributes(&svg, "y"), ["60"], "{svg}");
+}
+
+#[test]
+fn world_transforms_are_combined_with_the_mapping() {
+    const MWT_IDENTITY: i32 = 1;
+    const MWT_LEFTMULTIPLY: i32 = 2;
+    const MWT_SET: i32 = 4;
+    // Moves by (5, 7).
+    const MOVE: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 5.0, 7.0];
+    // X' = X, Y' = 2X + Y
+    const SHEAR: [f32; 6] = [1.0, 2.0, 0.0, 1.0, 0.0, 0.0];
+    // X' = X + 3Y, Y' = Y
+    const SHEAR_X: [f32; 6] = [1.0, 0.0, 3.0, 1.0, 0.0, 0.0];
+
+    let twice = || {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETVIEWPORTEXTEX, &[200, 200]),
+        ]
+    };
+    let stretched = || {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETVIEWPORTEXTEX, &[200, 300]),
+        ]
+    };
+    let with = |mut records: Vec<Vec<u8>>, more: Vec<Vec<u8>>| {
+        records.extend(more);
+        records
+    };
+
+    // Each case draws a line from (0, 0) to (1, 2).
+    let cases = [
+        ("Set", vec![set_world(MOVE)], "M 5 7 L 6 9"),
+        (
+            "Moved, then sheared along y",
+            vec![set_world(MOVE), modify_world(SHEAR, MWT_RIGHTMULTIPLY)],
+            "M 5 17 L 6 21",
+        ),
+        (
+            "Moved, then sheared along x",
+            vec![set_world(MOVE), modify_world(SHEAR_X, MWT_RIGHTMULTIPLY)],
+            "M 26 7 L 33 9",
+        ),
+        (
+            "Sheared along y, then along x",
+            vec![set_world(SHEAR), modify_world(SHEAR_X, MWT_RIGHTMULTIPLY)],
+            "M 0 0 L 13 4",
+        ),
+        (
+            "Sheared along x, then along y",
+            vec![set_world(SHEAR_X), modify_world(SHEAR, MWT_RIGHTMULTIPLY)],
+            "M 0 0 L 7 16",
+        ),
+        (
+            "Sheared along y ahead of a mapping",
+            with(vec![set_world(SHEAR)], stretched()),
+            "M 0 0 L 2 12",
+        ),
+        (
+            "Sheared along x ahead of a mapping",
+            with(vec![set_world(SHEAR_X)], stretched()),
+            "M 0 0 L 14 6",
+        ),
+        (
+            "Sheared, then moved",
+            vec![set_world(MOVE), modify_world(SHEAR, MWT_LEFTMULTIPLY)],
+            "M 5 7 L 6 11",
+        ),
+        (
+            "Replaced",
+            vec![set_world(SHEAR), modify_world(MOVE, MWT_SET)],
+            "M 5 7 L 6 9",
+        ),
+        (
+            "Reset",
+            vec![set_world(MOVE), modify_world(SHEAR, MWT_IDENTITY)],
+            "M 0 0 L 1 2",
+        ),
+        (
+            "Set after a mapping",
+            with(twice(), vec![set_world(MOVE)]),
+            "M 10 14 L 12 18",
+        ),
+        (
+            "Set ahead of a mapping",
+            with(vec![set_world(MOVE)], twice()),
+            "M 10 14 L 12 18",
+        ),
+        (
+            "Moved after a mapping, in world coordinates",
+            with(twice(), vec![modify_world(MOVE, MWT_RIGHTMULTIPLY)]),
+            "M 10 14 L 12 18",
+        ),
+        (
+            "Reset after a mapping",
+            with(twice(), vec![
+                set_world(MOVE),
+                modify_world(SHEAR, MWT_IDENTITY),
+            ]),
+            "M 0 0 L 2 4",
+        ),
+    ];
+
+    for (desc, mut records, expected) in cases {
+        records.push(record(EMR_LINETO, &[1, 2]));
+
+        assert_eq!(path_data(records), [expected], "{desc}");
+    }
+}
+
+#[test]
+fn restoring_a_device_context_restores_the_selected_objects() {
+    const RED: i32 = 0x0000_00FF;
+    const BLUE: i32 = 0x00FF_0000;
+
+    let select = |color: i32| {
+        vec![
+            record(EMR_CREATEPEN, &[1, 0, 3, 0, color]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 0, color, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+        ]
+    };
+    let nested = || {
+        let mut records = vec![record(EMR_SAVEDC, &[])];
+        records.extend(select(RED));
+        records.push(record(EMR_SAVEDC, &[]));
+        records.extend(select(BLUE));
+        records
+    };
+
+    // (SavedDC, color of the pen and the brush)
+    let cases = [
+        (None, ["#0000FF", "#0000FF"]),
+        (Some(-1), ["#FF0000", "#FF0000"]),
+        (Some(-2), ["#000000", "#000000"]),
+    ];
+
+    for (saved_dc, expected) in cases {
+        let mut records = nested();
+        records.extend(saved_dc.map(|v| record(EMR_RESTOREDC, &[v])));
+        records.push(record(EMR_RECTANGLE, &[1, 2, 3, 4]));
+        let svg = draw(records);
+
+        assert_eq!(
+            [attributes(&svg, "stroke"), attributes(&svg, "fill")].concat(),
+            expected,
+            "SavedDC {saved_dc:?}: {svg}",
+        );
+    }
+
+    let mut records = nested();
+    records.push(record(EMR_RESTOREDC, &[-3]));
+    assert!(matches!(convert(records), Err(ConvertError::PlayError { .. })));
+}
+
+#[test]
+fn the_font_that_was_selected_last_draws_the_text() {
+    let created = [create_font(-20, 0, 0), record(EMR_SELECTOBJECT, &[1])];
+    let stock = [record(EMR_SELECTOBJECT, &[SYSTEM_FONT])];
+    let save = [record(EMR_SAVEDC, &[])];
+    let restore = [record(EMR_RESTOREDC, &[-1])];
+    // A LogFontExDv object, which more than 320 bytes stand for.
+    let font_with_design_vector = {
+        let mut params = vec![1, -30, 0, 0, 0, 400, 0, 0, i32::from(b'B')];
+        params.resize(88, 0);
+        params.extend([0x0800_7664, 0]); // Signature, NumAxes
+        record(EMR_EXTCREATEFONTINDIRECTW, &params)
+    };
+
+    // A stock font has no height of its own, which selects the default.
+    let cases = [
+        ("No font", vec![], "Tahoma", "16"),
+        ("Created font", [&stock[..], &created[..]].concat(), "A", "20"),
+        ("Stock font", [&created[..], &stock[..]].concat(), "Tahoma", "16"),
+        (
+            "Font with a design vector",
+            vec![font_with_design_vector, record(EMR_SELECTOBJECT, &[1])],
+            "B",
+            "30",
+        ),
+        (
+            "Restored font",
+            [&created[..], &save, &stock[..], &restore].concat(),
+            "A",
+            "20",
+        ),
+        (
+            "Restored to no font",
+            [&save[..], &created[..], &restore].concat(),
+            "Tahoma",
+            "16",
+        ),
+    ];
+
+    for (desc, mut records, family, size) in cases {
+        records.push(text(1, 2));
+        let svg = draw(records);
+
+        assert_eq!(attributes(&svg, "font-family"), [family], "{desc}: {svg}");
+        assert_eq!(attributes(&svg, "font-size"), [size], "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn a_dib_is_stretched_over_its_destination() {
+    const SRCCOPY: i32 = 0x00CC_0020;
+    // A 2 x 1 DIB with 32 bits per pixel.
+    const DIB: [i32; 12] =
+        [40, 2, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0x00FF_0000, 0x0000_00FF];
+
+    let stretch = |cx: i32, cy: i32| {
+        let mut params = vec![0, 0, 100, 100, 5, 90, 0, 0, 2, 1];
+        params.extend([80, 40, 120, 8, 0, SRCCOPY, cx, cy]);
+        params.extend(DIB);
+        record(EMR_STRETCHDIBITS, &params)
+    };
+    let blend = |cx: i32, cy: i32| {
+        let mut params = vec![0, 0, 100, 100, 5, 90, cx, cy, 0x00FF_0000];
+        params.extend([0; 10]); // xSrc to UsageSrc
+        params.extend([108, 40, 148, 8, 2, 1]);
+        params.extend(DIB);
+        record(EMR_ALPHABLEND, &params)
+    };
+    let y_up = || {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[100, -100]),
+            record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+        ]
+    };
+
+    // (description, records, image, expected)
+    let cases = [
+        ("Enlarged", vec![], stretch(80, 60), ["5", "90", "80", "60"]),
+        ("y axis pointing up", y_up(), stretch(80, -60), [
+            "5", "10", "80", "60",
+        ]),
+        ("Blended", vec![], blend(80, 60), ["5", "90", "80", "60"]),
+    ];
+
+    for (desc, mut records, image, expected) in cases {
+        records.push(image);
+        let svg = draw(records);
+
+        assert_eq!(area(&svg), expected, "{desc}: {svg}");
+        // SVG keeps the aspect ratio of an image by default.
+        assert_eq!(attributes(&svg, "preserveAspectRatio"), ["none"], "{desc}");
+    }
+
+    for (cx, cy) in [(0, 60), (80, 0)] {
+        let svg = draw(vec![stretch(cx, cy)]);
+
+        assert!(!svg.contains("<image"), "{cx} x {cy}: {svg}");
+    }
+
+    // (description, records, image, transform)
+    let cases = [
+        ("Mirrored", vec![], stretch(-4, -30), "-1 0 0 -1 5 90"),
+        ("Mirrored along x", vec![], stretch(-4, 30), "-1 0 0 1 5 90"),
+        (
+            "Mirrored by the y axis pointing up",
+            y_up(),
+            stretch(4, 30),
+            "1 0 0 -1 5 10",
+        ),
+        (
+            "Mirrored by the y axis pointing up, blended",
+            y_up(),
+            blend(4, 30),
+            "1 0 0 -1 5 10",
+        ),
+        (
+            "Quarter turn",
+            vec![set_world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])],
+            stretch(4, 30),
+            "0 1 -1 0 -90 5",
+        ),
+        (
+            "Half turn",
+            vec![set_world([-1.0, 0.0, 0.0, -1.0, 100.0, 100.0])],
+            stretch(4, 30),
+            "-1 0 0 -1 95 10",
+        ),
+        (
+            "Upright on a y axis pointing up, then turned",
+            [y_up(), vec![set_world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])]].concat(),
+            stretch(4, -30),
+            "0 -1 1 0 -90 95",
+        ),
+    ];
+
+    for (desc, mut records, image, transform) in cases {
+        records.push(image);
+        let svg = draw(records);
+
+        assert_eq!(
+            attributes(&svg, "transform"),
+            [format!("matrix({transform})")],
+            "{desc}: {svg}",
+        );
+        assert_eq!(attributes(&svg, "width"), ["4"], "{desc}: {svg}");
+        assert_eq!(attributes(&svg, "height"), ["30"], "{desc}: {svg}");
+        assert!(attributes(&svg, "x").is_empty(), "{desc}: {svg}");
+    }
+
+    // The bitmap is upright again when the source is mirrored as well.
+    let mut params = vec![0, 0, 100, 100, 5, 90, 2, 1, -2, -1];
+    params.extend([80, 40, 120, 8, 0, SRCCOPY, -4, -30]);
+    params.extend(DIB);
+    let svg = draw(vec![record(EMR_STRETCHDIBITS, &params)]);
+    assert_eq!(area(&svg), ["1", "60", "4", "30"], "{svg}");
+}
+
+#[test]
+fn shapes_follow_a_rotation() {
+    const PATCOPY: i32 = 0x00F0_0021;
+    const QUARTER_TURN: [f32; 6] = [0.0, 1.0, -1.0, 0.0, 0.0, 0.0];
+
+    let mut bit_blt = vec![0, 0, 100, 100, 0, 0, 50, 100, PATCOPY];
+    bit_blt.resize(23, 0);
+
+    for shape in
+        [record(EMR_RECTANGLE, &[0, 0, 50, 100]), record(EMR_BITBLT, &bit_blt)]
+    {
+        let svg = draw(vec![set_world(ROTATION), shape.clone()]);
+        assert_eq!(
+            attributes(&svg, "points"),
+            ["0,0 30,40 -50,100 -80,60"],
+            "{svg}",
+        );
+
+        let svg = draw(vec![set_world(QUARTER_TURN), shape]);
+        assert_eq!(area(&svg), ["-100", "0", "100", "50"], "{svg}");
+    }
+
+    let circle = record(EMR_ELLIPSE, &[-100, -100, 100, 100]);
+    let outline = concat!(
+        "M 60 80 C 15 113 -46 104 -80 60 C -113 15 -104 -46 -60 -80",
+        " C -15 -113 46 -104 80 -60 C 113 -15 104 46 60 80 Z",
+    );
+    assert_eq!(path_data(vec![set_world(ROTATION), circle]), [outline]);
+
+    // Enlarged by 100, so that an ellipse of a single unit is visible.
+    let svg = draw(vec![
+        set_world(ROTATION.map(|v| v * 100.0)),
+        record(EMR_ELLIPSE, &[0, 0, 1, 1]),
+    ]);
+    assert!(svg.contains(r#"d="M 20 110 C "#), "{svg}");
+
+    for flat in [[0, 0, 0, 100], [0, 0, 100, 0]] {
+        let svg = draw(vec![set_world(ROTATION), record(EMR_ELLIPSE, &flat)]);
+        assert!(!svg.contains("<path"), "{svg}");
+    }
+}
+
+#[test]
+fn hatched_brushes_draw_their_lines() {
+    let cases = [
+        ("HS_HORIZONTAL", 0, "M 0 0 L 10 0"),
+        ("HS_VERTICAL", 1, "M 0 0 L 0 10"),
+        ("HS_FDIAGONAL", 2, "M 0 0 L 10 10"),
+        ("HS_BDIAGONAL", 3, "M 0 10 L 10 0"),
+        ("HS_CROSS", 4, "M 0 0 L 10 0 M 0 0 L 0 10"),
+        ("HS_DIAGCROSS", 5, "M 0 0 L 10 10 M 0 10 L 10 0"),
+    ];
+
+    for (desc, hatch, expected) in cases {
+        let svg = draw(vec![
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 2, 0x0000_00FF, hatch]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_RECTANGLE, &[1, 2, 3, 4]),
+        ]);
+
+        assert_eq!(attributes(&svg, "d"), [expected], "{desc}: {svg}");
+        assert_eq!(attributes(&svg, "stroke")[0], "#FF0000", "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn a_hatch_is_visible_at_a_small_scale() {
+    let svg = draw(vec![
+        record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+        record(EMR_SETWINDOWEXTEX, &[10_000, 10_000]),
+        record(EMR_CREATEBRUSHINDIRECT, &[1, 2, 0, 0]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_RECTANGLE, &[0, 0, 5000, 5000]),
+    ]);
+
+    // A pattern without a size disables the fill.
+    assert_eq!(attributes(&svg, "width")[0], "1", "{svg}");
+}
+
+#[test]
+fn pen_styles_determine_the_line() {
+    const PS_DASH: i32 = 1;
+    const PS_DOT: i32 = 2;
+    const PS_DASHDOT: i32 = 3;
+    const PS_DASHDOTDOT: i32 = 4;
+    const PS_INSIDEFRAME: i32 = 6;
+    const PS_ENDCAP_SQUARE: i32 = 0x0100;
+    const PS_ENDCAP_FLAT: i32 = 0x0200;
+
+    // (description, style, width, stroke-linecap, stroke-dasharray)
+    let cases = [
+        ("Square caps", PS_ENDCAP_SQUARE, 3, "square", "none"),
+        ("Flat caps", PS_ENDCAP_FLAT, 3, "butt", "none"),
+        ("Inside of the frame", PS_INSIDEFRAME, 3, "butt", "none"),
+        ("Dash", PS_DASH, 3, "butt", "30 30"),
+        ("Dash of the thinnest pen", PS_DASH, 0, "butt", "10 10"),
+        ("Wide dash", PS_DASH, 4000, "butt", "40000 40000"),
+        ("Wide dot", PS_DOT, 4000, "butt", "4000 40000"),
+        ("Wide dash dot", PS_DASHDOT, 4000, "butt", "40000 8000 4000 8000"),
+        (
+            "Wide dash dot dot",
+            PS_DASHDOTDOT,
+            20_000,
+            "butt",
+            "200000 40000 20000 40000 20000 40000",
+        ),
+    ];
+
+    for (desc, style, width, line_cap, dash_array) in cases {
+        let svg = draw(vec![
+            record(EMR_CREATEPEN, &[1, style, width, 0, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_LINETO, &[3, 4]),
+        ]);
+
+        assert_eq!(attributes(&svg, "stroke-linecap"), [line_cap], "{desc}");
+        assert_eq!(
+            attributes(&svg, "stroke-dasharray"),
+            [dash_array],
+            "{desc}"
+        );
+    }
+}
+
+#[test]
+fn styles_of_a_geometric_pen_are_independent() {
+    // (ExtLogPen style, stroke, stroke-dasharray, linecap, linejoin)
+    let cases = [
+        (0x0001_0000, "#0000FF", "none", "butt", "miter"),
+        (0x0001_1101, "#0000FF", "30 30", "square", "bevel"),
+        (0x0001_2203, "#0000FF", "30 6 3 6", "butt", "miter"),
+        (0x0001_0006, "#0000FF", "none", "butt", "miter"),
+        (0x0001_0007, "#0000FF", "none", "butt", "miter"),
+        (0x0001_0008, "#0000FF", "3 30", "butt", "miter"),
+    ];
+
+    for (style, stroke, dash_array, line_cap, line_join) in cases {
+        let svg = draw(vec![
+            record(EMR_EXTCREATEPEN, &[
+                1,
+                0,
+                0,
+                0,
+                0,
+                style,
+                3,
+                0,
+                0x00FF_0000,
+                0,
+                0,
+            ]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_LINETO, &[3, 4]),
+        ]);
+
+        for (name, expected) in [
+            ("stroke", stroke),
+            ("stroke-dasharray", dash_array),
+            ("stroke-linecap", line_cap),
+            ("stroke-linejoin", line_join),
+        ] {
+            assert_eq!(attributes(&svg, name), [expected], "{style:#X}: {svg}");
+        }
+    }
+}
+
+#[test]
+fn dashes_are_scaled_with_the_width_of_the_pen() {
+    // (extent of the viewport, stroke-width, stroke-dasharray)
+    let cases = [(200, "6", "60 60"), (100, "3", "30 30"), (10, "1", "10 10")];
+
+    for (extent, width, dash_array) in cases {
+        let svg = draw(vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETVIEWPORTEXTEX, &[extent, extent]),
+            record(EMR_CREATEPEN, &[1, 1, 3, 0, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_LINETO, &[3, 4]),
+        ]);
+
+        assert_eq!(attributes(&svg, "stroke-width"), [width], "{svg}");
+        assert_eq!(attributes(&svg, "stroke-dasharray"), [dash_array], "{svg}");
+    }
+}
+
+#[test]
+fn a_font_turns_the_baseline_and_the_characters() {
+    // (escapement, orientation, transform, rotate)
+    let cases = [
+        (0, 0, &[][..], &[][..]),
+        (900, 900, &["rotate(-90, 1 2)"], &[]),
+        (900, 0, &["rotate(-90, 1 2)"], &["90"]),
+        (300, 450, &["rotate(-30, 1 2)"], &["-15"]),
+    ];
+
+    for (escapement, orientation, transform, rotate) in cases {
+        let svg = draw(vec![
+            create_font(-20, escapement, orientation),
+            record(EMR_SELECTOBJECT, &[1]),
+            text(1, 2),
+        ]);
+
+        assert_eq!(attributes(&svg, "transform"), transform, "{svg}");
+        assert_eq!(attributes(&svg, "rotate"), rotate, "{svg}");
+    }
+}
+
+#[test]
+fn extreme_coordinates_are_clamped() {
+    const PATCOPY: i32 = 0x00F0_0021;
+    const MIN: i32 = i32::MIN;
+    const MAX: i32 = i32::MAX;
+
+    let bit_blt = |x: i32, cx: i32| {
+        record(EMR_BITBLT, &[
+            0, 0, 100, 100, x, x, cx, cx, PATCOPY, 0, 0, // up to ySrc
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ])
+    };
+    let lowest = "-2147483648";
+    let highest = "2147483647";
+    let cases = [
+        ("Rectangle", record(EMR_RECTANGLE, &[MIN, MIN, MAX, MAX]), [
+            lowest,
+            lowest,
+            "4294967295",
+            "4294967295",
+        ]),
+        ("BitBlt past the maximum", bit_blt(MAX, MAX), [
+            highest, highest, "0", "0",
+        ]),
+        ("BitBlt past the minimum", bit_blt(MIN, MIN), [
+            lowest, lowest, "0", "0",
+        ]),
+    ];
+
+    for (desc, shape, expected) in cases {
+        assert_eq!(area(&draw(vec![shape])), expected, "{desc}");
+    }
+
+    let svg = draw(vec![record(EMR_ELLIPSE, &[MIN, MIN, MAX, MAX])]);
+    assert_eq!(attributes(&svg, "cx"), ["0"], "{svg}");
+    assert_eq!(attributes(&svg, "cy"), ["0"], "{svg}");
+    assert_eq!(attributes(&svg, "rx"), [highest], "{svg}");
+    assert_eq!(attributes(&svg, "ry"), [highest], "{svg}");
+
+    for (height, escapement, orientation) in
+        [(MIN, MIN, MAX), (MAX, MAX, MIN), (MIN, 0, MIN)]
+    {
+        let svg = draw(vec![
+            create_font(height, escapement, orientation),
+            record(EMR_SELECTOBJECT, &[1]),
+            text(1, 2),
+        ]);
+
+        assert_eq!(svg.matches("<text ").count(), 1, "{svg}");
+    }
+}
+
+#[test]
+fn bounds_larger_than_i32_become_the_view_box() {
+    // (width, height, offset of the field to minimize, viewBox)
+    let cases = [
+        (i32::MAX, 100, 8, "-2147483648 0 4294967295 100"),
+        (100, i32::MAX, 12, "0 -2147483648 100 4294967295"),
+    ];
+
+    for (width, height, offset, view_box) in cases {
+        let mut data = emf_binary(width, height, &[
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[100, 100]),
+            record(EMR_RECTANGLE, &[1000, 1000, 2000, 2000]),
+            record(EMR_EOF, &[0, 0]),
+        ]);
+        data[offset..offset + 4].copy_from_slice(&i32::MIN.to_le_bytes());
+
+        let svg = convert_to_svg(data.as_slice()).expect("conversion failed");
+        let svg = String::from_utf8(svg).expect("SVG output is not UTF-8");
+
+        assert_eq!(attributes(&svg, "viewBox"), [view_box]);
+        // The size of the bounds is not taken for a negative extent, which
+        // would flip the axis.
+        let [x, y, ..] = area(&svg);
+        assert!(!x.starts_with('-') && !y.starts_with('-'), "{svg}");
+    }
+}

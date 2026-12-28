@@ -3,6 +3,13 @@
 use crate::converter::{svg::*, *};
 
 impl LogFont {
+    /// Font size in pixels for a height of zero, which leaves the choice to
+    /// the font mapper: the 12 points that Windows uses, at 96 DPI. The
+    /// stock fonts have no height either.
+    const DEFAULT_SIZE: i32 = 16;
+    /// Unit of the angles of a font.
+    const TENTHS_PER_DEGREE: i32 = 10;
+
     pub fn set_props(
         &self,
         ctx: &PlaybackDeviceContext,
@@ -36,25 +43,32 @@ impl LogFont {
                 "transform",
                 format!(
                     "rotate({}, {} {})",
-                    -self.escapement / 10,
+                    self.escapement.saturating_neg() / Self::TENTHS_PER_DEGREE,
                     point.x,
                     point.y
                 ),
             );
         }
 
-        // orientation は文字の絶対角度、escapement はベースラインの
-        // 角度。transform で既にベースライン回転が適用されているため、
-        // rotate にはベースラインとの差分のみ設定する。
-        let char_rotation = self.orientation - self.escapement;
+        // `orientation` is the absolute angle of the characters, and the
+        // transform above has already turned them along with the baseline.
+        // The rotate attribute takes what is left between the two.
+        let char_rotation = self.escapement.saturating_sub(self.orientation);
 
         if char_rotation != 0 {
-            elem = elem.set("rotate", (-char_rotation / 10).to_string());
+            elem = elem.set(
+                "rotate",
+                (char_rotation / Self::TENTHS_PER_DEGREE).to_string(),
+            );
         }
 
-        let scale = ctx.xform.calc_scale();
-        let font_size =
-            (f64::from(self.height.abs()) * f64::from(scale)).round() as i32;
+        let font_size = if self.height == 0 {
+            Self::DEFAULT_SIZE
+        } else {
+            let scale = f64::from(ctx.xform.calc_scale());
+
+            (f64::from(self.height.unsigned_abs()) * scale).round() as i32
+        };
 
         elem = elem
             .set("font-family", self.facename.as_str())
@@ -79,66 +93,31 @@ impl Fill {
             }
             LogBrushEx::Null => Fill::Value { value: "none".to_owned() },
             LogBrushEx::Hatched { color, brush_hatch } => {
-                let ten = (10_f32 * ctx.xform.calc_scale()) as i32;
-                let path = match brush_hatch {
+                // A pattern without a size would disable the fill.
+                let size = ((10_f32 * ctx.xform.calc_scale()) as i32).max(1);
+                let data = match brush_hatch {
                     HatchStyle::HS_HORIZONTAL => {
-                        let data = Data::new()
-                            .move_to("0 0")
-                            .line_to(format!("{ten} 0"));
-
-                        Node::new("path")
-                            .set("stroke", color_from_color_ref(&color))
-                            .set("data", data.to_string())
+                        Data::new().move_to("0 0").line_to(format!("{size} 0"))
                     }
                     HatchStyle::HS_VERTICAL => {
-                        let data = Data::new()
-                            .move_to("0 0")
-                            .line_to(format!("0 {ten}"));
-
-                        Node::new("path")
-                            .set("stroke", color_from_color_ref(&color))
-                            .set("data", data.to_string())
+                        Data::new().move_to("0 0").line_to(format!("0 {size}"))
                     }
-                    HatchStyle::HS_FDIAGONAL => {
-                        let data = Data::new()
-                            .move_to(format!("0 {ten}"))
-                            .line_to(format!("{ten} 0"));
-
-                        Node::new("path")
-                            .set("stroke", color_from_color_ref(&color))
-                            .set("data", data.to_string())
-                    }
-                    HatchStyle::HS_BDIAGONAL => {
-                        let data = Data::new()
-                            .move_to("0 0")
-                            .line_to(format!("{ten} {ten}"));
-
-                        Node::new("path")
-                            .set("stroke", color_from_color_ref(&color))
-                            .set("data", data.to_string())
-                    }
-                    HatchStyle::HS_CROSS => {
-                        let data = Data::new()
-                            .move_to("0 0")
-                            .line_to(format!("{ten} 0"))
-                            .move_to("0 0")
-                            .line_to(format!("0 {ten}"));
-
-                        Node::new("path")
-                            .set("stroke", color_from_color_ref(&color))
-                            .set("data", data.to_string())
-                    }
-                    HatchStyle::HS_DIAGCROSS => {
-                        let data = Data::new()
-                            .move_to("0 0")
-                            .line_to(format!("{ten} {ten}"))
-                            .move_to(format!("{ten} 0"))
-                            .line_to(format!("0 {ten}"));
-
-                        Node::new("path")
-                            .set("stroke", color_from_color_ref(&color))
-                            .set("data", data.to_string())
-                    }
+                    HatchStyle::HS_FDIAGONAL => Data::new()
+                        .move_to("0 0")
+                        .line_to(format!("{size} {size}")),
+                    HatchStyle::HS_BDIAGONAL => Data::new()
+                        .move_to(format!("0 {size}"))
+                        .line_to(format!("{size} 0")),
+                    HatchStyle::HS_CROSS => Data::new()
+                        .move_to("0 0")
+                        .line_to(format!("{size} 0"))
+                        .move_to("0 0")
+                        .line_to(format!("0 {size}")),
+                    HatchStyle::HS_DIAGCROSS => Data::new()
+                        .move_to("0 0")
+                        .line_to(format!("{size} {size}"))
+                        .move_to(format!("0 {size}"))
+                        .line_to(format!("{size} 0")),
                     HatchStyle::HS_SOLIDCLR => {
                         return Fill::Value {
                             value: color_from_color_ref(&color),
@@ -189,13 +168,16 @@ impl Fill {
                     }
                 };
 
+                let path = Node::new("path")
+                    .set("stroke", color_from_color_ref(&color))
+                    .set("d", data.to_string());
                 let pattern = Node::new("pattern")
                     .set("patternUnits", "userSpaceOnUse")
                     .set("patternContentUnits", "userSpaceOnUse")
                     .set("x", 0.to_string())
                     .set("y", 0.to_string())
-                    .set("width", ten.to_string())
-                    .set("height", ten.to_string())
+                    .set("width", size.to_string())
+                    .set("height", size.to_string())
                     .add(path);
 
                 Fill::Pattern { pattern }
@@ -214,8 +196,9 @@ pub struct Stroke {
     opacity: f32,
     /// sets the shape of the end-lines for a line or open path
     line_cap: String,
-    /// sets the line to show as a dashed line
-    dash_array: String,
+    /// sets the line to show as a dashed line: the lengths of the dashes
+    /// and gaps as multiples of the width, or empty for a solid line
+    dash_pattern: &'static [i32],
     /// sets the shape of the corners where two lines meet
     line_join: String,
 }
@@ -227,7 +210,7 @@ impl Default for Stroke {
             width: 1,
             opacity: 1_f32,
             line_cap: "butt".to_owned(),
-            dash_array: "none".to_owned(),
+            dash_pattern: &[],
             line_join: "miter".to_owned(),
         }
     }
@@ -252,65 +235,34 @@ impl From<&LogPenEx> for Stroke {
 
         stroke.width = v.width as i16;
 
-        for style in v.pen_style.iter() {
-            stroke = match style {
-                PenStyle::PS_SOLID => stroke,
-                PenStyle::PS_DASH => {
-                    stroke.dash_array =
-                        format!("{v} {v}", v = stroke.width * 10);
-                    stroke
-                }
-                PenStyle::PS_DOT | PenStyle::PS_ALTERNATE => {
-                    stroke.dash_array =
-                        format!("{} {}", stroke.width, stroke.width * 10);
-                    stroke
-                }
-                PenStyle::PS_DASHDOT => {
-                    stroke.dash_array = format!(
-                        "{} {} {} {}",
-                        stroke.width * 10,
-                        stroke.width * 2,
-                        stroke.width,
-                        stroke.width * 2,
-                    );
-                    stroke
-                }
-                PenStyle::PS_DASHDOTDOT => {
-                    stroke.dash_array = format!(
-                        "{} {} {} {} {} {}",
-                        stroke.width * 10,
-                        stroke.width * 2,
-                        stroke.width,
-                        stroke.width * 2,
-                        stroke.width,
-                        stroke.width * 2,
-                    );
-                    stroke
-                }
-                PenStyle::PS_NULL => {
-                    stroke.opacity = 0_f32;
-                    stroke
-                }
-                PenStyle::PS_ENDCAP_SQUARE | PenStyle::PS_ENDCAP_FLAT => {
-                    "square".clone_into(&mut stroke.line_cap);
-                    stroke
-                }
-                PenStyle::PS_JOIN_BEVEL => {
-                    "bevel".clone_into(&mut stroke.line_join);
-                    stroke
-                }
-                PenStyle::PS_JOIN_MITER => {
-                    "miter".clone_into(&mut stroke.line_join);
-                    stroke
-                }
-                // not implemented
-                PenStyle::PS_INSIDEFRAME
-                | PenStyle::PS_USERSTYLE
-                | PenStyle::PS_GEOMETRIC => {
-                    info!(?style, "pen style is not implemented");
-                    stroke
-                }
-            };
+        // The line style is a number in the low bits, while the caps and
+        // the joins are flags.
+        match PenStyle::from_repr(v.pen_style.raw() & Self::LINE_STYLE_MASK) {
+            Some(PenStyle::PS_DASH) => stroke.dash_pattern = &[10, 10],
+            Some(PenStyle::PS_DOT | PenStyle::PS_ALTERNATE) => {
+                stroke.dash_pattern = &[1, 10];
+            }
+            Some(PenStyle::PS_DASHDOT) => {
+                stroke.dash_pattern = &[10, 2, 1, 2];
+            }
+            Some(PenStyle::PS_DASHDOTDOT) => {
+                stroke.dash_pattern = &[10, 2, 1, 2, 1, 2];
+            }
+            Some(PenStyle::PS_NULL) => stroke.opacity = 0_f32,
+            Some(
+                style @ (PenStyle::PS_INSIDEFRAME | PenStyle::PS_USERSTYLE),
+            ) => {
+                info!(?style, "pen style is drawn as a solid line");
+            }
+            _ => {}
+        }
+
+        if v.pen_style.contains(PenStyle::PS_ENDCAP_SQUARE) {
+            "square".clone_into(&mut stroke.line_cap);
+        }
+
+        if v.pen_style.contains(PenStyle::PS_JOIN_BEVEL) {
+            "bevel".clone_into(&mut stroke.line_join);
         }
 
         stroke
@@ -318,12 +270,24 @@ impl From<&LogPenEx> for Stroke {
 }
 
 impl Stroke {
+    /// Bits of the pen style that hold the line style.
+    const LINE_STYLE_MASK: u32 = 0x0000_000F;
+
     pub fn color(&self) -> String {
         color_from_color_ref(&self.color)
     }
 
-    pub fn dash_array(&self) -> String {
-        self.dash_array.clone()
+    /// The dashes and gaps of a line that is `width` wide.
+    fn dash_array(&self, width: i32) -> String {
+        if self.dash_pattern.is_empty() {
+            return "none".to_owned();
+        }
+
+        self.dash_pattern
+            .iter()
+            .map(|length| length.saturating_mul(width).to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub fn line_cap(&self) -> String {
@@ -351,7 +315,7 @@ impl Stroke {
         let width = core::cmp::max((f32::from(self.width()) * scale) as i32, 1);
         let mut elem = elem
             .set("stroke", self.color())
-            .set("stroke-dasharray", self.dash_array())
+            .set("stroke-dasharray", self.dash_array(width))
             .set("stroke-linecap", self.line_cap())
             .set("stroke-linejoin", self.line_join())
             .set("stroke-opacity", self.opacity())

@@ -42,11 +42,10 @@ pub(crate) fn check_total_points(
 }
 
 /// Validates that the sum of `polygon_point_count` does not overflow
-/// `u32` and does not exceed the declared total `count`. PR #40 of
-/// wmf-rs introduced the same guard for `META_POLYPOLYGON`; without it,
-/// a crafted multi-polygon record could declare per-polygon counts
-/// whose sum overflows or wraps `count`, steering the points-array
-/// allocation toward an oversized state.
+/// `u32` and does not exceed the declared total `count`. Without this
+/// guard, a crafted multi-polygon record could declare per-polygon
+/// counts whose sum overflows or wraps `count`, steering the
+/// points-array allocation toward an oversized state.
 pub(crate) fn check_polygon_point_count_sum(
     polygon_point_count: &[u32],
     count: u32,
@@ -164,9 +163,9 @@ where
 /// Mirrors `read_bytes_field` for call sites that only need to skip
 /// over a region (e.g. the `UndefinedSpace` ahead of `BmiSrc` /
 /// `BitsSrc` in bitmap records). The buffer of discarded bytes lives
-/// on the stack as a fixed 4 KiB chunk; a malformed record reporting
-/// a multi-MiB offset can no longer drive a `Vec::with_capacity`
-/// allocation just to throw the result away.
+/// on the stack as a fixed 4 KiB chunk, so a malformed record reporting
+/// a multi-MiB offset cannot drive an allocation just to throw the
+/// result away.
 #[inline]
 pub(in crate::parser) fn discard_bytes_field<R, T>(
     buf: &mut R,
@@ -231,7 +230,7 @@ pub(crate) fn read_color_profile<R: crate::Read>(
     Ok((cb_name, cb_data, data))
 }
 
-fn consume_remaining_bytes<R: crate::Read>(
+pub(crate) fn consume_remaining_bytes<R: crate::Read>(
     buf: &mut R,
     remaining_bytes: usize,
 ) -> Result<(), crate::parser::ParseError> {

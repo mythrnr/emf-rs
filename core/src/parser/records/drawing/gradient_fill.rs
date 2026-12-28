@@ -124,9 +124,13 @@ impl EMR_GRADIENTFILL {
             };
         let vertex_padding =
             if ul_mode == crate::parser::GradientFill::GRADIENT_FILL_TRIANGLE {
-                read_bytes_field(buf, &mut size, (n_tri * 4) as usize)?
-            } else {
                 vec![]
+            } else {
+                // The content is ignored, so a record that lacks the
+                // padding is not worth rejecting.
+                let len = (n_tri as usize * 4).min(size.remaining_bytes());
+
+                read_bytes_field(buf, &mut size, len)?
             };
 
         let vertex_data =
@@ -169,4 +173,55 @@ pub struct VertexData {
 pub enum VertexIndexes {
     GradientRectangle(Vec<crate::parser::GradientRectangle>),
     GradientTriangle(Vec<crate::parser::GradientTriangle>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rectangles_are_followed_by_padding() {
+        const RECT_V: u32 = 1;
+        const TRIANGLE: u32 = 2;
+
+        // (description, ulMode, vertexes, indexes, padding)
+        let cases = [
+            ("Rectangle", RECT_V, 2, &[0, 1][..], 4),
+            // The padding is ignored, so a record without it is as good.
+            ("Rectangle without padding", RECT_V, 2, &[0, 1], 0),
+            ("Triangle", TRIANGLE, 3, &[0, 1, 2], 0),
+        ];
+
+        for (desc, mode, vertexes, indexes, padding) in cases {
+            let mut data = vec![0_u8; 16]; // Bounds
+            for value in [vertexes, 1, mode] {
+                data.extend(value.to_le_bytes());
+            }
+            data.resize(data.len() + vertexes as usize * 16, 0);
+            for index in indexes {
+                data.extend(u32::to_le_bytes(*index));
+            }
+            data.resize(data.len() + padding, 0xEE);
+
+            let mut size = crate::parser::Size::from(8 + data.len() as u32);
+            size.consume(8);
+            // The next record, which must be left alone.
+            data.extend([0x0E, 0, 0, 0]);
+
+            let mut reader = data.as_slice();
+            let record = EMR_GRADIENTFILL::parse(
+                &mut reader,
+                crate::parser::RecordType::EMR_GRADIENTFILL,
+                size,
+            )
+            .unwrap_or_else(|err| panic!("{desc}: {err}"));
+
+            assert_eq!(
+                record.vertex_data.vertex_padding,
+                vec![0xEE; padding],
+                "{desc}",
+            );
+            assert_eq!(reader, [0x0E, 0, 0, 0], "{desc}");
+        }
+    }
 }

@@ -33,10 +33,10 @@ impl RegionData {
         )?;
 
         // `count_rects` is unbounded in the spec, so reject crafted
-        // values up front before they drive the read loop.
-        // Reuses the polygon point-count cap (16 Mi); a single RectL
-        // is 16 bytes, so this bound also stays well below
-        // `MAX_RECORD_BYTES`.
+        // values up front before they drive the read loop. The cap for
+        // points (16 Mi) is far more than fits a record, because a
+        // RectL takes 16 bytes; `bounded_vec` keeps the allocation in
+        // step with the data that is really there.
         check_total_points(region_data_header.count_rects)?;
 
         let data = {

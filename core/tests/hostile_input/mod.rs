@@ -10,7 +10,7 @@ const EMR_POLYLINETO16: u32 = 0x0000_0059;
 const EMR_POLYPOLYLINE: u32 = 0x0000_0007;
 const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
 const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
-const EMR_SETVIEWPORTORGEX: u32 = 0x0000_000C;
+const EMR_SETMAPMODE: u32 = 0x0000_0011;
 const EMR_SCALEVIEWPORTEXTEX: u32 = 0x0000_001F;
 const EMR_SCALEWINDOWEXTEX: u32 = 0x0000_0020;
 const EMR_SAVEDC: u32 = 0x0000_0021;
@@ -36,6 +36,7 @@ const EMR_SETLINKEDUFIS: u32 = 0x0000_0077;
 const EMR_SETICMPROFILEW: u32 = 0x0000_0071;
 const EMR_COLORMATCHTOTARGETW: u32 = 0x0000_0079;
 
+const MM_ANISOTROPIC: i32 = 8;
 /// `0x80000000`, the stock object form of an object index.
 const STOCK_OBJECT_BASE: i32 = i32::MIN;
 /// Byte offsets of the description fields inside EMR_HEADER.
@@ -430,9 +431,8 @@ fn extreme_scale_factors_do_not_panic() {
     for record_type in [EMR_SCALEVIEWPORTEXTEX, EMR_SCALEWINDOWEXTEX] {
         for (desc, factors) in cases {
             let svg = convert(vec![
+                record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
                 record(record_type, &factors),
-                // Recomputes the transform from the scaled extents.
-                record(EMR_SETVIEWPORTORGEX, &[0, 0]),
                 record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]),
             ])
             .unwrap_or_else(|err| {
@@ -455,8 +455,8 @@ fn scale_factors_are_applied_to_their_axis() {
 
     for (record_type, x, y, width, height) in cases {
         let svg = convert(vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
             record(record_type, &[2, 1, 4, 1]),
-            record(EMR_SETVIEWPORTORGEX, &[0, 0]),
             record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]),
         ])
         .expect("conversion failed");
@@ -473,7 +473,7 @@ fn scale_factors_are_applied_to_their_axis() {
 fn a_clamped_extent_survives_further_scaling() {
     let scale = |num: i32| record(EMR_SCALEVIEWPORTEXTEX, &[num, 1, num, 1]);
     let draw = |mut records: Vec<Vec<u8>>| {
-        records.push(record(EMR_SETVIEWPORTORGEX, &[0, 0]));
+        records.insert(0, record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]));
         records.push(record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]));
         let svg = convert(records).expect("conversion failed");
         let start = svg.find(" width=").expect("width missing");
