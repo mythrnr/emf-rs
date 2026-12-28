@@ -29,10 +29,13 @@ Options:
   -i, --input <INPUT>    The EMF file path to convert to SVG
   -o, --output <OUTPUT>  The destination file path to save converted SVG [default: output.svg]
   -q, --quiet            Omit logs except error log
-      --verbose          Print debug logs
+      --verbose          Print debug logs (cannot be used with --quiet)
   -h, --help             Print help
   -V, --version          Print version
 ```
+
+The output file is written only after the conversion has succeeded. Logs go to
+standard error, so `--output /dev/stdout` can feed the SVG into a pipe.
 
 ## License
 

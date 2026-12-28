@@ -172,7 +172,10 @@ Converts parsed records into an output format.
 
 - Single binary (`cli/src/main.rs`). Argument parsing with `clap` (see
   `--help` for the flags), log control via `tracing-subscriber` with
-  `EnvFilter`.
+  `EnvFilter`. Logs go to stderr, and the output path is not touched
+  until the conversion has succeeded.
+- `cli/tests/cli.rs` runs the binary and checks its exit code, the
+  files it leaves behind, and its streams.
 
 ### emf-wasm
 
@@ -255,8 +258,9 @@ make install-tools
 
 ## Testing
 
-- Unit tests live in the modules they test. Integration tests are one
-  test target rooted at `core/tests/mod.rs`: `svg_player/` verifies
+- Unit tests live in the modules they test. Integration tests of
+  emf-core are one test target rooted at `core/tests/mod.rs`:
+  `svg_player/` verifies
   that the SVG output contains the expected elements and attributes,
   `converter/` drives the one-shot entry points end-to-end against
   synthesized EMF/WMF binaries (rendering, broken input, WMF
