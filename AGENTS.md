@@ -329,4 +329,6 @@ type cannot be inferred, the explicit annotation is kept.
 
 - Main branch: `master`
 - Dependabot: weekly updates for `cargo` and `github-actions` (targeting `master`)
-- Release: `make release version=<tag>` creates and pushes a git tag
+- Release: `make release version=<x.y.z>` creates a release branch and
+  bumps the version. Merging its PR creates the tag and publishes (see
+  "Releasing" in `README.md`).

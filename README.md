@@ -222,7 +222,8 @@ version-bump PR:
    Trusted Publishing.
 
 To re-run a release whose tag already exists, dispatch the "Release"
-workflow manually from the Actions tab with the version as input.
+workflow manually from the Actions tab with the version as input. It builds
+the tagged commit, whichever branch the run is started from.
 
 ## License
 
