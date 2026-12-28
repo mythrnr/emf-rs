@@ -3,4 +3,6 @@
 
 mod converter;
 mod emf_plus_parser;
+mod hostile_input;
+mod support;
 mod svg_player;

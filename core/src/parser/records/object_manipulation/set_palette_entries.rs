@@ -37,7 +37,8 @@ impl EMR_SETPALETTEENTRIES {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, consume_remaining_bytes, read_field, read_with,
+            bounded_vec, check_total_points, consume_remaining_bytes,
+            read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -52,11 +53,11 @@ impl EMR_SETPALETTEENTRIES {
 
         // `number_of_entries` is unbounded in the spec; reject
         // crafted values past the same 16 Mi ceiling used for
-        // polygon points before they drive `Vec::with_capacity`.
+        // polygon points before they drive the read loop.
         check_total_points(number_of_entries)?;
 
         let a_pal_entries = {
-            let mut entries = Vec::with_capacity(number_of_entries as usize);
+            let mut entries = bounded_vec(number_of_entries as usize);
 
             for _ in 0..number_of_entries {
                 entries.push(read_with(

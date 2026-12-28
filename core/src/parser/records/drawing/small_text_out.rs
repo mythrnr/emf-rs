@@ -75,9 +75,7 @@ impl EMR_SMALLTEXTOUT {
         let c_chars: u32 = read_field(buf, &mut size)?;
 
         // `c_chars` is unbounded in the spec; cap it at 16 Mi before
-        // it drives `read_bytes_field`'s `Vec::with_capacity(c_chars *
-        // 2)` and the downstream `Vec::with_capacity(bytes.len() /
-        // 2)` in the ETO_SMALL_CHARS branch.
+        // it drives the string read (`c_chars * 2` bytes).
         check_total_points(c_chars)?;
         let fu_options = crate::parser::ExtTextOutOptionsFlags::from_raw(
             read_field(buf, &mut size)?,

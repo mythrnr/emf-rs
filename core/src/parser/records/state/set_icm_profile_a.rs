@@ -40,7 +40,7 @@ impl EMR_SETICMPROFILEA {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            consume_remaining_bytes, read_bytes_field, read_field,
+            consume_remaining_bytes, read_color_profile, read_field,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -50,10 +50,7 @@ impl EMR_SETICMPROFILEA {
         )?;
 
         let dw_flags = read_field(buf, &mut size)?;
-        let cb_name = read_field(buf, &mut size)?;
-        let cb_data = read_field(buf, &mut size)?;
-        let data =
-            read_bytes_field(buf, &mut size, (cb_name + cb_data) as usize)?;
+        let (cb_name, cb_data, data) = read_color_profile(buf, &mut size)?;
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 

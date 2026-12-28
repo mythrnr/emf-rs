@@ -1,0 +1,215 @@
+use crate::{converter::svg::node::Node, imports::*};
+
+/// The SVG document under construction.
+///
+/// Nodes are serialized as soon as they are added. A node tree takes
+/// several times the memory of its markup, and a metafile can add an
+/// element with a record of a few bytes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Document {
+    definitions: String,
+    // Ids of the nodes that `identify` has handed out.
+    content_ids: BTreeSet<String>,
+    elements: String,
+    // Tracks how many SVG elements have already been emitted under each
+    // EMF record number. Records like POLYPOLYGON / POLYPOLYLINE expand
+    // into multiple sub-shapes; without per-record counters they would
+    // collide on the same `elem{record_number}` id and produce SVG that
+    // violates the id-uniqueness constraint.
+    record_element_counts: BTreeMap<usize, usize>,
+}
+
+impl Document {
+    fn append(markup: &mut String, node: &Node) {
+        use core::fmt::Write;
+
+        write!(markup, "{node}").expect("writing to a String should not fail");
+    }
+
+    /// Hashes the markup of `node` with 64-bit FNV-1a, which is stable
+    /// across platforms and releases, so the output is reproducible.
+    fn content_hash(node: &Node) -> u64 {
+        use core::fmt::Write;
+
+        const OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01B3;
+
+        struct Fnv1a(u64);
+
+        impl Write for Fnv1a {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                for byte in s.bytes() {
+                    self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(PRIME);
+                }
+
+                Ok(())
+            }
+        }
+
+        let mut hasher = Fnv1a(OFFSET_BASIS);
+        write!(hasher, "{node}").expect("hashing should not fail");
+
+        hasher.0
+    }
+
+    /// Adds `definition` to the `defs` element, unless it already
+    /// contains an identical one, and returns the id.
+    pub fn define(&mut self, definition: Node) -> String {
+        let (id, definition) = self.identify(definition);
+
+        if let Some(definition) = definition {
+            Self::append(&mut self.definitions, &definition);
+        }
+
+        id
+    }
+
+    /// Gives `node` an id derived from its content. Returns the id with
+    /// the node to insert into the document, or with `None` when an
+    /// identical node was handed out before and can be referred to.
+    ///
+    /// SVGs that are inlined into one HTML page share a single id
+    /// namespace, so with ids that are only unique within a document, a
+    /// reference could resolve to a different node of another one.
+    pub fn identify(&mut self, node: Node) -> (String, Option<Node>) {
+        let id = format!("shared-{:016x}", Self::content_hash(&node));
+        let is_new = self.content_ids.insert(id.clone());
+        let node = is_new.then(|| node.set("id", &id));
+
+        (id, node)
+    }
+
+    // The first emission for a record keeps `id="elem{N}"`; subsequent
+    // emissions get `id="elem{N}-1"`, `id="elem{N}-2"`, ... The suffix
+    // form lets call sites address individual sub-shapes (e.g. one
+    // sub-polygon of a POLYPOLYGON) while keeping the prefix stable as
+    // the EMF record identifier.
+    pub fn push_element(&mut self, record_number: usize, element: Node) {
+        let count =
+            self.record_element_counts.entry(record_number).or_insert(0);
+        let id = if *count == 0 {
+            format!("elem{record_number}")
+        } else {
+            format!("elem{record_number}-{count}")
+        };
+
+        *count += 1;
+        Self::append(&mut self.elements, &element.set("id", id));
+    }
+
+    /// Serializes the document with the given `viewBox` attribute.
+    pub fn render(self, view_box: &str) -> String {
+        let mut root = Node::new("svg")
+            .set("xmlns", "http://www.w3.org/2000/svg")
+            .set("viewBox", view_box);
+
+        if !self.definitions.is_empty() {
+            root = root
+                .add(Node::new("defs").add(Node::new_raw(self.definitions)));
+        }
+
+        root.add(Node::new_raw(self.elements)).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pattern(width: u32) -> Node {
+        Node::new("pattern").set("width", width.to_string())
+    }
+
+    #[test]
+    fn renders_definitions_before_elements() {
+        let mut document = Document::default();
+        document.push_element(1, Node::new("rect"));
+        // The id is the FNV-1a hash of `<pattern width="10"></pattern>`.
+        document.define(pattern(10));
+
+        assert_eq!(
+            document.render("0 0 1 2"),
+            concat!(
+                r#"<svg viewBox="0 0 1 2" xmlns="http://www.w3.org/2000/svg">"#,
+                r#"<defs><pattern id="shared-b2ce2338f9e8ec90" width="10">"#,
+                r#"</pattern></defs><rect id="elem1"></rect></svg>"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn escapes_text_and_attributes_exactly_once() {
+        let mut document = Document::default();
+        document.push_element(
+            1,
+            Node::new("text").set("a", "<&\"").add(Node::new_text("<&>")),
+        );
+
+        assert!(document.render("0 0 1 2").contains(
+            r#"<text a="&lt;&amp;&quot;" id="elem1">&lt;&amp;&gt;</text>"#
+        ),);
+    }
+
+    #[test]
+    fn omits_defs_without_definitions() {
+        assert_eq!(
+            Document::default().render("0 0 1 2"),
+            r#"<svg viewBox="0 0 1 2" xmlns="http://www.w3.org/2000/svg"></svg>"#,
+        );
+    }
+
+    #[test]
+    fn shares_only_identical_definitions() {
+        let mut document = Document::default();
+        let narrow = document.define(pattern(10));
+        let wide = document.define(pattern(20));
+
+        assert_ne!(narrow, wide);
+        assert_eq!(document.define(pattern(10)), narrow);
+        assert_eq!(document.definitions.matches("<pattern ").count(), 2);
+    }
+
+    #[test]
+    fn definition_ids_do_not_depend_on_the_document() {
+        let mut first = Document::default();
+        let mut second = Document::default();
+        second.define(pattern(20));
+
+        assert_eq!(first.define(pattern(10)), second.define(pattern(10)));
+    }
+
+    #[test]
+    fn hands_out_identical_nodes_only_once() {
+        let mut document = Document::default();
+        let (id, first) = document.identify(pattern(10));
+        let (repeated_id, repeated) = document.identify(pattern(10));
+        let (other_id, other) = document.identify(pattern(20));
+
+        let markup = first.expect("a new node must be returned").to_string();
+        assert!(markup.contains(&format!(r#"id="{id}""#)), "{markup}");
+        assert_eq!(repeated_id, id);
+        assert!(repeated.is_none());
+        assert_ne!(other_id, id);
+        assert!(other.is_some());
+        // Only `define` writes to the `defs` element.
+        assert!(document.definitions.is_empty());
+    }
+
+    #[test]
+    fn numbers_the_elements_of_each_record() {
+        let mut document = Document::default();
+        for record_number in [1, 1, 2, 1] {
+            document.push_element(record_number, Node::new("path"));
+        }
+
+        assert_eq!(
+            document.elements,
+            concat!(
+                r#"<path id="elem1"></path>"#,
+                r#"<path id="elem1-1"></path>"#,
+                r#"<path id="elem2"></path>"#,
+                r#"<path id="elem1-2"></path>"#,
+            ),
+        );
+    }
+}

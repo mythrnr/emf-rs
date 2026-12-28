@@ -157,12 +157,20 @@ Converts parsed records into an output format.
   - `mod.rs` — `SVGPlayer` struct. Implements the `Player` and
     `EmfPlusPlayer` traits.
   - `svg_player.rs` — SVG generation logic for each record.
+  - `document.rs` — `Document`: the SVG document under construction.
+    Serializes elements and definitions as they are added and assigns
+    their ids. Nodes that others refer to get an id derived from their
+    content: identical ones are added once, and when SVGs are inlined
+    into one HTML page, an id that they share stands for the same
+    content.
   - `node.rs` — SVG DOM node builder.
   - `util.rs` — Utilities for color conversion, coordinate transforms, etc.
   - `emf_plus.rs` — EMF+ bitmap state for `SVGPlayer`'s
     `EmfPlusPlayer` impl: stores bitmaps decoded by
     `emf_plus/bitmap.rs` as data URLs, emits the SVG image element on
-    DrawImage, and suppresses all EMF+ drawing for Dual metafiles
+    the first DrawImage of a bitmap and a `use` element that refers to
+    it on every later one, and suppresses all EMF+ drawing for Dual
+    metafiles
     (their graphics are also described by EMF records, which the EMF
     path renders; an EMF+ Only metafile is rendered from its EMF+
     records). Only 32-bpp bitmap images are rendered so far.
@@ -260,8 +268,10 @@ make install-tools
   that the SVG output contains the expected elements and attributes,
   `converter/` drives the one-shot entry points end-to-end against
   synthesized EMF/WMF binaries (rendering, broken input, WMF
-  fallback), and `emf_plus_parser/` parses a synthetic EMF+ stream
-  through the public API.
+  fallback), `hostile_input/` converts crafted metafiles and checks
+  that they neither panic nor blow up the output, and
+  `emf_plus_parser/` parses a synthetic EMF+ stream through the public
+  API. `support/` holds the builders for synthesized EMF binaries.
 - Run `make compare` for every change that can affect the SVG output.
 - Run tests: `make test` (which also runs doctests;
   `cargo test --all-targets` alone does not).
@@ -308,6 +318,17 @@ type cannot be inferred, the explicit annotation is kept.
   zero on overrun, surfaced via `is_overrun()`.
 - `consume_remaining_bytes` discards the trailing record area in 4 KiB
   chunks instead of allocating a one-shot `Vec<u8>` of `remaining_bytes`.
+  `discard_bytes_field` does the same for undefined space inside a
+  record.
+- A length or count field allocates at most `MAX_UNVERIFIED_ALLOCATION`
+  (64 KiB) before the data has been read. `read_variable` (behind
+  `read_bytes_field`) grows its buffer as the bytes arrive, and arrays
+  are created with `bounded_vec` instead of `Vec::with_capacity`. The
+  exception is the object table, which is allocated in full because the
+  16-bit Handles field already bounds it.
+- Offsets in a record are turned into gaps with `Size::checked_offset`,
+  or `checked_gap` in object parsers, which reject an offset that points
+  behind the read position.
 - The multi-point drawing record parsers bound their point-count
   fields against `MAX_TOTAL_POINTS` (16 Mi points) via
   `check_total_points` before iterating. Multi-polygon records
@@ -316,10 +337,19 @@ type cannot be inferred, the explicit annotation is kept.
   `check_polygon_point_count_sum`.
 - The bitmap records reject `cb_bmi_src` / `cb_bits_src` (and the mask
   variants where applicable) when they exceed `MAX_RECORD_BYTES`,
-  before the value drives `read_bytes_field`'s `Vec::with_capacity`.
+  before the value reaches `read_bytes_field`.
 - `ParseError::expect_eq` / `expect_le` / `expect_ne` give a uniform
   diagnostic format for field-value validation; hex width is selected
   from `size_of::<T>()`.
+- `EmfObjectTable::set` / `delete` return a `PlayError` for an index
+  outside the table that the header declared.
+- The time and memory that `SVGPlayer` spends on a record must be
+  proportional to the size of that record, or to state that the record
+  consumes: the records that draw a path emit it once and clear it.
+  Objects of variable length are shared via `Arc` instead of copied on
+  selection, path data is appended in place, repeated patterns and
+  bitmaps are written once, sub-shapes that draw nothing emit no
+  element, and EMR_SAVEDC stops at `MAX_SAVED_CONTEXTS`.
 
 ## Branching & Releases
 

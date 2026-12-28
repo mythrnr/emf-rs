@@ -1,4 +1,6 @@
-use crate::imports::*;
+use alloc::sync::Arc;
+
+use crate::{converter::PlayError, imports::*};
 
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackDeviceContext {
@@ -114,29 +116,50 @@ impl EmfObjectTable {
         Self(objects, GraphicsObject::Null)
     }
 
-    pub fn delete(&mut self, i: usize) {
-        self.0[i] = GraphicsObject::Null;
+    pub fn delete(&mut self, i: usize) -> Result<(), PlayError> {
+        self.set(i, GraphicsObject::Null)
     }
 
     pub fn get(&self, i: usize) -> &GraphicsObject {
         self.0.get(i).unwrap_or(&self.1)
     }
 
-    pub fn set(&mut self, idx: usize, g: GraphicsObject) {
-        self.0[idx] = g;
+    /// Stores `g` at `idx`, which comes from the file and can lie
+    /// outside the table that the header declared.
+    pub fn set(
+        &mut self,
+        idx: usize,
+        g: GraphicsObject,
+    ) -> Result<(), PlayError> {
+        let len = self.0.len();
+        let Some(slot) = self.0.get_mut(idx) else {
+            return Err(PlayError::invalid_record(format!(
+                "object index {idx:#010X} is outside the object table \
+                 (length: {len})",
+            )));
+        };
+
+        *slot = g;
+
+        Ok(())
     }
 }
 
+/// The objects currently selected into the playback device context.
+///
+/// Objects of variable length are shared with the object table: a file
+/// can select them any number of times, and copying them each time would
+/// multiply their size by the number of records.
 #[derive(Clone, Debug)]
 pub struct SelectedObject {
-    pub dib: Option<wmf_core::parser::DeviceIndependentBitmap>,
+    pub dib: Option<Arc<wmf_core::parser::DeviceIndependentBitmap>>,
     pub brush: crate::parser::LogBrushEx,
     // pub color_space: Option<wmf_core::parser::LogColorSpace>,
     // pub color_space_w: Option<wmf_core::parser::LogColorSpaceW>,
     pub font: Option<crate::parser::LogFont>,
     pub font_ex_dv: Option<crate::parser::LogFontExDv>,
-    pub palette: Option<crate::parser::LogPalette>,
-    pub pen: crate::parser::LogPenEx,
+    pub palette: Option<Arc<crate::parser::LogPalette>>,
+    pub pen: Arc<crate::parser::LogPenEx>,
 }
 
 impl Default for SelectedObject {
@@ -149,21 +172,21 @@ impl Default for SelectedObject {
             font: None,
             font_ex_dv: None,
             palette: None,
-            pen: crate::parser::LogPenEx::black_pen(),
+            pen: Arc::new(crate::parser::LogPenEx::black_pen()),
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum GraphicsObject {
-    DeviceIndependentBitmap(wmf_core::parser::DeviceIndependentBitmap),
+    DeviceIndependentBitmap(Arc<wmf_core::parser::DeviceIndependentBitmap>),
     LogBrushEx(crate::parser::LogBrushEx),
     // LogColorSpace(wmf_core::parser::LogColorSpace),
     // LogColorSpaceW(wmf_core::parser::LogColorSpaceW),
     LogFont(crate::parser::LogFont),
     LogFontExDv(crate::parser::LogFontExDv),
-    LogPalette(crate::parser::LogPalette),
-    LogPenEx(crate::parser::LogPenEx),
+    LogPalette(Arc<crate::parser::LogPalette>),
+    LogPenEx(Arc<crate::parser::LogPenEx>),
     ReferenceSelf,
     Null,
 }
@@ -216,13 +239,13 @@ impl GraphicsObject {
                 Self::LogBrushEx(crate::parser::LogBrushEx::Null)
             }
             StockObject::WHITE_PEN => {
-                Self::LogPenEx(crate::parser::LogPenEx::white_pen())
+                Self::LogPenEx(Arc::new(crate::parser::LogPenEx::white_pen()))
             }
             StockObject::BLACK_PEN => {
-                Self::LogPenEx(crate::parser::LogPenEx::black_pen())
+                Self::LogPenEx(Arc::new(crate::parser::LogPenEx::black_pen()))
             }
             StockObject::NULL_PEN => {
-                Self::LogPenEx(crate::parser::LogPenEx::null_pen())
+                Self::LogPenEx(Arc::new(crate::parser::LogPenEx::null_pen()))
             }
             StockObject::OEM_FIXED_FONT => {
                 Self::LogFont(crate::parser::LogFont {
@@ -315,11 +338,11 @@ impl GraphicsObject {
                 })
             }
             StockObject::DEFAULT_PALETTE => {
-                Self::LogPalette(crate::parser::LogPalette {
+                Self::LogPalette(Arc::new(crate::parser::LogPalette {
                     version: 0x0300,
                     number_of_entries: 0,
                     palette_entries: vec![],
-                })
+                }))
             }
             StockObject::SYSTEM_FIXED_FONT => {
                 Self::LogFont(crate::parser::LogFont {
@@ -346,7 +369,9 @@ impl GraphicsObject {
             StockObject::DC_BRUSH => {
                 Self::LogBrushEx(selected_object.brush.clone())
             }
-            StockObject::DC_PEN => Self::LogPenEx(selected_object.pen.clone()),
+            StockObject::DC_PEN => {
+                Self::LogPenEx(Arc::clone(&selected_object.pen))
+            }
         }
     }
 }
@@ -469,7 +494,6 @@ impl Default for PlaybackStateColors {
 pub struct PlaybackStateText {
     pub font_mapper_flags: u32,
     pub force_ufi_mapping: Option<crate::parser::UniversalFontId>,
-    pub linked_ufis: Vec<crate::parser::UniversalFontId>,
     pub text_alignment: u32,
     pub text_justification: (i32, i32),
 }
@@ -524,5 +548,50 @@ impl Default for PlaybackStateDrawing {
             stretch_blt_mode: crate::parser::StretchMode::STRETCH_ANDSCANS,
             text_color: wmf_core::parser::ColorRef::black(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_table_rejects_indexes_outside_the_table() {
+        // (handles, index, accepted)
+        let cases = [
+            (0, 0, true),
+            (0, 1, false),
+            (3, 3, true),
+            (3, 4, false),
+            (3, 0x8000_0000, false),
+            (3, usize::MAX, false),
+        ];
+
+        for (handles, index, accepted) in cases {
+            let mut table = EmfObjectTable::new(handles);
+
+            assert_eq!(
+                table.set(index, GraphicsObject::Null).is_ok(),
+                accepted,
+                "set({index}) on a table of {handles} handles",
+            );
+            assert_eq!(
+                table.delete(index).is_ok(),
+                accepted,
+                "delete({index}) on a table of {handles} handles",
+            );
+        }
+    }
+
+    #[test]
+    fn cloning_a_variable_length_object_shares_its_data() {
+        let pen = Arc::new(crate::parser::LogPenEx::black_pen());
+        let object = GraphicsObject::LogPenEx(Arc::clone(&pen));
+
+        let GraphicsObject::LogPenEx(cloned) = object.clone() else {
+            panic!("the clone must keep the variant");
+        };
+
+        assert!(Arc::ptr_eq(&pen, &cloned));
     }
 }

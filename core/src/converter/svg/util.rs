@@ -233,16 +233,16 @@ impl Default for Stroke {
     }
 }
 
-impl From<LogPenEx> for Stroke {
-    fn from(v: LogPenEx) -> Self {
-        let mut stroke = match v.brush {
+impl From<&LogPenEx> for Stroke {
+    fn from(v: &LogPenEx) -> Self {
+        let mut stroke = match &v.brush {
             LogPenExBrush::DIBPattern { .. }
             | LogPenExBrush::DIBPatternPT { .. } => {
                 Self { opacity: 0_f32, ..Default::default() }
             }
             LogPenExBrush::Hatched { color_ref, .. }
             | LogPenExBrush::Solid { color_ref } => {
-                Self { color: color_ref, ..Default::default() }
+                Self { color: color_ref.clone(), ..Default::default() }
             }
             LogPenExBrush::Pattern { .. } => Self::default(),
             LogPenExBrush::Null => {

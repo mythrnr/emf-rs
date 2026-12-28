@@ -60,8 +60,8 @@ impl EMR_GRADIENTFILL {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, consume_remaining_bytes, read_bytes_field,
-            read_field, read_with,
+            bounded_vec, check_total_points, consume_remaining_bytes,
+            read_bytes_field, read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -75,8 +75,8 @@ impl EMR_GRADIENTFILL {
         let n_tri: u32 = read_field(buf, &mut size)?;
 
         // Both counts are unbounded in the spec; cap them at the same
-        // 16 Mi ceiling used for polygon points before they drive
-        // `Vec::with_capacity`.
+        // 16 Mi ceiling used for polygon points before they drive the
+        // read loops.
         check_total_points(n_ver)?;
         check_total_points(n_tri)?;
 
@@ -84,7 +84,7 @@ impl EMR_GRADIENTFILL {
             read_with(buf, &mut size, crate::parser::GradientFill::parse)?;
 
         let vertex_objects = {
-            let mut entries = Vec::with_capacity(n_ver as usize);
+            let mut entries = bounded_vec(n_ver as usize);
 
             for _ in 0..n_ver {
                 entries.push(read_with(
@@ -98,7 +98,7 @@ impl EMR_GRADIENTFILL {
         };
         let vertex_indexes =
             if ul_mode == crate::parser::GradientFill::GRADIENT_FILL_TRIANGLE {
-                let mut entries = Vec::with_capacity(n_tri as usize);
+                let mut entries = bounded_vec(n_tri as usize);
 
                 for _ in 0..n_tri {
                     entries.push(read_with(
@@ -110,7 +110,7 @@ impl EMR_GRADIENTFILL {
 
                 VertexIndexes::GradientTriangle(entries)
             } else {
-                let mut entries = Vec::with_capacity(n_tri as usize);
+                let mut entries = bounded_vec(n_tri as usize);
 
                 for _ in 0..n_tri {
                     entries.push(read_with(

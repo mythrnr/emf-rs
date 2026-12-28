@@ -178,8 +178,8 @@ impl EMR_ALPHABLEND {
         let cy_src: i32 = read_field(buf, &mut size)?;
 
         // Defense in depth: reject byte-count fields that exceed the
-        // record-size cap before they reach `read_bytes_field`'s
-        // `Vec::with_capacity`.
+        // record-size cap before they reach
+        // `read_bytes_field`.
         crate::parser::ParseError::expect_le(
             "cb_bmi_src",
             cb_bmi_src,

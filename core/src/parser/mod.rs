@@ -340,17 +340,31 @@ pub(in crate::parser) fn read<R: crate::Read, const N: usize>(
     Ok((buffer, N))
 }
 
+/// Bytes that may be allocated on the strength of a length or count
+/// field alone, before the stream has proven that the data exists.
+pub(crate) const MAX_UNVERIFIED_ALLOCATION: usize = 64 * 1024;
+
+/// Reads `len` bytes into a buffer that grows only as the data arrives.
+///
+/// `len` usually comes straight from the file and can claim up to 4 GiB
+/// in a file of a few bytes. The buffer therefore starts at
+/// `MAX_UNVERIFIED_ALLOCATION` and at most doubles with every completed
+/// read, which keeps it proportional to the bytes actually received.
 pub(crate) fn read_variable<R: crate::Read>(
     buf: &mut R,
     len: usize,
 ) -> Result<(Vec<u8>, usize), ReadError> {
-    if len == 0 {
-        return Ok((Vec::new(), 0));
+    let mut buffer = Vec::new();
+
+    while buffer.len() < len {
+        let filled = buffer.len();
+        let additional =
+            filled.max(MAX_UNVERIFIED_ALLOCATION).min(len - filled);
+
+        buffer.reserve_exact(additional);
+        buffer.resize(filled + additional, 0);
+        fill(buf, &mut buffer, filled, len)?;
     }
-
-    let mut buffer = vec![0u8; len];
-
-    read_exact(buf, &mut buffer)?;
 
     Ok((buffer, len))
 }
@@ -457,24 +471,37 @@ impl ReadLeField for f32 {
     }
 }
 
-/// `embedded_io::Read` may return short reads, so loop until `buffer`
-/// is fully populated or the stream signals EOF via `Ok(0)`.
+/// Fully populates `buffer`, or fails when the stream ends early.
 pub(in crate::parser) fn read_exact<R: crate::Read>(
     buf: &mut R,
     buffer: &mut [u8],
 ) -> Result<(), ReadError> {
     let total = buffer.len();
-    let mut offset = 0;
 
-    while offset < total {
-        match buf.read(&mut buffer[offset..]) {
+    fill(buf, buffer, 0, total)
+}
+
+/// Populates `buffer` from index `filled` on. `total` is the length of
+/// the whole field, which exceeds `buffer.len()` while `read_variable`
+/// is still growing the buffer; it only serves the error message.
+///
+/// `embedded_io::Read` may return short reads, so loop until `buffer`
+/// is fully populated or the stream signals EOF via `Ok(0)`.
+fn fill<R: crate::Read>(
+    buf: &mut R,
+    buffer: &mut [u8],
+    mut filled: usize,
+    total: usize,
+) -> Result<(), ReadError> {
+    while filled < buffer.len() {
+        match buf.read(&mut buffer[filled..]) {
             Ok(0) => {
                 return Err(ReadError::new(format!(
-                    "expected {total} bytes read, but {offset} bytes read \
+                    "expected {total} bytes read, but {filled} bytes read \
                      (unexpected end of stream)"
                 )));
             }
-            Ok(n) => offset += n,
+            Ok(n) => filled += n,
             Err(err) => return Err(ReadError::new(format!("{err:?}"))),
         }
     }
@@ -567,6 +594,79 @@ mod tests {
         let (data, consumed) = read_variable(&mut reader, 0).unwrap();
         assert!(data.is_empty());
         assert_eq!(consumed, 0);
+    }
+
+    /// Serves `available` zero bytes and records the largest buffer that
+    /// a caller asked it to fill.
+    struct ProbeReader {
+        available: usize,
+        largest_request: usize,
+    }
+
+    impl embedded_io::ErrorType for ProbeReader {
+        type Error = core::convert::Infallible;
+    }
+
+    impl crate::Read for ProbeReader {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            self.largest_request = self.largest_request.max(buf.len());
+
+            let read = buf.len().min(self.available);
+            self.available -= read;
+
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn read_variable_allocates_in_proportion_to_the_received_data() {
+        const CHUNK: usize = MAX_UNVERIFIED_ALLOCATION;
+
+        // (available, requested length, largest buffer to be filled)
+        let cases = [
+            (0, u32::MAX as usize, CHUNK),
+            (0, usize::MAX, CHUNK),
+            (100, CHUNK + 1, CHUNK),
+            (CHUNK, u32::MAX as usize, CHUNK),
+            (CHUNK * 2, u32::MAX as usize, CHUNK * 2),
+            (CHUNK * 7, u32::MAX as usize, CHUNK * 4),
+        ];
+
+        for (available, len, expected) in cases {
+            let mut reader = ProbeReader { available, largest_request: 0 };
+            let err = read_variable(&mut reader, len).unwrap_err();
+
+            assert_eq!(
+                reader.largest_request, expected,
+                "{available} of {len} bytes",
+            );
+            // The message reports the whole field, not one chunk of it.
+            let expected_message = format!(
+                "expected {len} bytes read, but {available} bytes read"
+            );
+            assert!(
+                err.to_string().contains(&expected_message),
+                "unexpected message: {err}",
+            );
+        }
+    }
+
+    #[test]
+    fn read_variable_returns_data_across_chunk_boundaries() {
+        for len in [
+            MAX_UNVERIFIED_ALLOCATION - 1,
+            MAX_UNVERIFIED_ALLOCATION,
+            MAX_UNVERIFIED_ALLOCATION + 1,
+            MAX_UNVERIFIED_ALLOCATION * 3 + 7,
+        ] {
+            let data: Vec<u8> = (0..len + 5).map(|i| i as u8).collect();
+            let mut reader = &data[..];
+            let (result, consumed) = read_variable(&mut reader, len).unwrap();
+
+            assert_eq!(consumed, len);
+            assert_eq!(result, data[..len]);
+            assert_eq!(reader.len(), 5, "only the field must be consumed");
+        }
     }
 
     #[test]

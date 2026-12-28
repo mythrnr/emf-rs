@@ -27,7 +27,7 @@ impl LogPalette {
     pub fn parse<R: crate::Read>(
         buf: &mut R,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
-        use crate::parser::records::{read_field, read_with};
+        use crate::parser::records::{bounded_vec, read_field, read_with};
 
         let mut consumed_bytes: usize = 0;
         let version = read_field(buf, &mut consumed_bytes)?;
@@ -39,11 +39,8 @@ impl LogPalette {
             0x0300_u16,
         )?;
 
-        // `number_of_entries` is a u16, so `as usize` is at most
-        // 65535. A single LogPaletteEntry is 4 bytes, capping the
-        // pre-allocation at 256 KiB even for the worst-case input.
         let palette_entries = {
-            let mut entries = Vec::with_capacity(number_of_entries as usize);
+            let mut entries = bounded_vec(number_of_entries as usize);
 
             for _ in 0..number_of_entries {
                 entries.push(read_with(

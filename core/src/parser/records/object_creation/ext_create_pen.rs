@@ -60,7 +60,7 @@ impl EMR_EXTCREATEPEN {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            consume_remaining_bytes, read_bytes_field, read_field, read_with,
+            consume_remaining_bytes, read_dib, read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -73,21 +73,12 @@ impl EMR_EXTCREATEPEN {
         let off_bmi: u32 = read_field(buf, &mut size)?;
         let cb_bmi: u32 = read_field(buf, &mut size)?;
         let off_bits = read_field(buf, &mut size)?;
-        let cb_bits: u32 = read_field(buf, &mut size)?;
+        let cb_bits = read_field(buf, &mut size)?;
         let elp = read_with(buf, &mut size, crate::parser::LogPenEx::parse)?;
 
         let (bmi_src, bits_src) = if off_bmi > 0 && cb_bmi > 0 {
-            let undef_offset_bmi = size.checked_offset(off_bmi)?;
-            let _ = read_bytes_field(buf, &mut size, undef_offset_bmi)?;
-            let bmi_src = read_with(
-                buf,
-                &mut size,
-                wmf_core::parser::BitmapInfoHeader::parse,
-            )?;
-
-            let undef_offset_bits = size.checked_offset(off_bits)?;
-            let _ = read_bytes_field(buf, &mut size, undef_offset_bits)?;
-            let bits_src = read_bytes_field(buf, &mut size, cb_bits as usize)?;
+            let (bmi_src, bits_src) =
+                read_dib(buf, &mut size, off_bmi, off_bits, cb_bits)?;
 
             (Some(bmi_src), Some(bits_src))
         } else {

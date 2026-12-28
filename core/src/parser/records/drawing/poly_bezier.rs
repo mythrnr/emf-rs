@@ -45,7 +45,8 @@ impl EMR_POLYBEZIER {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, consume_remaining_bytes, read_field, read_with,
+            bounded_vec, check_total_points, consume_remaining_bytes,
+            read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -60,7 +61,7 @@ impl EMR_POLYBEZIER {
         check_total_points(count)?;
 
         let a_points = {
-            let mut entries = Vec::with_capacity(count as usize);
+            let mut entries = bounded_vec(count as usize);
 
             for _ in 0..count {
                 entries.push(read_with(
