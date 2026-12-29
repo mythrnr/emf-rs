@@ -20,6 +20,9 @@ pub struct EMR_EXTSELECTCLIPRGN {
     /// object in logical units. If RegionMode is RGN_COPY, this data can be
     /// omitted and the clipping region SHOULD be set to the default clipping
     /// region.
+    ///
+    /// It holds one object, or none when RgnDataSize is zero. GDI records the
+    /// region in device units, although the specification calls them logical.
     pub rgn_data: Vec<crate::parser::RegionData>,
 }
 
@@ -36,7 +39,7 @@ impl EMR_EXTSELECTCLIPRGN {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, consume_remaining_bytes, read_field, read_with,
+            consume_remaining_bytes, read_bytes_field, read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -49,23 +52,17 @@ impl EMR_EXTSELECTCLIPRGN {
         let region_mode =
             read_with(buf, &mut size, crate::parser::RegionMode::parse)?;
 
-        // Cap `rgn_data_size` so a crafted u32::MAX cannot drive the
-        // loop to exhaustion. Pre-allocating is intentionally skipped
-        // because a single `RegionData` owns a nested `Vec<RectL>`.
-        check_total_points(rgn_data_size)?;
+        crate::parser::ParseError::expect_le(
+            "rgn_data_size",
+            rgn_data_size,
+            crate::parser::MAX_RECORD_BYTES,
+        )?;
 
-        let rgn_data = {
-            let mut entries = vec![];
-
-            for _ in 0..rgn_data_size {
-                entries.push(read_with(
-                    buf,
-                    &mut size,
-                    crate::parser::RegionData::parse,
-                )?);
-            }
-
-            entries
+        let bytes = read_bytes_field(buf, &mut size, rgn_data_size as usize)?;
+        let rgn_data = if bytes.is_empty() {
+            vec![]
+        } else {
+            vec![crate::parser::RegionData::parse(&mut &bytes[..])?.0]
         };
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;

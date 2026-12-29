@@ -1,3 +1,4 @@
+mod clip;
 mod document;
 mod emf_plus;
 mod node;
@@ -17,6 +18,7 @@ use crate::{
             Window, point_s_to_point_l,
         },
         svg::{
+            clip::{Clip, Shape},
             node::{Data, Node},
             util::{
                 Fill, Stroke, as_point_string_from_point_l,
@@ -64,8 +66,10 @@ where
 }
 
 pub struct SVGPlayer {
-    // The selected objects are part of the state that EMR_SAVEDC saves.
-    context_stack: Vec<(PlaybackDeviceContext, SelectedObject)>,
+    // The selected objects and the clipping region are part of the state
+    // that EMR_SAVEDC saves.
+    context_stack: Vec<(PlaybackDeviceContext, SelectedObject, Clip)>,
+    clip: Clip,
     context: PlaybackDeviceContext,
     document: document::Document,
     emf_object_table: EmfObjectTable,
@@ -86,6 +90,7 @@ pub struct SVGPlayer {
 impl Default for SVGPlayer {
     fn default() -> Self {
         Self {
+            clip: Clip::default(),
             context_stack: vec![],
             context: PlaybackDeviceContext::default(),
             document: document::Document::default(),
@@ -124,6 +129,32 @@ impl SVGPlayer {
     /// many invisible elements.
     const MIN_POLYLINE_POINTS: u32 = 2;
 
+    /// Adds an element, of which only the part in the clipping region shows.
+    fn push_element(&mut self, record_number: usize, element: Node) {
+        let clip = self.clip.reference(&self.window, &mut self.document);
+
+        self.document.clip_to(clip);
+        self.document.push_element(record_number, element);
+    }
+
+    /// Combines the clipping region with `shape`.
+    fn combine_clip(&mut self, shape: Shape, mode: RegionMode) {
+        self.clip.combine(shape, mode, &self.window, &mut self.document);
+    }
+
+    /// Returns `rect`, which is in logical coordinates, as a shape to clip
+    /// with.
+    fn clip_rectangle(&self, rect: &RectL) -> Shape {
+        if self.context.xform.is_axis_aligned() {
+            return Shape::Area(self.context.transform_rect(rect));
+        }
+
+        Shape::Path {
+            data: Self::polygon_outline(&self.context.transform_corners(rect)),
+            fill_rule: "nonzero".to_owned(),
+        }
+    }
+
     /// The `fill` attribute value of the selected brush.
     fn current_fill(&mut self) -> String {
         match Fill::from(&self.context, self.selected_emf_object.brush.clone())
@@ -160,7 +191,7 @@ impl SVGPlayer {
             Node::new("path").set("fill", "none").set("d", figures.to_string());
         let path = self.current_stroke().set_props(&self.context, path);
 
-        self.document.push_element(record_number, path);
+        self.push_element(record_number, path);
     }
 
     /// Draws polygons, given by their corners in device coordinates: they
@@ -195,7 +226,7 @@ impl SVGPlayer {
                 .set("fill-rule", fill_rule.as_str());
             let polygon = stroke.set_props(&self.context, polygon);
 
-            self.document.push_element(record_number, polygon);
+            self.push_element(record_number, polygon);
         }
     }
 
@@ -402,7 +433,7 @@ impl SVGPlayer {
                 )
         };
 
-        self.document.push_element(record_number, image);
+        self.push_element(record_number, image);
 
         Ok(())
     }
@@ -572,7 +603,7 @@ impl crate::converter::Player for SVGPlayer {
             .set("fill", fill.as_str())
             .set("stroke", "none");
 
-        self.document.push_element(record_number, rect);
+        self.push_element(record_number, rect);
 
         Ok(self)
     }
@@ -694,11 +725,13 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn exclude_clip_rect(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_EXCLUDECLIPRECT,
     ) -> Result<Self, PlayError> {
-        info!("EMR_EXCLUDECLIPRECT: not implemented");
+        let shape = self.clip_rectangle(&record.clip);
+        self.combine_clip(shape, RegionMode::RGN_DIFF);
+
         Ok(self)
     }
 
@@ -708,11 +741,19 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn ext_select_clip_rgn(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_EXTSELECTCLIPRGN,
     ) -> Result<Self, PlayError> {
-        info!("EMR_EXTSELECTCLIPRGN: not implemented");
+        if let Some(region) = record.rgn_data.first() {
+            self.combine_clip(
+                Shape::from_rects(&region.data),
+                record.region_mode,
+            );
+        } else if record.region_mode == RegionMode::RGN_COPY {
+            self.clip.reset();
+        }
+
         Ok(self)
     }
 
@@ -722,11 +763,13 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn intersect_clip_rect(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_INTERSECTCLIPRECT,
     ) -> Result<Self, PlayError> {
-        info!("EMR_INTERSECTCLIPRECT: not implemented");
+        let shape = self.clip_rectangle(&record.clip);
+        self.combine_clip(shape, RegionMode::RGN_AND);
+
         Ok(self)
     }
 
@@ -736,11 +779,23 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn offset_clip_rgn(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_OFFSETCLIPRGN,
     ) -> Result<Self, PlayError> {
-        info!("EMR_OFFSETCLIPRGN: not implemented");
+        // The offset is a distance, so the translation does not apply.
+        let origin = self.context.transform_point_l(&PointL { x: 0, y: 0 });
+        let moved = self.context.transform_point_l(&record.offset);
+
+        self.clip.offset(
+            (
+                moved.x.saturating_sub(origin.x),
+                moved.y.saturating_sub(origin.y),
+            ),
+            &self.window,
+            &mut self.document,
+        );
+
         Ok(self)
     }
 
@@ -750,11 +805,32 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn select_clip_path(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_SELECTCLIPPATH,
     ) -> Result<Self, PlayError> {
-        info!("EMR_SELECTCLIPPATH: not implemented");
+        self.context.graphics_environment.drawing.path_bracket = false;
+
+        if self.path.is_empty() {
+            // Not every record extends a path yet. Clipping with one that is
+            // empty for that reason would hide everything that follows.
+            info!("EMR_SELECTCLIPPATH is skipped because the path is empty.");
+
+            if record.region_mode == RegionMode::RGN_COPY {
+                self.clip.reset();
+            }
+
+            return Ok(self);
+        }
+
+        let shape = Shape::Path {
+            data: core::mem::take(&mut self.path),
+            fill_rule: polygon_fill_rule(
+                self.context.graphics_environment.drawing.polyfill_mode,
+            ),
+        };
+        self.combine_clip(shape, record.region_mode);
+
         Ok(self)
     }
 
@@ -764,11 +840,12 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn set_meta_rgn(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_SETMETARGN,
     ) -> Result<Self, PlayError> {
-        info!("EMR_SETMETARGN: not implemented");
+        self.clip.set_meta_region(&self.window, &mut self.document);
+
         Ok(self)
     }
 
@@ -1025,7 +1102,7 @@ impl crate::converter::Player for SVGPlayer {
             .set("fill-rule", fill_rule.as_str());
         let ellipse = stroke.set_props(&self.context, ellipse);
 
-        self.document.push_element(record_number, ellipse);
+        self.push_element(record_number, ellipse);
 
         Ok(self)
     }
@@ -1103,7 +1180,7 @@ impl crate::converter::Player for SVGPlayer {
             font.set_props(&self.context, text, &point, placement);
         let text = text.set("style", styles.join(""));
 
-        self.document.push_element(record_number, text);
+        self.push_element(record_number, text);
 
         Ok(self)
     }
@@ -1133,7 +1210,7 @@ impl crate::converter::Player for SVGPlayer {
             .set("fill-rule", fill_rule.as_str())
             .set("d", self.path.to_string());
 
-        self.document.push_element(record_number, path);
+        self.push_element(record_number, path);
         self.path = Data::new();
 
         Ok(self)
@@ -1950,7 +2027,7 @@ impl crate::converter::Player for SVGPlayer {
             .set("fill-rule", fill_rule.as_str());
         let rect = stroke.set_props(&self.context, rect);
 
-        self.document.push_element(record_number, rect);
+        self.push_element(record_number, rect);
 
         Ok(self)
     }
@@ -2023,7 +2100,7 @@ impl crate::converter::Player for SVGPlayer {
             .set("d", self.path.close_open_figures().to_string());
         let path = stroke.set_props(&self.context, path);
 
-        self.document.push_element(record_number, path);
+        self.push_element(record_number, path);
         self.path = Data::new();
 
         Ok(self)
@@ -2049,7 +2126,7 @@ impl crate::converter::Player for SVGPlayer {
             .set("d", self.path.to_string());
         let path = stroke.set_props(&self.context, path);
 
-        self.document.push_element(record_number, path);
+        self.push_element(record_number, path);
         self.path = Data::new();
 
         Ok(self)
@@ -2701,7 +2778,7 @@ impl crate::converter::Player for SVGPlayer {
                 ));
             };
 
-            (self.context, self.selected_emf_object) = saved;
+            (self.context, self.selected_emf_object, self.clip) = saved;
             current += 1;
         }
 
@@ -2725,8 +2802,11 @@ impl crate::converter::Player for SVGPlayer {
             )));
         }
 
-        self.context_stack
-            .push((self.context.clone(), self.selected_emf_object.clone()));
+        self.context_stack.push((
+            self.context.clone(),
+            self.selected_emf_object.clone(),
+            self.clip.clone(),
+        ));
 
         Ok(self)
     }
@@ -3286,6 +3366,8 @@ impl EmfPlusPlayer for SVGPlayer {
             .set("preserveAspectRatio", "none")
             .add(draw.image);
 
+        // The clipping region of EMF records does not apply to EMF+ records.
+        self.document.clip_to(None);
         self.document.push_element(record_number, viewport);
 
         Ok(self)

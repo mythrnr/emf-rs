@@ -164,6 +164,12 @@ Converts parsed records into an output format.
     strokes the figures right away outside of one. Rectangles, ellipses
     and polygons add closed figures to the path (`extend_path`), or are
     elements of their own outside of a path bracket.
+  - `clip.rs` — `Clip`: the clipping region and the metaregion as
+    `clipPath` elements that refer to each other. Only `RGN_XOR` is
+    approximated. The rectangles of EMR_EXTSELECTCLIPRGN are taken as
+    device units, which GDI records, although MS-EMF calls them logical.
+    `SVGPlayer::push_element` puts every element into a group with the
+    clip path in effect; EMF+ elements are not clipped.
   - `document.rs` — `Document`: the SVG document under construction.
     Serializes elements and definitions as they are added and assigns
     their ids. Nodes that others refer to get an id derived from their
