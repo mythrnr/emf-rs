@@ -42,6 +42,10 @@ pub struct EMR_CREATEMONOBRUSH {
     /// BmiSrc (variable): The DIB header, which is the DibHeaderInfo field of
     /// a DeviceIndependentBitmap object.
     pub bmi_src: wmf_core::parser::BitmapInfoHeader,
+    /// The Colors field of a DeviceIndependentBitmap object, which follows the
+    /// DIB header. It is `Colors::Null` when the table is missing or cut
+    /// short.
+    pub colors: wmf_core::parser::Colors,
     /// BitsSrc (variable): The DIB bits, which is the aData field of a
     /// DeviceIndependentBitmap object.
     pub bits_src: Vec<u8>,
@@ -60,7 +64,8 @@ impl EMR_CREATEMONOBRUSH {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            consume_remaining_bytes, read_dib, read_field, read_with,
+            consume_remaining_bytes, parse_brush_colors, read_dib, read_field,
+            read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -76,8 +81,9 @@ impl EMR_CREATEMONOBRUSH {
         let off_bits = read_field(buf, &mut size)?;
         let cb_bits = read_field(buf, &mut size)?;
 
-        let (bmi_src, bits_src) =
+        let (bmi_src, color_table, bits_src) =
             read_dib(buf, &mut size, off_bmi, off_bits, cb_bits)?;
+        let colors = parse_brush_colors(&color_table, usage, &bmi_src);
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 
@@ -91,6 +97,7 @@ impl EMR_CREATEMONOBRUSH {
             off_bits,
             cb_bits,
             bmi_src,
+            colors,
             bits_src,
         })
     }
@@ -100,7 +107,7 @@ impl From<EMR_CREATEMONOBRUSH> for wmf_core::parser::DeviceIndependentBitmap {
     fn from(v: EMR_CREATEMONOBRUSH) -> Self {
         Self {
             dib_header_info: v.bmi_src,
-            colors: wmf_core::parser::Colors::Null,
+            colors: v.colors,
             bitmap_buffer: wmf_core::parser::BitmapBuffer {
                 a_data: v.bits_src,
             },

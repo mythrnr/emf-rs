@@ -139,14 +139,14 @@ impl PlaybackDeviceContext {
     pub fn transform_point_s(
         &self,
         p: &wmf_core::parser::PointS,
-    ) -> wmf_core::parser::PointS {
-        wmf_core::parser::PointS {
+    ) -> wmf_core::parser::PointL {
+        wmf_core::parser::PointL {
             x: (self.xform.m11 * f32::from(p.x)
                 + self.xform.m21 * f32::from(p.y)
-                + self.xform.dx) as i16,
+                + self.xform.dx) as i32,
             y: (self.xform.m12 * f32::from(p.x)
                 + self.xform.m22 * f32::from(p.y)
-                + self.xform.dy) as i16,
+                + self.xform.dy) as i32,
         }
     }
 }
@@ -193,6 +193,56 @@ impl Area {
 
     pub fn height(&self) -> u32 {
         self.bottom.abs_diff(self.top)
+    }
+}
+
+/// The device that a metafile was recorded on, from its header.
+#[derive(Clone, Debug)]
+pub struct ReferenceDevice {
+    pub pixels: wmf_core::parser::SizeL,
+    pub millimeters: wmf_core::parser::SizeL,
+}
+
+impl ReferenceDevice {
+    /// Returns the extents of the window and the viewport for a mapping
+    /// mode whose unit is a physical length. `None` stands for every other
+    /// mode, and for a device without a usable size.
+    pub fn fixed_extents(
+        &self,
+        mode: crate::parser::MapMode,
+    ) -> Option<(wmf_core::parser::SizeL, wmf_core::parser::SizeL)> {
+        use crate::parser::MapMode;
+
+        // Units per 254 millimeters, which are ten inches.
+        let units: i64 = match mode {
+            MapMode::MM_LOMETRIC => 2_540,
+            MapMode::MM_HIMETRIC => 25_400,
+            MapMode::MM_LOENGLISH => 1_000,
+            MapMode::MM_HIENGLISH => 10_000,
+            MapMode::MM_TWIPS => 14_400,
+            MapMode::MM_TEXT
+            | MapMode::MM_ISOTROPIC
+            | MapMode::MM_ANISOTROPIC => return None,
+        };
+        let positive =
+            |value: u32| i32::try_from(value).ok().filter(|v| *v > 0);
+        let window = |millimeters: u32| {
+            let extent = i64::from(positive(millimeters)?) * units / 254;
+
+            u32::try_from(extent.clamp(1, i32::MAX.into())).ok()
+        };
+
+        Some((
+            wmf_core::parser::SizeL {
+                cx: window(self.millimeters.cx)?,
+                cy: window(self.millimeters.cy)?,
+            },
+            // The y axis of these modes points up.
+            wmf_core::parser::SizeL {
+                cx: positive(self.pixels.cx)?.cast_unsigned(),
+                cy: (-positive(self.pixels.cy)?).cast_unsigned(),
+            },
+        ))
     }
 }
 
@@ -272,8 +322,7 @@ impl EmfObjectTable {
 /// records.
 #[derive(Clone, Debug)]
 pub struct SelectedObject {
-    pub dib: Option<Arc<wmf_core::parser::DeviceIndependentBitmap>>,
-    pub brush: crate::parser::LogBrushEx,
+    pub brush: Brush,
     // pub color_space: Option<wmf_core::parser::LogColorSpace>,
     // pub color_space_w: Option<wmf_core::parser::LogColorSpaceW>,
     pub font: Arc<crate::parser::LogFont>,
@@ -284,8 +333,7 @@ pub struct SelectedObject {
 impl Default for SelectedObject {
     fn default() -> Self {
         Self {
-            dib: None,
-            brush: crate::parser::LogBrushEx::white_brush(),
+            brush: Brush::LogBrushEx(crate::parser::LogBrushEx::white_brush()),
             // color_space: None,
             // color_space_w: None,
             font: Arc::new(system_font()),
@@ -295,10 +343,27 @@ impl Default for SelectedObject {
     }
 }
 
+/// A brush that can be selected into the playback device context.
+#[derive(Clone, Debug)]
+pub enum Brush {
+    LogBrushEx(crate::parser::LogBrushEx),
+    Pattern(Arc<PatternBrush>),
+}
+
+/// A brush that repeats a bitmap.
+#[derive(Clone, Debug)]
+pub struct PatternBrush {
+    /// Tells the brush apart from all others of the metafile.
+    pub id: usize,
+    pub dib: wmf_core::parser::DeviceIndependentBitmap,
+    /// Whether the pixels select the text color and the background color
+    /// of the device context, instead of colors of the bitmap itself.
+    pub is_monochrome: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum GraphicsObject {
-    DeviceIndependentBitmap(Arc<wmf_core::parser::DeviceIndependentBitmap>),
-    LogBrushEx(crate::parser::LogBrushEx),
+    Brush(Brush),
     // LogColorSpace(wmf_core::parser::LogColorSpace),
     // LogColorSpaceW(wmf_core::parser::LogColorSpaceW),
     LogFont(Arc<crate::parser::LogFont>),
@@ -309,6 +374,10 @@ pub enum GraphicsObject {
 }
 
 impl GraphicsObject {
+    fn log_brush(brush: crate::parser::LogBrushEx) -> Self {
+        Self::Brush(Brush::LogBrushEx(brush))
+    }
+
     pub fn from(
         selected_object: &SelectedObject,
         v: crate::parser::StockObject,
@@ -317,10 +386,10 @@ impl GraphicsObject {
 
         match v {
             StockObject::WHITE_BRUSH => {
-                Self::LogBrushEx(crate::parser::LogBrushEx::white_brush())
+                Self::log_brush(crate::parser::LogBrushEx::white_brush())
             }
             StockObject::LTGRAY_BRUSH => {
-                Self::LogBrushEx(crate::parser::LogBrushEx::Solid {
+                Self::log_brush(crate::parser::LogBrushEx::Solid {
                     color: wmf_core::parser::ColorRef {
                         red: 0xC0,
                         green: 0xC0,
@@ -330,7 +399,7 @@ impl GraphicsObject {
                 })
             }
             StockObject::GRAY_BRUSH => {
-                Self::LogBrushEx(crate::parser::LogBrushEx::Solid {
+                Self::log_brush(crate::parser::LogBrushEx::Solid {
                     color: wmf_core::parser::ColorRef {
                         red: 0x80,
                         green: 0x80,
@@ -340,7 +409,7 @@ impl GraphicsObject {
                 })
             }
             StockObject::DKGRAY_BRUSH => {
-                Self::LogBrushEx(crate::parser::LogBrushEx::Solid {
+                Self::log_brush(crate::parser::LogBrushEx::Solid {
                     color: wmf_core::parser::ColorRef {
                         red: 0x40,
                         green: 0x40,
@@ -350,10 +419,10 @@ impl GraphicsObject {
                 })
             }
             StockObject::BLACK_BRUSH => {
-                Self::LogBrushEx(crate::parser::LogBrushEx::black_brush())
+                Self::log_brush(crate::parser::LogBrushEx::black_brush())
             }
             StockObject::NULL_BRUSH => {
-                Self::LogBrushEx(crate::parser::LogBrushEx::Null)
+                Self::log_brush(crate::parser::LogBrushEx::Null)
             }
             StockObject::WHITE_PEN => {
                 Self::LogPenEx(Arc::new(crate::parser::LogPenEx::white_pen()))
@@ -464,9 +533,7 @@ impl GraphicsObject {
                     facename: "serif".to_owned(),
                 }))
             }
-            StockObject::DC_BRUSH => {
-                Self::LogBrushEx(selected_object.brush.clone())
-            }
+            StockObject::DC_BRUSH => Self::Brush(selected_object.brush.clone()),
             StockObject::DC_PEN => {
                 Self::LogPenEx(Arc::clone(&selected_object.pen))
             }

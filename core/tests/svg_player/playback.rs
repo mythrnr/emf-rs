@@ -26,6 +26,12 @@ const EMR_SETWORLDTRANSFORM: u32 = 0x0000_0023;
 const EMR_MODIFYWORLDTRANSFORM: u32 = 0x0000_0024;
 const EMR_SELECTOBJECT: u32 = 0x0000_0025;
 const EMR_CREATEPEN: u32 = 0x0000_0026;
+const EMR_SETTEXTCOLOR: u32 = 0x0000_0018;
+const EMR_SETBKCOLOR: u32 = 0x0000_0019;
+const EMR_SETROP2: u32 = 0x0000_0014;
+const EMR_SETBRUSHORGEX: u32 = 0x0000_000D;
+const EMR_CREATEMONOBRUSH: u32 = 0x0000_005D;
+const EMR_CREATEDIBPATTERNBRUSHPT: u32 = 0x0000_005E;
 const EMR_CREATEBRUSHINDIRECT: u32 = 0x0000_0027;
 const EMR_OFFSETCLIPRGN: u32 = 0x0000_001A;
 const EMR_SETMETARGN: u32 = 0x0000_001C;
@@ -1708,4 +1714,373 @@ fn a_clipping_path_is_not_drawn() {
         1
     );
     assert!(svg.contains(r#"d="M 0 0 L 10 10""#), "{svg}");
+}
+
+/// A 4 x 3 DIB with 32 bits per pixel. The rows of a negative `height` run
+/// from the top to the bottom.
+fn dib_of_4_by_3(height: i32) -> Vec<i32> {
+    let mut dib = vec![40, 4, height, 1 | (32 << 16), 0, 0, 0, 0, 0, 0];
+    dib.extend([0x0080_0000; 12]);
+    dib
+}
+
+/// Stretches the part (x, y, width, height) of a DIB over 40 x 30 at (5, 6).
+fn stretch_part(source: [i32; 4], height: i32) -> Vec<u8> {
+    const SRCCOPY: i32 = 0x00CC_0020;
+
+    let mut params = vec![0, 0, 100, 100, 5, 6];
+    params.extend(source);
+    params.extend([80, 40, 120, 48, 0, SRCCOPY, 40, 30]);
+    params.extend(dib_of_4_by_3(height));
+    record(EMR_STRETCHDIBITS, &params)
+}
+
+/// Blends the part (x, y, width, height) of a DIB, whose coordinates are
+/// scaled by `scale`, over 40 x 30 at (5, 6).
+fn blend_part(source: [i32; 4], scale: f32, blend_function: i32) -> Vec<u8> {
+    let [x, y, cx, cy] = source;
+    let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, blend_function, x, y];
+    params.extend(transform([scale, 0.0, 0.0, scale, 0.0, 0.0]));
+    params.extend([0, 0, 108, 40, 148, 48, cx, cy]);
+    params.extend(dib_of_4_by_3(3));
+    record(EMR_ALPHABLEND, &params)
+}
+
+#[test]
+fn a_part_of_a_dib_is_cut_out() {
+    const OPAQUE: i32 = 0x00FF_0000;
+
+    // (description, record, viewBox of the part)
+    let cases = [
+        ("Whole", stretch_part([0, 0, 4, 3], 3), None),
+        ("Without a size", stretch_part([1, 1, 0, 0], 3), None),
+        // The rows count from the bottom, like they are stored.
+        ("Bottom up", stretch_part([1, 0, 2, 1], 3), Some("1 2 2 1")),
+        ("Top down", stretch_part([1, 0, 2, 1], -3), Some("1 0 2 1")),
+        ("Mirrored", stretch_part([3, 1, -2, -1], -3), Some("1 0 2 1")),
+        ("Whole, blended", blend_part([0, 0, 4, 3], 1.0, OPAQUE), None),
+        ("Blended", blend_part([1, 0, 2, 1], 1.0, OPAQUE), Some("1 0 2 1")),
+        (
+            "Blended, with a transform of the source",
+            blend_part([2, 0, 4, 2], 0.5, OPAQUE),
+            Some("1 0 2 1"),
+        ),
+        (
+            "Blended, without a usable transform of the source",
+            blend_part([1, 0, 2, 1], 0.0, OPAQUE),
+            Some("1 0 2 1"),
+        ),
+    ];
+
+    for (desc, image, expected) in cases {
+        let svg = draw(vec![image]);
+        let view_boxes = attributes(&svg, "viewBox");
+
+        assert_eq!(view_boxes.get(1).copied(), expected, "{desc}: {svg}");
+
+        if expected.is_some() {
+            assert!(svg.contains(r#"<svg height="30""#), "{desc}: {svg}");
+            assert!(svg.contains(r#"width="40""#), "{desc}: {svg}");
+            // The image inside keeps the size of the DIB.
+            assert!(svg.contains(r#"<image height="3""#), "{desc}: {svg}");
+        }
+    }
+}
+
+#[test]
+fn a_part_of_a_dib_follows_a_rotation() {
+    let svg = draw(vec![
+        set_world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]),
+        stretch_part([1, 0, 2, 1], 3),
+    ]);
+
+    // A nested svg element has no transform attribute in SVG 1.1.
+    assert!(
+        svg.contains(
+            r#"<g id="elem2" transform="matrix(0 1 -1 0 -6 5)"><svg height="30""#
+        ),
+        "{svg}",
+    );
+}
+
+#[test]
+fn bitmaps_are_blended_with_what_is_below() {
+    let href = |blend_function: i32| {
+        let svg = draw(vec![blend_part([0, 0, 4, 3], 1.0, blend_function)]);
+
+        (
+            attributes(&svg, "href")[0].to_owned(),
+            attributes(&svg, "opacity").first().map(|v| (*v).to_owned()),
+        )
+    };
+    let (opaque, opacity) = href(0x00FF_0000);
+    assert_eq!(opacity, None);
+
+    assert_eq!(href(0x0080_0000), (opaque.clone(), Some("0.502".to_owned())));
+    assert_eq!(href(0), (opaque.clone(), Some("0.000".to_owned())));
+
+    let (with_alpha, opacity) = href(0x01FF_0000);
+    assert_eq!(opacity, None);
+    // Browsers need the header with the alpha mask to respect the channel.
+    assert_ne!(with_alpha, opaque);
+}
+
+/// Creates a pattern brush at index 1 from an 8 x 8 DIB of two colors.
+fn create_pattern(record_type: u32, usage: i32, colors: &[i32]) -> Vec<u8> {
+    let table = i32::try_from(colors.len() * 4).expect("too many colors");
+    let mut params = vec![1, usage, 32, 40 + table, 72 + table, 32];
+    params.extend([40, 8, 8, 1 | (1 << 16), 0, 32, 0, 0, 0, 0]);
+    params.extend(colors);
+    params.extend([0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55]);
+    record(record_type, &params)
+}
+
+#[test]
+fn a_pattern_brush_repeats_its_bitmap() {
+    let create =
+        || create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, 0, &[0x00FF_0000, 0xFF]);
+    let rectangle = || record(EMR_RECTANGLE, &[10, 10, 50, 50]);
+    let svg = draw(vec![
+        create(),
+        record(EMR_SELECTOBJECT, &[1]),
+        rectangle(),
+        rectangle(),
+    ]);
+
+    // The bitmap is in the document once, however often it is used.
+    assert_eq!(svg.matches("<image").count(), 1, "{svg}");
+    assert!(
+        svg.contains(r#"height="8" id="shared-"#)
+            && svg.contains(r#"patternUnits="userSpaceOnUse" width="8""#),
+        "{svg}",
+    );
+    let id = attributes(&svg, "id")[0];
+    let fill = format!("url(#{id})");
+    assert_eq!(attributes(&svg, "fill"), [&fill, &fill], "{svg}");
+
+    let svg = draw(vec![
+        create(),
+        record(EMR_SELECTOBJECT, &[1]),
+        rectangle(),
+        record(EMR_SETBRUSHORGEX, &[3, 5]),
+        rectangle(),
+    ]);
+
+    assert_eq!(svg.matches("<image").count(), 1, "{svg}");
+    let id = attributes(&svg, "id")[0];
+    assert!(svg.contains(&format!(r##"<pattern href="#{id}" id="##)), "{svg}",);
+    assert!(svg.contains(r#"x="3" y="5"></pattern>"#), "{svg}");
+}
+
+#[test]
+fn a_brush_replaces_a_selected_pattern() {
+    const WHITE_BRUSH: i32 = i32::MIN;
+
+    let create = create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, 0, &[0, 0xFF]);
+    let rectangle = || record(EMR_RECTANGLE, &[10, 10, 50, 50]);
+    let svg = draw(vec![
+        create,
+        record(EMR_SAVEDC, &[]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_SELECTOBJECT, &[WHITE_BRUSH]),
+        rectangle(),
+        record(EMR_SELECTOBJECT, &[1]),
+        rectangle(),
+        record(EMR_RESTOREDC, &[-1]),
+        rectangle(),
+    ]);
+    let fills = attributes(&svg, "fill");
+
+    assert_eq!(fills.len(), 3, "{svg}");
+    assert_eq!(fills[0], "#FFFFFF", "{svg}");
+    assert!(fills[1].starts_with("url(#"), "{svg}");
+    assert_eq!(fills[2], "#FFFFFF", "{svg}");
+}
+
+/// GDI files imitate translucent brushes with raster operations.
+#[test]
+fn a_masked_pattern_between_two_inversions_is_translucent() {
+    const PATINVERT: i32 = 0x005A_0049;
+    const R2_COPYPEN: i32 = 13;
+    const R2_MASKPEN: i32 = 9;
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+
+    let pattern =
+        |colors: &[i32]| create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, 0, colors);
+    let black_and_white = [0, 0x00FF_FFFF];
+    let fills = |colors: &[i32], inversions: usize, rop2: i32| {
+        let mut params = vec![0, 0, 100, 100, 10, 10, 40, 40, PATINVERT, 0, 0];
+        params.extend(transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        params.extend([0; 6]);
+        let mut records = vec![record(EMR_SELECTOBJECT, &[GRAY_BRUSH])];
+        records.extend(vec![record(EMR_BITBLT, &params); inversions]);
+        records.extend([
+            record(EMR_SETROP2, &[rop2]),
+            pattern(colors),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_RECTANGLE, &[10, 10, 50, 50]),
+        ]);
+        let svg = draw(records);
+
+        // Everything but the fill of the rectangle itself.
+        let mut fills = attributes(&svg, "fill")
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert!(fills.pop().is_some_and(|v| v.starts_with("url(#")), "{svg}");
+        assert_eq!(svg.contains("<mask"), !fills.is_empty(), "{svg}",);
+        fills
+    };
+
+    assert_eq!(fills(&black_and_white, 1, R2_MASKPEN), ["#808080"]);
+    // Without an inversion in effect, black pixels stay black.
+    assert_eq!(fills(&black_and_white, 0, R2_MASKPEN), ["#000000"]);
+    assert_eq!(fills(&black_and_white, 2, R2_MASKPEN), ["#000000"]);
+    // The bitmap is drawn as it is.
+    assert!(fills(&black_and_white, 1, R2_COPYPEN).is_empty());
+    assert!(fills(&[0, 0xFF], 1, R2_MASKPEN).is_empty());
+}
+
+#[test]
+fn a_monochrome_brush_takes_the_colors_of_the_text() {
+    const DIB_PAL_INDICES: i32 = 2;
+
+    let fills = |create: Vec<u8>| {
+        let rectangle = || record(EMR_RECTANGLE, &[10, 10, 50, 50]);
+        let svg = draw(vec![
+            create,
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_SETTEXTCOLOR, &[0x0000_00FF]),
+            record(EMR_SETBKCOLOR, &[0x00FF_0000]),
+            rectangle(),
+            record(EMR_SETTEXTCOLOR, &[0x0000_FF00]),
+            rectangle(),
+        ]);
+
+        // The bitmap does not depend on the colors.
+        assert_eq!(svg.matches("<image").count(), 1, "{svg}");
+        assert_eq!(svg.matches("<mask").count(), 1, "{svg}");
+        assert_eq!(svg.matches("<pattern").count(), 2, "{svg}");
+
+        (
+            attributes(&svg, "fill")[..4]
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect::<Vec<_>>(),
+            attributes(&svg, "href")[0].to_owned(),
+        )
+    };
+
+    // Each pattern lays the text color over the background color.
+    let expected = ["#0000FF", "#FF0000", "#0000FF", "#00FF00"];
+    let (colors, mask) =
+        fills(create_pattern(EMR_CREATEMONOBRUSH, DIB_PAL_INDICES, &[]));
+    assert_eq!(colors, expected);
+
+    // (description, record, whether the first color is the text color)
+    let cases = [
+        (
+            "A DIB pattern without colors",
+            create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, DIB_PAL_INDICES, &[]),
+            true,
+        ),
+        (
+            "Black and white",
+            create_pattern(EMR_CREATEMONOBRUSH, 0, &[0, 0x00FF_FFFF]),
+            true,
+        ),
+        (
+            "White and black",
+            create_pattern(EMR_CREATEMONOBRUSH, 0, &[0x00FF_FFFF, 0]),
+            false,
+        ),
+    ];
+
+    for (desc, create, is_text_color_first) in cases {
+        let (colors, other) = fills(create);
+
+        assert_eq!(colors, expected, "{desc}");
+        assert_eq!(other == mask, is_text_color_first, "{desc}");
+    }
+}
+
+/// The reference device of the test header has 100 pixels on 100
+/// millimeters in both directions.
+#[test]
+fn mapping_modes_with_a_physical_unit_have_a_fixed_scale() {
+    // (mode, units for 50 millimeters)
+    let cases = [
+        ("MM_LOMETRIC", 2, 500),
+        ("MM_HIMETRIC", 3, 5_000),
+        ("MM_LOENGLISH", 4, 197),
+        ("MM_HIENGLISH", 5, 1_969),
+        ("MM_TWIPS", 6, 2_835),
+    ];
+
+    for (desc, mode, length) in cases {
+        let svg = draw(vec![
+            record(EMR_SETMAPMODE, &[mode]),
+            record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+            // Ignored, because the extents are fixed.
+            record(EMR_SETWINDOWEXTEX, &[7, 7]),
+            record(EMR_SETVIEWPORTEXTEX, &[9, 9]),
+            record(EMR_RECTANGLE, &[0, 0, length, length]),
+        ]);
+
+        // The y axis points up. Coordinates are cut off to integers, so a
+        // scale that is not exact can move an edge by one.
+        for (value, expected) in area(&svg).iter().zip([0, 50, 50, 50]) {
+            let value = value.parse::<i32>().expect("not an integer");
+
+            assert!(value.abs_diff(expected) <= 1, "{desc}: {svg}");
+        }
+
+        let svg = draw(vec![
+            record(EMR_SETMAPMODE, &[mode]),
+            record(EMR_SETMAPMODE, &[MM_TEXT]),
+            record(EMR_RECTANGLE, &[10, 20, 30, 50]),
+        ]);
+        assert_eq!(area(&svg), ["10", "20", "20", "30"], "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn transformed_16_bit_points_can_exceed_16_bits() {
+    let scale = || set_world([10.0, 0.0, 0.0, 10.0, 0.0, 0.0]);
+    let corners = [(0, 0), (10_000, 0), (10_000, 20_000)];
+
+    assert_eq!(
+        path_data(vec![scale(), points_16(EMR_POLYLINE16, &corners)]),
+        ["M 0 0 L 100000 0 L 100000 200000"],
+    );
+
+    let svg = draw(vec![scale(), points_16(EMR_POLYGON16, &corners)]);
+    assert_eq!(
+        attributes(&svg, "points"),
+        ["0,0 100000,0 100000,200000"],
+        "{svg}",
+    );
+}
+
+#[test]
+fn bitmaps_are_clipped() {
+    let clip = || record(EMR_INTERSECTCLIPRECT, &[10, 10, 30, 30]);
+
+    // The transform of a picture must not apply to the clip path.
+    for (desc, picture) in [
+        ("Whole", stretch_part([0, 0, 4, 3], 3)),
+        ("Part", stretch_part([1, 0, 2, 1], 3)),
+        ("Mirrored", stretch_part([3, 1, -2, -1], -3)),
+        ("Blended", blend_part([0, 0, 4, 3], 1.0, 0x0080_0000)),
+    ] {
+        let svg = draw(vec![clip(), picture]);
+        let elements = svg.split("</defs>").last().unwrap();
+
+        assert!(elements.starts_with("<g clip-path="), "{desc}: {svg}");
+        assert_eq!(
+            clip_path(&svg, elements),
+            simple("10 10 20 20"),
+            "{desc}: {svg}",
+        );
+    }
 }

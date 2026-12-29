@@ -77,7 +77,7 @@ impl EMR_EXTCREATEPEN {
         let elp = read_with(buf, &mut size, crate::parser::LogPenEx::parse)?;
 
         let (bmi_src, bits_src) = if off_bmi > 0 && cb_bmi > 0 {
-            let (bmi_src, bits_src) =
+            let (bmi_src, _, bits_src) =
                 read_dib(buf, &mut size, off_bmi, off_bits, cb_bits)?;
 
             (Some(bmi_src), Some(bits_src))

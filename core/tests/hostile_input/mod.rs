@@ -557,6 +557,79 @@ fn clip_paths_do_not_refer_to_each_other_without_a_limit() {
 }
 
 #[test]
+fn pattern_brushes_with_a_broken_bitmap_do_not_panic() {
+    // (description, DIB header with whatever follows it)
+    let cases: [(&str, &[i32]); 7] = [
+        ("no color table", &[40, 8, 8, 0x0001_0001, 0, 0, 0, 0, 0, 0]),
+        ("half a table", &[40, 8, 8, 0x0001_0001, 0, 0, 0, 0, 0, 0, 0]),
+        ("no pixels for 32 bits", &[
+            40,
+            i32::MAX,
+            i32::MIN,
+            0x0020_0001,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]),
+        ("too many colors", &[40, 8, 8, 0x0018_0001, 0, 0, 0, 0, -1, 0]),
+        ("core header, no width", &[12, 0x0008_0000, 0x0001_0001]),
+        ("core header, 1 bit", &[12, 0x0008_0008, 0x0001_0001]),
+        ("core header, 24 bits", &[12, 0x0008_0008, 0x0018_0001]),
+    ];
+
+    for (desc, dib) in cases {
+        for record_type in [EMR_CREATEMONOBRUSH, EMR_CREATEDIBPATTERNBRUSHPT] {
+            for usage in 0..=2 {
+                let size = i32::try_from(dib.len() * 4).unwrap();
+                let mut params = vec![1, usage, 32, size, 32 + size, 0];
+                params.extend(dib);
+
+                let svg = convert(vec![
+                    record(record_type, &params),
+                    record(EMR_SELECTOBJECT, &[1]),
+                    record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]),
+                ])
+                .unwrap_or_else(|err| panic!("{desc}: {err}"));
+
+                assert!(svg.contains("<rect "), "{desc}: {svg}");
+            }
+        }
+    }
+}
+
+/// A record of a few bytes must not repeat a bitmap that an earlier one
+/// has brought along.
+#[test]
+fn repeated_pattern_fills_share_one_bitmap() {
+    const EMR_SETTEXTCOLOR: u32 = 0x0000_0018;
+    const EMR_SETBRUSHORGEX: u32 = 0x0000_000D;
+
+    for record_type in [EMR_CREATEMONOBRUSH, EMR_CREATEDIBPATTERNBRUSHPT] {
+        let mut params = vec![1, 0, 32, 48, 80, 4096];
+        params.extend([40, 128, 256, 0x0001_0001, 0, 0, 0, 0, 0, 0]);
+        params.extend([0, 0x00FF_FFFF]);
+        params.extend([0x55; 1024]);
+        let mut records =
+            vec![record(record_type, &params), record(EMR_SELECTOBJECT, &[1])];
+
+        for i in 0..100 {
+            records.push(record(EMR_SETTEXTCOLOR, &[i]));
+            records.push(record(EMR_SETBRUSHORGEX, &[i, i]));
+            records
+                .push(record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]));
+        }
+
+        let svg = convert(records).expect("conversion failed");
+
+        assert_eq!(svg.matches("<image").count(), 1, "{record_type:#X}");
+        assert!(svg.len() < 100_000, "{record_type:#X}: {}", svg.len());
+    }
+}
+
+#[test]
 fn repeated_hatched_fills_share_one_pattern() {
     let rectangle = record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]);
     let brush = |color: i32| {

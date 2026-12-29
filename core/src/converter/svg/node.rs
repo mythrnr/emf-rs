@@ -45,6 +45,11 @@ impl Node {
 
 #[allow(clippy::needless_pass_by_value)]
 impl Node {
+    /// Whether this is an element called `name`.
+    pub fn is_element(&self, name: &str) -> bool {
+        matches!(&self.typ, NodeType::Node(v) if v == name)
+    }
+
     pub fn add(mut self, node: Node) -> Self {
         if matches!(self.typ, NodeType::Node(_)) {
             self.inner.push(node);

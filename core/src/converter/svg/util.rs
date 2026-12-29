@@ -91,10 +91,10 @@ pub enum Fill {
 }
 
 impl Fill {
-    pub fn from(ctx: &PlaybackDeviceContext, v: LogBrushEx) -> Self {
+    pub fn from(ctx: &PlaybackDeviceContext, v: &LogBrushEx) -> Self {
         match v {
             LogBrushEx::Solid { color } => {
-                Fill::Value { value: color_from_color_ref(&color) }
+                Fill::Value { value: color_from_color_ref(color) }
             }
             LogBrushEx::Null => Fill::Value { value: "none".to_owned() },
             LogBrushEx::Hatched { color, brush_hatch } => {
@@ -125,14 +125,14 @@ impl Fill {
                         .line_to(format!("{size} 0")),
                     HatchStyle::HS_SOLIDCLR => {
                         return Fill::Value {
-                            value: color_from_color_ref(&color),
+                            value: color_from_color_ref(color),
                         };
                     }
                     HatchStyle::HS_DITHEREDCLR => {
                         info!(?brush_hatch, "HatchStyle is not implemented.");
 
                         return Fill::Value {
-                            value: color_from_color_ref(&color),
+                            value: color_from_color_ref(color),
                         };
                     }
                     HatchStyle::HS_SOLIDTEXTCLR => {
@@ -174,7 +174,7 @@ impl Fill {
                 };
 
                 let path = Node::new("path")
-                    .set("stroke", color_from_color_ref(&color))
+                    .set("stroke", color_from_color_ref(color))
                     .set("d", data.to_string());
                 let pattern = Node::new("pattern")
                     .set("patternUnits", "userSpaceOnUse")

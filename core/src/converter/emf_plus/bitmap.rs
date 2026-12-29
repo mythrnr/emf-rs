@@ -1,5 +1,6 @@
 use crate::{
     converter::PlayError,
+    imports::*,
     parser::emf_plus::objects::{
         EmfPlusBitmap, EmfPlusBitmapContent, EmfPlusImageData,
         EmfPlusObjectData,
@@ -91,45 +92,9 @@ impl DecodedBitmap {
         // A positive stride is top-down; DIBs encode top-down rows with
         // a negative height, so flip the sign accordingly.
         let dib_height = if stride > 0 { -height } else { height };
-        let image_size = u32::try_from(pixel_size).map_err(|_| {
-            PlayError::invalid_record("EMF+ bitmap data exceeds u32")
-        })?;
-        let zero = wmf_core::parser::CIEXYZ { x: 0, y: 0, z: 0 };
-        let dib = wmf_core::parser::DeviceIndependentBitmap {
-            dib_header_info: wmf_core::parser::BitmapInfoHeader::V4(
-                wmf_core::parser::BitmapInfoHeaderV4 {
-                    header_size: 108,
-                    width,
-                    height: dib_height,
-                    planes: 1,
-                    bit_count: wmf_core::parser::BitCount::BI_BITCOUNT_6,
-                    compression: wmf_core::parser::Compression::BI_BITFIELDS,
-                    image_size,
-                    x_pels_per_meter: 0,
-                    y_pels_per_meter: 0,
-                    color_used: 0,
-                    color_important: 0,
-                    red_mask: 0x00FF_0000,
-                    green_mask: 0x0000_FF00,
-                    blue_mask: 0x0000_00FF,
-                    alpha_mask: 0xFF00_0000,
-                    color_space_type:
-                        wmf_core::parser::LogicalColorSpace::LCS_sRGB,
-                    endpoints: wmf_core::parser::CIEXYZTriple {
-                        red: zero.clone(),
-                        green: zero.clone(),
-                        blue: zero,
-                    },
-                    gamma_red: 0,
-                    gamma_green: 0,
-                    gamma_blue: 0,
-                },
-            ),
-            colors: wmf_core::parser::Colors::Null,
-            bitmap_buffer: wmf_core::parser::BitmapBuffer { a_data: pixels },
-        };
+        let bmp = encode_bgra(width, dib_height, pixels)?;
 
-        Ok(Some(Self { width, height, bmp: dib.into() }))
+        Ok(Some(Self { width, height, bmp }))
     }
 
     /// Decodes a bitmap from a completed EMF+ object, or `None` when
@@ -148,6 +113,69 @@ impl DecodedBitmap {
 
         Self::from_bitmap(bitmap)
     }
+}
+
+/// Encodes 32-bit pixels of blue, green, red and straight alpha as a BMP
+/// file. A negative height stands for rows from the top to the bottom.
+fn encode_bgra(
+    width: i32,
+    height: i32,
+    pixels: Vec<u8>,
+) -> Result<wmf_core::converter::Bitmap, PlayError> {
+    let image_size = u32::try_from(pixels.len())
+        .map_err(|_| PlayError::invalid_record("bitmap data exceeds u32"))?;
+    let zero = wmf_core::parser::CIEXYZ { x: 0, y: 0, z: 0 };
+
+    Ok(wmf_core::parser::DeviceIndependentBitmap {
+        dib_header_info: wmf_core::parser::BitmapInfoHeader::V4(
+            wmf_core::parser::BitmapInfoHeaderV4 {
+                header_size: 108,
+                width,
+                height,
+                planes: 1,
+                bit_count: wmf_core::parser::BitCount::BI_BITCOUNT_6,
+                compression: wmf_core::parser::Compression::BI_BITFIELDS,
+                image_size,
+                x_pels_per_meter: 0,
+                y_pels_per_meter: 0,
+                color_used: 0,
+                color_important: 0,
+                red_mask: 0x00FF_0000,
+                green_mask: 0x0000_FF00,
+                blue_mask: 0x0000_00FF,
+                alpha_mask: 0xFF00_0000,
+                color_space_type: wmf_core::parser::LogicalColorSpace::LCS_sRGB,
+                endpoints: wmf_core::parser::CIEXYZTriple {
+                    red: zero.clone(),
+                    green: zero.clone(),
+                    blue: zero,
+                },
+                gamma_red: 0,
+                gamma_green: 0,
+                gamma_blue: 0,
+            },
+        ),
+        colors: wmf_core::parser::Colors::Null,
+        bitmap_buffer: wmf_core::parser::BitmapBuffer { a_data: pixels },
+    }
+    .into())
+}
+
+/// Encodes the pixels of a DIB with premultiplied alpha as a BMP file, or
+/// returns `None` when there are fewer of them than the size requires.
+pub(crate) fn encode_premultiplied_bgra(
+    width: i32,
+    height: i32,
+    pixels: &[u8],
+) -> Option<wmf_core::converter::Bitmap> {
+    let size = usize::try_from(width)
+        .ok()?
+        .checked_mul(4)?
+        .checked_mul(height.unsigned_abs() as usize)?;
+    let mut pixels = pixels.get(..size)?.to_vec();
+    normalize_alpha(&mut pixels, true, true);
+
+    encode_bgra(width, height, pixels).ok()
 }
 
 /// Rewrites the pixels in place so the alpha channel is straight
@@ -447,5 +475,22 @@ mod tests {
 
         assert_eq!(no_alpha.bmp.as_slice(), opaque.bmp.as_slice());
         assert_eq!(premultiplied.bmp.as_slice(), straight.bmp.as_slice());
+    }
+
+    #[test]
+    fn encodes_premultiplied_pixels_with_straight_alpha() {
+        let pixels = [10, 20, 30, 128, 1, 2, 3, 255, 9];
+        let bitmap =
+            |width, height| encode_premultiplied_bgra(width, height, &pixels);
+        let bmp = bitmap(2, -1).expect("must be encoded");
+        let bmp = bmp.as_slice();
+
+        // The height keeps its sign, and bytes past the pixels are left out.
+        assert_eq!(bmp[22..26], (-1_i32).to_le_bytes());
+        assert_eq!(bmp[bmp.len() - 8..], [19, 39, 59, 128, 1, 2, 3, 255]);
+
+        for (width, height) in [(2, 2), (3, 1), (-1, 1), (i32::MAX, i32::MIN)] {
+            assert!(bitmap(width, height).is_none(), "{width} x {height}");
+        }
     }
 }
