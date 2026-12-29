@@ -762,8 +762,8 @@ fn invisible_sub_shapes_emit_no_element() {
                 point_s(2, 2),
                 point_s(3, 3),
             ]),
-            expected_elements: 2,
-            expected_shape: r#"points="2,2 3,3""#,
+            expected_elements: 1,
+            expected_shape: "M 1 1 Z M 2 2 L 3 3 Z",
         },
     ];
 

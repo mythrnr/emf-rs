@@ -41,6 +41,11 @@ const EMR_SELECTCLIPPATH: u32 = 0x0000_0043;
 const EMR_EXTSELECTCLIPRGN: u32 = 0x0000_004B;
 const EMR_ANGLEARC: u32 = 0x0000_0029;
 const EMR_ELLIPSE: u32 = 0x0000_002A;
+const EMR_POLYPOLYGON: u32 = 0x0000_0008;
+const EMR_SETPIXELV: u32 = 0x0000_000F;
+const EMR_SETPOLYFILLMODE: u32 = 0x0000_0013;
+const EMR_POLYDRAW: u32 = 0x0000_0038;
+const EMR_POLYDRAW16: u32 = 0x0000_005C;
 const EMR_ROUNDRECT: u32 = 0x0000_002C;
 const EMR_ARC: u32 = 0x0000_002D;
 const EMR_CHORD: u32 = 0x0000_002E;
@@ -2320,4 +2325,187 @@ fn flat_arcs_draw_nothing() {
             assert!(!svg.contains("<path"), "{record_type}: {svg}");
         }
     }
+}
+
+const MOVE: u8 = 6;
+const LINE: u8 = 2;
+const CURVE: u8 = 4;
+const CLOSE: u8 = 1;
+
+/// The coordinates of a point and what it is for.
+type TypedPoint = (i16, i16, u8);
+
+/// Builds EMR_POLYDRAW and EMR_POLYDRAW16 from the same typed points.
+fn poly_draw(points: &[TypedPoint]) -> [Vec<u8>; 2] {
+    let mut types = points.iter().map(|v| v.2).collect::<Vec<_>>();
+    types.resize(types.len().next_multiple_of(4), 0);
+    let types = types
+        .chunks_exact(4)
+        .map(|v| i32::from_le_bytes(v.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    let head = [0, 0, 100, 100, i32::try_from(points.len()).unwrap()];
+    let long = points
+        .iter()
+        .flat_map(|v| [v.0.into(), v.1.into()])
+        .collect::<Vec<_>>();
+    let short = points.iter().map(|v| point_s(v.0, v.1)).collect::<Vec<_>>();
+
+    [
+        record(EMR_POLYDRAW, &[&head[..], &long, &types].concat()),
+        record(EMR_POLYDRAW16, &[&head[..], &short, &types].concat()),
+    ]
+}
+
+#[test]
+fn typed_points_draw_lines_and_curves() {
+    let line_to = || record(EMR_LINETO, &[7, 7]);
+
+    // (description, points, path data, where the next line starts)
+    let cases: [(&str, &[TypedPoint], &str, &str); 6] = [
+        (
+            "Lines from the current position",
+            &[(10, 0, LINE), (10, 10, LINE)],
+            "M 1 2 L 10 0 L 10 10",
+            "10 10",
+        ),
+        (
+            "A curve",
+            &[
+                (0, 0, MOVE),
+                (1, 1, CURVE),
+                (2, 2, CURVE),
+                (3, 0, CURVE),
+                (9, 9, LINE),
+            ],
+            "M 0 0 C 1 1 2 2 3 0 L 9 9",
+            "9 9",
+        ),
+        (
+            "Two figures, the last of which is closed",
+            &[
+                (0, 0, MOVE),
+                (5, 0, LINE),
+                (20, 20, MOVE),
+                (30, 20, LINE),
+                (30, 30, LINE | CLOSE),
+            ],
+            "M 0 0 L 5 0 M 20 20 L 30 20 L 30 30 Z",
+            "20 20",
+        ),
+        (
+            "A closed curve, continued from its start",
+            &[
+                (20, 20, MOVE),
+                (1, 1, CURVE),
+                (2, 2, CURVE),
+                (3, 0, CURVE | CLOSE),
+                (9, 9, LINE),
+            ],
+            "M 20 20 C 1 1 2 2 3 0 Z L 9 9",
+            "9 9",
+        ),
+        (
+            "A closed figure from the current position",
+            &[(10, 0, LINE), (10, 10, LINE | CLOSE)],
+            "M 1 2 L 10 0 L 10 10 Z",
+            "1 2",
+        ),
+        ("Only a move", &[(20, 20, MOVE)], "", "20 20"),
+    ];
+
+    for (desc, points, data, start) in cases {
+        for draw_record in poly_draw(points) {
+            let records =
+                vec![record(EMR_MOVETOEX, &[1, 2]), draw_record, line_to()];
+            let mut expected = vec![data.to_owned()];
+            expected.retain(|v| !v.is_empty());
+            expected.push(format!("M {start} L 7 7"));
+
+            assert_eq!(path_data(records), expected, "{desc}");
+        }
+    }
+}
+
+#[test]
+fn typed_points_extend_a_path() {
+    let points = [(5, 0, LINE), (20, 20, MOVE), (30, 20, LINE)];
+
+    for draw_record in poly_draw(&points) {
+        assert_eq!(
+            path_data(stroked_path(&[
+                record(EMR_MOVETOEX, &[1, 2]),
+                draw_record,
+                record(EMR_LINETO, &[7, 7]),
+            ])),
+            ["M 1 2 L 5 0 M 20 20 L 30 20 L 7 7"],
+        );
+    }
+}
+
+/// GDI draws nothing in this case, and the file is still valid.
+#[test]
+fn typed_points_that_make_no_sense_are_skipped() {
+    let cases: [&[TypedPoint]; 5] = [
+        &[],
+        &[(5, 0, LINE), (1, 1, CURVE), (2, 2, CURVE)],
+        &[(1, 1, CURVE), (2, 2, CURVE), (3, 3, LINE)],
+        &[(1, 1, CURVE), (2, 2, CURVE | CLOSE), (3, 3, CURVE)],
+        &[(5, 0, LINE), (1, 1, CLOSE)],
+    ];
+
+    for points in cases {
+        for draw_record in poly_draw(points) {
+            assert_eq!(
+                path_data(vec![draw_record, record(EMR_LINETO, &[7, 7])]),
+                ["M 0 0 L 7 7"],
+                "{points:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn polygons_of_one_record_are_a_single_shape() {
+    const DATA: &str = "M 0 0 L 90 0 L 0 90 Z M 10 10 L 40 10 L 10 40 Z";
+
+    let corners = [(0, 0), (90, 0), (0, 90), (10, 10), (40, 10), (10, 40)];
+    let head = [0, 0, 100, 100, 2, 6, 3, 3];
+    let long = corners
+        .iter()
+        .flat_map(|v: &(i16, i16)| [v.0.into(), v.1.into()])
+        .collect::<Vec<_>>();
+    let short = corners.iter().map(|v| point_s(v.0, v.1)).collect::<Vec<_>>();
+
+    for shape in [
+        record(EMR_POLYPOLYGON, &[&head[..], &long].concat()),
+        record(EMR_POLYPOLYGON16, &[&head[..], &short].concat()),
+    ] {
+        // The fill mode decides whether the inner polygon is a hole.
+        for (mode, fill_rule) in [(1, "evenodd"), (2, "nonzero")] {
+            let svg =
+                draw(vec![record(EMR_SETPOLYFILLMODE, &[mode]), shape.clone()]);
+
+            assert_eq!(attributes(&svg, "d"), [DATA], "{svg}");
+            assert_eq!(attributes(&svg, "fill-rule"), [fill_rule], "{svg}");
+            assert_eq!(attributes(&svg, "fill"), ["#FFFFFF"], "{svg}");
+        }
+
+        assert_eq!(path_data(stroked_path(&[shape])), [DATA]);
+    }
+
+    let single = [0, 0, 100, 100, 2, 3, 0, 3, 0, 0, 90, 0, 0, 90];
+    let svg = draw(vec![record(EMR_POLYPOLYGON, &single)]);
+    assert_eq!(attributes(&svg, "points"), ["0,0 90,0 0,90"], "{svg}");
+}
+
+#[test]
+fn a_pixel_keeps_its_size() {
+    let svg = draw(vec![
+        set_world([10.0, 0.0, 0.0, 10.0, 5.0, 0.0]),
+        record(EMR_SETPIXELV, &[3, 4, 0x0000_80FF]),
+    ]);
+
+    assert_eq!(area(&svg), ["35", "40", "1", "1"], "{svg}");
+    assert_eq!(attributes(&svg, "fill"), ["#FF8000"], "{svg}");
+    assert!(attributes(&svg, "stroke").is_empty(), "{svg}");
 }

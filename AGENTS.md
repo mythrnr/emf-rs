@@ -166,7 +166,8 @@ Converts parsed records into an output format.
     strokes the figures right away outside of one. Rectangles, ellipses,
     polygons, pies and chords add closed figures to the path
     (`extend_path`), or are elements of their own outside of a path
-    bracket.
+    bracket. All polygons of one record are a single shape, because the
+    fill mode decides about the areas in which they overlap.
   - `arc.rs` — the geometry of elliptical arcs, which become Bezier
     curves so that they can be transformed point by point.
   - `clip.rs` — `Clip`: the clipping region and the metaregion as

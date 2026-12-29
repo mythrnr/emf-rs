@@ -22,6 +22,8 @@ pub enum Point {
     /// Specifies that a line is to be drawn from the current position to this
     /// point, which then becomes the new current position.
     PT_LINETO = 0x02,
+    /// PT_LINETO combined with PT_CLOSEFIGURE.
+    PT_LINETO_CLOSEFIGURE = 0x03,
     /// Specifies that this point is a control point or ending point for a
     /// Bezier curve.
     ///
@@ -32,6 +34,8 @@ pub enum Point {
     /// position. If there are not three consecutive PT_BEZIERTO points, an
     /// error results.
     PT_BEZIERTO = 0x04,
+    /// PT_BEZIERTO combined with PT_CLOSEFIGURE.
+    PT_BEZIERTO_CLOSEFIGURE = 0x05,
     /// Specifies that this point starts a disjoint figure. This point becomes
     /// the new current position.
     PT_MOVETO = 0x06,
