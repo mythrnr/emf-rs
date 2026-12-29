@@ -321,38 +321,178 @@ impl SVGPlayer {
     }
 
     /// Draws polygons, given by their corners in device coordinates: they
-    /// extend the path that is under construction, or are separate elements
+    /// extend the path that is under construction, or are drawn right away
     /// outside of a path bracket.
+    ///
+    /// Several polygons are a single shape, because the fill mode decides
+    /// about the areas in which they overlap.
     fn draw_polygons(
         &mut self,
         record_number: usize,
         polygons: &[Vec<PointL>],
     ) {
-        if self.context.graphics_environment.drawing.path_bracket {
-            let figures = polygons
+        let outline = |min_corners: usize| {
+            polygons
                 .iter()
-                .filter(|corners| corners.len() >= Self::MIN_POLYGON_CORNERS)
+                .filter(|corners| corners.len() >= min_corners)
                 .fold(Data::new(), |data, corners| {
                     data.append(&Self::polygon_outline(corners))
-                });
+                })
+        };
 
-            self.extend_path(&figures);
+        if self.context.graphics_environment.drawing.path_bracket {
+            self.extend_path(&outline(Self::MIN_POLYGON_CORNERS));
             return;
         }
 
+        let shape = match polygons {
+            [] => return,
+            [corners] => Self::polygon_node(corners),
+            _ => Node::new("path").set("d", outline(1).to_string()),
+        };
+
+        self.draw_shape(record_number, shape);
+    }
+
+    /// Fills and strokes `shape` with the selected brush and pen.
+    fn draw_shape(&mut self, record_number: usize, shape: Node) {
         let stroke = self.current_stroke();
         let fill = self.current_fill();
         let fill_rule = polygon_fill_rule(
             self.context.graphics_environment.drawing.polyfill_mode,
         );
+        let shape = shape.set("fill", fill).set("fill-rule", fill_rule);
+        let shape = stroke.set_props(&self.context, shape);
 
-        for corners in polygons {
-            let polygon = Self::polygon_node(corners)
-                .set("fill", fill.as_str())
-                .set("fill-rule", fill_rule.as_str());
-            let polygon = stroke.set_props(&self.context, polygon);
+        self.push_element(record_number, shape);
+    }
 
-            self.push_element(record_number, polygon);
+    /// Splits the corners of a record into its polygons. An empty polygon
+    /// draws nothing, so it is left out.
+    fn split_polygons(
+        number_of_polygons: u32,
+        polygon_point_count: &[u32],
+        corners: Vec<PointL>,
+    ) -> Result<Vec<Vec<PointL>>, PlayError> {
+        let mut corners = corners.into_iter();
+        let mut index = 0;
+        let mut polygons = vec![];
+
+        for i in 0..number_of_polygons {
+            let Some(count) = polygon_point_count.get(i as usize) else {
+                return Err(PlayError::invalid_record(format!(
+                    "PolygonPointCount[{i}] is not defined"
+                )));
+            };
+
+            if *count == 0 {
+                continue;
+            }
+
+            let mut polygon = vec![];
+
+            for _ in 0..*count {
+                let Some(corner) = corners.next() else {
+                    return Err(PlayError::invalid_record(format!(
+                        "aPoints[{index}] is not defined"
+                    )));
+                };
+
+                polygon.push(corner);
+                index += 1;
+            }
+
+            polygons.push(polygon);
+        }
+
+        Ok(polygons)
+    }
+
+    /// Draws lines and curves from points in logical and in device
+    /// coordinates, each of which has a type that tells what it is for.
+    ///
+    /// GDI draws nothing at all when the types make no sense.
+    fn draw_typed_points(
+        &mut self,
+        record_number: usize,
+        points: &[(PointL, PointL)],
+        types: &[Point],
+    ) {
+        let text =
+            |(_, point): &(PointL, PointL)| format!("{} {}", point.x, point.y);
+        let mut position =
+            self.context.graphics_environment.drawing.current_position.clone();
+        // Closing a figure draws a line back to where it started.
+        let mut figure_start = position.clone();
+        let mut figures = match types.first() {
+            Some(Point::PT_MOVETO) | None => Data::new(),
+            Some(_) => self.figure_from_current_position(),
+        };
+        let mut is_visible = false;
+        let mut is_closed = false;
+        let mut i = 0;
+
+        while let (Some(point), Some(typ)) = (points.get(i), types.get(i)) {
+            let (count, closes) = match typ {
+                Point::PT_MOVETO => {
+                    figures = figures.move_to(text(point));
+                    figure_start = point.0.clone();
+
+                    (1, false)
+                }
+                Point::PT_LINETO | Point::PT_LINETO_CLOSEFIGURE => {
+                    figures = figures.line_to(text(point));
+                    is_visible = true;
+
+                    (1, *typ == Point::PT_LINETO_CLOSEFIGURE)
+                }
+                Point::PT_BEZIERTO => {
+                    let (Some(curve), Some([_, Point::PT_BEZIERTO, last])) =
+                        (points.get(i..i + 3), types.get(i..i + 3))
+                    else {
+                        info!("a Bezier curve does not have three points");
+                        return;
+                    };
+                    let closes = match last {
+                        Point::PT_BEZIERTO => false,
+                        Point::PT_BEZIERTO_CLOSEFIGURE => true,
+                        _ => {
+                            info!("a Bezier curve does not have three points");
+                            return;
+                        }
+                    };
+
+                    figures = figures
+                        .curve_to(curve.iter().map(text).collect::<Vec<_>>());
+                    is_visible = true;
+
+                    (3, closes)
+                }
+                Point::PT_CLOSEFIGURE | Point::PT_BEZIERTO_CLOSEFIGURE => {
+                    info!(?typ, "the type of a point is out of place");
+                    return;
+                }
+            };
+
+            i += count;
+            is_closed = closes;
+
+            if closes {
+                figures = figures.close();
+                position = figure_start.clone();
+            } else {
+                position = points[i - 1].0.clone();
+            }
+        }
+
+        let drawing = &mut self.context.graphics_environment.drawing;
+        drawing.current_position = position.clone();
+
+        // Without lines, there is only a figure for others to continue.
+        if is_visible || drawing.path_bracket {
+            let end = (!is_closed).then_some(position);
+
+            self.draw_figures(record_number, &figures, end);
         }
     }
 
@@ -579,18 +719,10 @@ impl SVGPlayer {
             return;
         }
 
-        let stroke = self.current_stroke();
-        let fill = self.current_fill();
-        let fill_rule = polygon_fill_rule(
-            self.context.graphics_environment.drawing.polyfill_mode,
+        self.draw_shape(
+            record_number,
+            Node::new("path").set("d", outline.to_string()),
         );
-        let path = Node::new("path")
-            .set("fill", fill)
-            .set("fill-rule", fill_rule)
-            .set("d", outline.to_string());
-        let path = stroke.set_props(&self.context, path);
-
-        self.push_element(record_number, path);
     }
 
     /// Returns the outline of `rect` with corners that are quarters of an
@@ -1916,11 +2048,22 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn poly_draw(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_POLYDRAW,
     ) -> Result<Self, PlayError> {
-        info!("EMR_POLYDRAW: not implemented");
+        let points = record
+            .a_points
+            .into_iter()
+            .map(|point| {
+                let transformed = self.context.transform_point_l(&point);
+
+                (point, transformed)
+            })
+            .collect::<Vec<_>>();
+
+        self.draw_typed_points(record_number, &points, &record.ab_types);
+
         Ok(self)
     }
 
@@ -1930,11 +2073,23 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn poly_draw_16(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_POLYDRAW16,
     ) -> Result<Self, PlayError> {
-        info!("EMR_POLYDRAW16: not implemented");
+        let points = record
+            .a_points
+            .iter()
+            .map(|point| {
+                (
+                    point_s_to_point_l(point),
+                    self.context.transform_point_s(point),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        self.draw_typed_points(record_number, &points, &record.ab_types);
+
         Ok(self)
     }
 
@@ -1944,11 +2099,23 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn poly_polygon(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_POLYPOLYGON,
     ) -> Result<Self, PlayError> {
-        info!("EMR_POLYPOLYGON: not implemented");
+        let corners = record
+            .a_points
+            .iter()
+            .map(|point| self.context.transform_point_l(point))
+            .collect();
+        let polygons = Self::split_polygons(
+            record.number_of_polygons,
+            &record.polygon_point_count,
+            corners,
+        )?;
+
+        self.draw_polygons(record_number, &polygons);
+
         Ok(self)
     }
 
@@ -1967,41 +2134,16 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let mut a_point: VecDeque<_> = record.a_points.into();
-        let mut current_point_index = 0;
-        let mut polygons = vec![];
-
-        for i in 0..record.number_of_polygons {
-            let Some(points_of_polygon) =
-                record.polygon_point_count.get(i as usize)
-            else {
-                return Err(PlayError::invalid_record(format!(
-                    "PolygonPointCount[{i}] is not defined"
-                )));
-            };
-
-            // An empty polygon draws nothing, so it must not cost an
-            // element.
-            if *points_of_polygon == 0 {
-                continue;
-            }
-
-            let mut corners = vec![];
-
-            for _ in 0..*points_of_polygon {
-                let Some(point) = a_point.pop_front() else {
-                    return Err(PlayError::invalid_record(format!(
-                        "aPoints[{current_point_index}] is not defined"
-                    )));
-                };
-
-                let point = self.context.transform_point_s(&point);
-                corners.push(point);
-                current_point_index += 1;
-            }
-
-            polygons.push(corners);
-        }
+        let corners = record
+            .a_points
+            .iter()
+            .map(|point| self.context.transform_point_s(point))
+            .collect();
+        let polygons = Self::split_polygons(
+            record.number_of_polygons,
+            &record.polygon_point_count,
+            corners,
+        )?;
 
         self.draw_polygons(record_number, &polygons);
 
@@ -2443,11 +2585,21 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn set_pixel_v(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_SETPIXELV,
     ) -> Result<Self, PlayError> {
-        info!("EMR_SETPIXELV: not implemented");
+        // A pixel is one unit of the device, whatever the transform.
+        let PointL { x, y } = self.context.transform_point_l(&record.pixel);
+        let pixel = Node::new("rect")
+            .set("x", x)
+            .set("y", y)
+            .set("width", 1)
+            .set("height", 1)
+            .set("fill", color_from_color_ref(&record.color));
+
+        self.push_element(record_number, pixel);
+
         Ok(self)
     }
 

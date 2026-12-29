@@ -565,10 +565,8 @@ fn poly_polyline_16_assigns_suffixed_ids_per_subpath() {
 }
 
 #[test]
-fn poly_polygon_16_assigns_suffixed_ids_per_subpolygon() {
-    // Regression: poly_polygon_16 emitted a `<polygon>` per sub-shape
-    // each with the same id. Multi-shape records must give the second
-    // and later sub-shapes a numeric suffix so SVG ids stay unique.
+fn poly_polygon_16_draws_a_single_shape() {
+    // The fill mode applies to all polygons of the record together.
     let player = SVGPlayer::new()
         .header(0, build_header(1024, 768))
         .expect("header should succeed")
@@ -597,15 +595,9 @@ fn poly_polygon_16_assigns_suffixed_ids_per_subpolygon() {
         1,
         "elem11 must appear exactly once: {svg}",
     );
-    assert_eq!(
-        svg.matches(r#"id="elem11-1""#).count(),
-        1,
-        "elem11-1 must appear exactly once: {svg}",
-    );
-    assert_eq!(
-        svg.matches("<polygon ").count(),
-        2,
-        "both sub-polygons should still be emitted: {svg}",
+    assert!(
+        svg.contains(r#"d="M 0 0 L 10 0 L 5 10 Z M 20 20 L 30 20 L 25 30 Z""#),
+        "both polygons must be part of the shape: {svg}",
     );
 }
 

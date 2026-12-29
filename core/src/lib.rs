@@ -90,7 +90,7 @@ mod imports {
     pub use alloc::{
         borrow::{Cow, ToOwned},
         boxed::Box,
-        collections::{BTreeMap, BTreeSet, VecDeque},
+        collections::{BTreeMap, BTreeSet},
         str,
         string::{String, ToString},
         vec::Vec,
