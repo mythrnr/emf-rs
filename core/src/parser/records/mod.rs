@@ -188,6 +188,9 @@ where
 /// Reads the DIB that a record locates by offsets from its start: the
 /// BmiSrc header at `off_bmi` and `cb_bits` bytes of BitsSrc at
 /// `off_bits`, each of which can follow undefined space.
+///
+/// Returns the header, what follows it as far as it can be a color table,
+/// and the pixels.
 pub(crate) fn read_dib<R: crate::Read>(
     buf: &mut R,
     size: &mut crate::parser::Size,
@@ -195,19 +198,49 @@ pub(crate) fn read_dib<R: crate::Read>(
     off_bits: u32,
     cb_bits: u32,
 ) -> Result<
-    (wmf_core::parser::BitmapInfoHeader, crate::imports::Vec<u8>),
+    (
+        wmf_core::parser::BitmapInfoHeader,
+        crate::imports::Vec<u8>,
+        crate::imports::Vec<u8>,
+    ),
     crate::parser::ParseError,
 > {
+    // 256 colors of 4 bytes each, which is the largest table that pixels
+    // can refer to.
+    const MAX_COLOR_TABLE_BYTES: usize = 1024;
+
     let undef_space_bmi = size.checked_offset(off_bmi)?;
     discard_bytes_field(buf, size, undef_space_bmi)?;
     let bmi_src =
         read_with(buf, size, wmf_core::parser::BitmapInfoHeader::parse)?;
 
+    let color_table_bytes =
+        size.checked_offset(off_bits)?.min(MAX_COLOR_TABLE_BYTES);
+    let color_table = read_bytes_field(buf, size, color_table_bytes)?;
+
     let undef_space_bits = size.checked_offset(off_bits)?;
     discard_bytes_field(buf, size, undef_space_bits)?;
     let bits_src = read_bytes_field(buf, size, cb_bits as usize)?;
 
-    Ok((bmi_src, bits_src))
+    Ok((bmi_src, color_table, bits_src))
+}
+
+/// Reads the colors of a pattern brush from the color table that
+/// `read_dib` returned.
+///
+/// A table that is cut short does not make the record invalid: other
+/// records can still be drawn, and a monochrome brush does without it.
+pub(crate) fn parse_brush_colors(
+    color_table: &[u8],
+    usage: crate::parser::DIBColors,
+    bmi_src: &wmf_core::parser::BitmapInfoHeader,
+) -> wmf_core::parser::Colors {
+    wmf_core::parser::Colors::parse(
+        &mut &color_table[..],
+        usage.into(),
+        bmi_src,
+    )
+    .map_or(wmf_core::parser::Colors::Null, |(colors, _)| colors)
 }
 
 /// Reads cbName, cbData and the Data field, which holds the name of a

@@ -150,8 +150,10 @@ Converts parsed records into an output format.
 - `playback_device_context.rs` — `PlaybackDeviceContext`: manages the
   graphics environment and the transformation matrix, which combines
   the world transform with the mapping of the window to the viewport.
-  Extents are signed values that `SizeL` stores as `u32`: a negative
-  one flips the axis. `EmfObjectTable`
+  The mapping modes with a physical unit take their extents from the
+  reference device of the header. Extents are signed values that
+  `SizeL` stores as `u32`: a negative one flips the axis.
+  `EmfObjectTable`
   (object storage/retrieval), `SelectedObject` (currently selected
   brush/font/pen, etc.), `GraphicsObject` (enum of all creatable
   object types).
@@ -170,6 +172,11 @@ Converts parsed records into an output format.
     device units, which GDI records, although MS-EMF calls them logical.
     `SVGPlayer::push_element` puts every element into a group with the
     clip path in effect; EMF+ elements are not clipped.
+  - `bitmap.rs` — turns the DIBs of EMF records into nodes: whole
+    bitmaps, parts of them, and the tiles of pattern brushes. The
+    document contains the bitmap of a brush once, however often it is
+    used. `SVGPlayer::pattern_fill` also recognizes the raster
+    operations with which GDI files imitate translucent brushes.
   - `document.rs` — `Document`: the SVG document under construction.
     Serializes elements and definitions as they are added and assigns
     their ids. Nodes that others refer to get an id derived from their

@@ -1,3 +1,4 @@
+mod bitmap;
 mod clip;
 mod document;
 mod emf_plus;
@@ -12,10 +13,11 @@ use crate::{
     converter::{
         ConvertError, EmfPlusDispatcher, EmfPlusPlayer, PlayError,
         playback_device_context::{
-            Area, EmfObjectTable, GraphicsEnvironment, GraphicsObject,
-            PlaybackDeviceContext, PlaybackStateColors, PlaybackStateDrawing,
-            PlaybackStateRegions, PlaybackStateText, SelectedObject, Viewport,
-            Window, point_s_to_point_l,
+            Area, Brush, EmfObjectTable, GraphicsEnvironment, GraphicsObject,
+            PatternBrush, PlaybackDeviceContext, PlaybackStateColors,
+            PlaybackStateDrawing, PlaybackStateRegions, PlaybackStateText,
+            ReferenceDevice, SelectedObject, Viewport, Window,
+            point_s_to_point_l,
         },
         svg::{
             clip::{Clip, Shape},
@@ -84,6 +86,16 @@ pub struct SVGPlayer {
     // Where `path` ends, in logical coordinates. Nothing continues the path
     // from there once its figure is closed.
     path_end: Option<PointL>,
+    // How many pattern brushes the metafile has created.
+    pattern_brush_count: usize,
+    // The definitions of the pattern brushes that have been used, by the id
+    // of the brush and whether it is a mask. Encoding a bitmap again for
+    // every small record that fills with it would multiply its size.
+    pattern_tiles: BTreeMap<(usize, bool), String>,
+    // The color that EMR_BITBLT has inverted the drawing with, until a
+    // second inversion reverts the first one.
+    inversion: Option<wmf_core::parser::ColorRef>,
+    reference_device: Option<ReferenceDevice>,
     window: Window,
 }
 
@@ -100,6 +112,10 @@ impl Default for SVGPlayer {
             selected_emf_object: SelectedObject::default(),
             path: Data::new(),
             path_end: None,
+            pattern_brush_count: 0,
+            pattern_tiles: BTreeMap::new(),
+            inversion: None,
+            reference_device: None,
             window: Window {
                 extent: wmf_core::parser::SizeL { cx: 0, cy: 0 },
                 origin: wmf_core::parser::PointL { x: 0, y: 0 },
@@ -157,14 +173,122 @@ impl SVGPlayer {
 
     /// The `fill` attribute value of the selected brush.
     fn current_fill(&mut self) -> String {
-        match Fill::from(&self.context, self.selected_emf_object.brush.clone())
-        {
+        let brush = match &self.selected_emf_object.brush {
+            Brush::LogBrushEx(brush) => brush,
+            Brush::Pattern(brush) => {
+                let brush = Arc::clone(brush);
+
+                return self.pattern_fill(&brush);
+            }
+        };
+
+        match Fill::from(&self.context, brush) {
             Fill::Pattern { pattern } => {
                 let id = self.document.define(pattern);
                 url_string(format!("#{id}").as_str())
             }
             Fill::Value { value } => value,
         }
+    }
+
+    /// The `fill` attribute value of a brush that repeats a bitmap. One
+    /// pixel of it covers one unit of the device, whatever the transform.
+    ///
+    /// GDI has no translucent brushes, so files imitate them: they invert
+    /// the drawing with a color, clear the black pixels of a pattern with
+    /// R2_MASKPEN and invert the drawing again. This leaves the color where
+    /// the pattern is black, and what was there before where it is white.
+    fn pattern_fill(&mut self, brush: &PatternBrush) -> String {
+        let header = &brush.dib.dib_header_info;
+        let (width, height) = (header.width(), header.height());
+
+        if width == 0 || height == 0 {
+            return "none".to_owned();
+        }
+
+        let drawing = &self.context.graphics_environment.drawing;
+        let is_translucent = !brush.is_monochrome
+            && drawing.rop2
+                == wmf_core::parser::BinaryRasterOperation::R2_MASKPEN
+            && bitmap::is_black_and_white(&brush.dib);
+        // The colors of the dark and the light pixels, unless the bitmap
+        // brings along its own ones.
+        let colors = if is_translucent {
+            let color = self
+                .inversion
+                .as_ref()
+                .map_or_else(|| "#000000".to_owned(), color_from_color_ref);
+
+            Some((color, None))
+        } else if brush.is_monochrome {
+            Some((
+                color_from_color_ref(&drawing.text_color),
+                Some(color_from_color_ref(&drawing.background_color)),
+            ))
+        } else {
+            None
+        };
+        let PointL { x, y } = drawing.brush_origin;
+
+        let key = (brush.id, colors.is_some());
+        let tile = if let Some(id) = self.pattern_tiles.get(&key) {
+            id.clone()
+        } else {
+            let tile = bitmap::brush_tile(brush, colors.is_some());
+            let id = self.document.define(tile);
+            self.pattern_tiles.insert(key, id.clone());
+
+            id
+        };
+
+        let pattern = Node::new("pattern").set("x", x).set("y", y);
+        let pattern = if let Some((dark, light)) = colors {
+            let area =
+                Node::new("rect").set("width", width).set("height", height);
+            let mut pattern = pattern
+                .set("patternUnits", "userSpaceOnUse")
+                .set("width", width)
+                .set("height", height);
+
+            if let Some(light) = light {
+                pattern = pattern.add(area.clone().set("fill", light));
+            }
+
+            pattern.add(
+                area.set("fill", dark)
+                    .set("mask", url_string(&format!("#{tile}"))),
+            )
+        } else if (x, y) == (0, 0) {
+            return url_string(&format!("#{tile}"));
+        } else {
+            // Takes everything else from the pattern that it refers to.
+            pattern.set("href", format!("#{tile}"))
+        };
+        let id = self.document.define(pattern);
+
+        url_string(&format!("#{id}"))
+    }
+
+    /// Adds a brush that repeats `dib` to the object table.
+    fn create_pattern_brush(
+        &mut self,
+        index: u32,
+        dib: wmf_core::parser::DeviceIndependentBitmap,
+        is_monochrome: bool,
+    ) -> Result<(), PlayError> {
+        let brush = PatternBrush {
+            id: self.pattern_brush_count,
+            is_monochrome: is_monochrome
+                && dib.dib_header_info.bit_count()
+                    == wmf_core::parser::BitCount::BI_BITCOUNT_1,
+            dib,
+        };
+
+        self.pattern_brush_count += 1;
+        self.emf_object_table.set(
+            index as usize,
+            GraphicsObject::Brush(Brush::Pattern(Arc::new(brush))),
+        )
     }
 
     /// The stroke of the selected pen.
@@ -374,39 +498,14 @@ impl SVGPlayer {
             .close()
     }
 
-    /// Stretches the DIB of a record, made up of its header with the colors
-    /// and its pixels, over `destination`.
-    fn draw_dib(
+    /// Stretches `picture`, which is an `image` or a part of one in an `svg`
+    /// element, over `destination`.
+    fn draw_picture(
         &mut self,
         record_number: usize,
-        (bmi_src, bits_src): (&[u8], Vec<u8>),
-        usage_src: DIBColors,
+        picture: Node,
         destination: &RectL,
-    ) -> Result<(), PlayError> {
-        let (dib_header_info, _) =
-            wmf_core::parser::BitmapInfoHeader::parse(&mut &bmi_src[..])
-                .map_err(|err| PlayError::invalid_record(err.to_string()))?;
-        let (colors, _) = wmf_core::parser::Colors::parse(
-            &mut &bmi_src[dib_header_info.header_size() as usize..],
-            usage_src.into(),
-            &dib_header_info,
-        )
-        .map_err(|err| PlayError::invalid_record(err.to_string()))?;
-        let bitmap: wmf_core::converter::Bitmap =
-            wmf_core::parser::DeviceIndependentBitmap {
-                dib_header_info,
-                colors,
-                bitmap_buffer: wmf_core::parser::BitmapBuffer {
-                    a_data: bits_src,
-                },
-            }
-            .into();
-
-        // Without preserveAspectRatio, SVG would fit the bitmap into the
-        // area instead of stretching it.
-        let image = Node::new("image")
-            .set("preserveAspectRatio", "none")
-            .set("href", bitmap.as_data_url());
+    ) {
         // The bitmap runs from the first corner of `destination` to the
         // opposite one, which mirrors it for a negative size, and then
         // through the transform.
@@ -418,24 +517,29 @@ impl SVGPlayer {
             ..XForm::default()
         };
         let xform = origin.then(&self.context.xform);
-        let image = if xform.is_upright() {
-            Self::place(image, &self.context.transform_rect(destination))
+        let picture = if xform.is_upright() {
+            Self::place(picture, &self.context.transform_rect(destination))
         } else {
             let XForm { m11, m12, m21, m22, dx, dy } = xform;
             let area = Area::from(destination);
 
-            image
+            let picture = picture
                 .set("width", area.width().to_string())
-                .set("height", area.height().to_string())
-                .set(
-                    "transform",
-                    format!("matrix({m11} {m12} {m21} {m22} {dx} {dy})"),
-                )
+                .set("height", area.height().to_string());
+            // SVG 1.1 has no transform attribute for a nested svg element.
+            let picture = if picture.is_element("svg") {
+                Node::new("g").add(picture)
+            } else {
+                picture
+            };
+
+            picture.set(
+                "transform",
+                format!("matrix({m11} {m12} {m21} {m22} {dx} {dy})"),
+            )
         };
 
-        self.push_element(record_number, image);
-
-        Ok(())
+        self.push_element(record_number, picture);
     }
 
     /// Returns the rectangle at (`x`, `y`) that a record gives by its size.
@@ -548,15 +652,40 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_ALPHABLEND,
     ) -> Result<Self, PlayError> {
-        self.draw_dib(
-            record_number,
-            (&record.bmi_src, record.bits_src),
+        const AC_SRC_ALPHA: u8 = 0x01;
+
+        let BlendFunction { src_constant_alpha, alpha_format, .. } =
+            record.blend_function;
+        let dib = bitmap::parse_dib(
+            &record.bmi_src,
+            record.bits_src,
             record.usage_src,
+        )?;
+        let source = bitmap::area_from_transform(
+            &record.x_form_src,
+            &Self::rect_of_size(
+                (record.x_src, record.y_src),
+                (record.cx_src, record.cy_src),
+            ),
+        );
+        let picture =
+            bitmap::picture(dib, &source, alpha_format == AC_SRC_ALPHA);
+        let picture = if src_constant_alpha == u8::MAX {
+            picture
+        } else {
+            let opacity = f32::from(src_constant_alpha) / f32::from(u8::MAX);
+
+            picture.set("opacity", format!("{opacity:.3}"))
+        };
+
+        self.draw_picture(
+            record_number,
+            picture,
             &Self::rect_of_size(
                 (record.x_dest, record.y_dest),
                 (record.cx_dest, record.cy_dest),
             ),
-        )?;
+        );
 
         Ok(self)
     }
@@ -589,6 +718,22 @@ impl crate::converter::Player for SVGPlayer {
             TernaryRasterOperation::BLACKNESS => "#000000".to_owned(),
             TernaryRasterOperation::WHITENESS => "#FFFFFF".to_owned(),
             TernaryRasterOperation::PATCOPY => self.current_fill(),
+            TernaryRasterOperation::PATINVERT => {
+                // SVG cannot invert what has been drawn. `pattern_fill`
+                // needs the color for what is drawn before the inversion is
+                // reverted.
+                self.inversion = match (
+                    self.inversion.take(),
+                    &self.selected_emf_object.brush,
+                ) {
+                    (None, Brush::LogBrushEx(LogBrushEx::Solid { color })) => {
+                        Some(color.clone())
+                    }
+                    _ => None,
+                };
+
+                return Ok(self);
+            }
             op => {
                 info!(?op, "EMR_BITBLT raster operation is not implemented",);
                 return Ok(self);
@@ -684,10 +829,22 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        self.draw_dib(
-            record_number,
-            (&record.bmi_src, record.bits_src),
+        let dib = bitmap::parse_dib(
+            &record.bmi_src,
+            record.bits_src,
             record.usage_src,
+        )?;
+        let source = bitmap::area_from_origin(
+            &dib,
+            &Self::rect_of_size(
+                (record.x_src, record.y_src),
+                (record.cx_src, record.cy_src),
+            ),
+        );
+
+        self.draw_picture(
+            record_number,
+            bitmap::picture(dib, &source, false),
             &Self::mirror_with_source(
                 &Self::rect_of_size(
                     (record.x_dest, record.y_dest),
@@ -695,7 +852,7 @@ impl crate::converter::Player for SVGPlayer {
                 ),
                 (record.cx_src, record.cy_src),
             ),
-        )?;
+        );
 
         Ok(self)
     }
@@ -945,6 +1102,10 @@ impl crate::converter::Player for SVGPlayer {
             PlaybackStateColors::default()
         };
 
+        self.reference_device = Some(ReferenceDevice {
+            pixels: record.emf_header.device,
+            millimeters: record.emf_header.millimeters,
+        });
         self.window = Window { extent: viewbox_extent, origin: viewbox_origin };
         let extent = self.initial_extent();
         // The window-to-viewport mapping starts as identity (Windows
@@ -1608,7 +1769,7 @@ impl crate::converter::Player for SVGPlayer {
                 };
 
                 let point = self.context.transform_point_s(&point);
-                corners.push(point_s_to_point_l(&point));
+                corners.push(point);
                 current_point_index += 1;
             }
 
@@ -1829,7 +1990,7 @@ impl crate::converter::Player for SVGPlayer {
             };
 
             let point = self.context.transform_point_s(point);
-            corners.push(point_s_to_point_l(&point));
+            corners.push(point);
         }
 
         self.draw_polygons(record_number, &[corners]);
@@ -2196,7 +2357,7 @@ impl crate::converter::Player for SVGPlayer {
     ) -> Result<Self, PlayError> {
         self.emf_object_table.set(
             record.ih_brush as usize,
-            GraphicsObject::LogBrushEx(record.log_brush),
+            GraphicsObject::Brush(Brush::LogBrushEx(record.log_brush)),
         )?;
 
         Ok(self)
@@ -2240,9 +2401,13 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_CREATEDIBPATTERNBRUSHPT,
     ) -> Result<Self, PlayError> {
-        self.emf_object_table.set(
-            record.ih_brush as usize,
-            GraphicsObject::DeviceIndependentBitmap(Arc::new(record.into())),
+        // Without colors of its own, a bitmap of two colors is a monochrome
+        // one.
+        let is_monochrome = record.usage == DIBColors::DIB_PAL_INDICES;
+        self.create_pattern_brush(
+            record.ih_brush,
+            record.into(),
+            is_monochrome,
         )?;
 
         Ok(self)
@@ -2258,10 +2423,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_CREATEMONOBRUSH,
     ) -> Result<Self, PlayError> {
-        self.emf_object_table.set(
-            record.ih_brush as usize,
-            GraphicsObject::DeviceIndependentBitmap(Arc::new(record.into())),
-        )?;
+        self.create_pattern_brush(record.ih_brush, record.into(), true)?;
 
         Ok(self)
     }
@@ -2436,10 +2598,7 @@ impl crate::converter::Player for SVGPlayer {
             };
 
         match emf_object {
-            GraphicsObject::DeviceIndependentBitmap(v) => {
-                self.selected_emf_object.dib = v.into();
-            }
-            GraphicsObject::LogBrushEx(v) => {
+            GraphicsObject::Brush(v) => {
                 self.selected_emf_object.brush = v;
             }
             // GraphicsObject::LogColorSpace(v) => {
@@ -3034,6 +3193,16 @@ impl crate::converter::Player for SVGPlayer {
 
             regions.viewport.extent = extent.clone();
             regions.window.extent = extent;
+            self.context.apply_transformation();
+        } else if let Some((window, viewport)) = self
+            .reference_device
+            .as_ref()
+            .and_then(|device| device.fixed_extents(record.map_mode))
+        {
+            let regions = &mut self.context.graphics_environment.regions;
+
+            regions.viewport.extent = viewport;
+            regions.window.extent = window;
             self.context.apply_transformation();
         }
 
