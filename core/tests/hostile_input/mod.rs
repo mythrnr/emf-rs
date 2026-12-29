@@ -847,3 +847,61 @@ fn text_with_undefined_space_still_converts() {
         assert!(svg.contains(r#"x="7" y="9">Hi</text>"#), "{desc}: {svg}");
     }
 }
+
+#[test]
+fn block_transfers_with_a_broken_bitmap_do_not_panic() {
+    const EMR_BITBLT: u32 = 0x0000_004C;
+    const EMR_STRETCHBLT: u32 = 0x0000_004D;
+    const EMR_SETDIBITSTODEVICE: u32 = 0x0000_0050;
+    const EMR_TRANSPARENTBLT: u32 = 0x0000_0074;
+    const SRCCOPY: i32 = 0x00CC_0020;
+
+    let bitmaps: [&[i32]; 6] = [
+        &[40, 0, 0, 0x0020_0001, 0, 0, 0, 0, 0, 0],
+        &[40, i32::MAX, i32::MIN, 0x0020_0001, 0, 0, 0, 0, 0, 0],
+        &[40, i32::MIN, i32::MAX, 0x0010_0001, 0, 0, 0, 0, 0, 0],
+        // Masks that are empty or cover all bits.
+        &[40, 1, 1, 0x0020_0001, 3, 0, 0, 0, 0, 0, 0, -1, 1],
+        &[40, i32::MAX, i32::MAX, 0x0001_0001, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[12, 0x0008_0008, 0x0018_0001],
+    ];
+    let areas = [[0, 0, 1, 1], [i32::MIN, i32::MIN, i32::MAX, i32::MAX]];
+
+    for bitmap in bitmaps {
+        let size = i32::try_from(bitmap.len() * 4).unwrap();
+
+        for area in areas {
+            let [x, y, cx, cy] = area;
+            // Bounds, destination, and the operation or transparent color.
+            let mut start = vec![0, 0, 9, 9, x, y, cx, cy, SRCCOPY, x, y];
+            // XformSrc, BkColorSrc and UsageSrc
+            start.extend([0; 8]);
+            let block = |record_type: u32, header: i32, end: &[i32]| {
+                let mut params = start.clone();
+                params.extend([header, size, header + size, 4]);
+                params.extend(end);
+                params.extend(bitmap);
+                params.push(0);
+                record(record_type, &params)
+            };
+            let mut scans = vec![0, 0, 9, 9, x, y, x, y, cx, cy];
+            scans.extend([76, size, 76 + size, 4, 0, 1, -1]);
+            scans.extend(bitmap);
+            scans.push(0);
+
+            for transfer in [
+                block(EMR_BITBLT, 100, &[]),
+                block(EMR_STRETCHBLT, 108, &[cx, cy]),
+                block(EMR_TRANSPARENTBLT, 108, &[cx, cy]),
+                record(EMR_SETDIBITSTODEVICE, &scans),
+            ] {
+                let output = convert(vec![transfer]);
+
+                assert!(
+                    output.is_err() || output.is_ok_and(|v| v.len() < 4096),
+                    "{bitmap:?}, {area:?}",
+                );
+            }
+        }
+    }
+}

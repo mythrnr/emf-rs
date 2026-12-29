@@ -60,6 +60,8 @@ const EMR_STROKEANDFILLPATH: u32 = 0x0000_003F;
 const EMR_STROKEPATH: u32 = 0x0000_0040;
 const EMR_ABORTPATH: u32 = 0x0000_0044;
 const EMR_BITBLT: u32 = 0x0000_004C;
+const EMR_STRETCHBLT: u32 = 0x0000_004D;
+const EMR_SETDIBITSTODEVICE: u32 = 0x0000_0050;
 const EMR_STRETCHDIBITS: u32 = 0x0000_0051;
 const EMR_EXTCREATEFONTINDIRECTW: u32 = 0x0000_0052;
 const EMR_EXTTEXTOUTW: u32 = 0x0000_0054;
@@ -72,6 +74,7 @@ const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
 const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
 const EMR_EXTCREATEPEN: u32 = 0x0000_005F;
 const EMR_ALPHABLEND: u32 = 0x0000_0072;
+const EMR_TRANSPARENTBLT: u32 = 0x0000_0074;
 
 const GM_COMPATIBLE: i32 = 1;
 const GM_ADVANCED: i32 = 2;
@@ -2508,4 +2511,330 @@ fn a_pixel_keeps_its_size() {
     assert_eq!(area(&svg), ["35", "40", "1", "1"], "{svg}");
     assert_eq!(attributes(&svg, "fill"), ["#FF8000"], "{svg}");
     assert!(attributes(&svg, "stroke").is_empty(), "{svg}");
+}
+
+const SRCCOPY: i32 = 0x00CC_0020;
+
+/// Transfers a DIB of 4 x 3 to 40 x 30 at (5, 6) with EMR_BITBLT, whose
+/// source is as large as the destination, or a part of the DIB with
+/// EMR_STRETCHBLT.
+fn transfer(operation: i32, part: Option<[i32; 4]>) -> Vec<u8> {
+    let [x, y, cx, cy] = part.unwrap_or([0, 0, 40, 30]);
+    // Scales the 40 x 30 units of EMR_BITBLT to the size of the DIB.
+    let scale = if part.is_some() { 1.0 } else { 0.1 };
+    let header = if part.is_some() { 108 } else { 100 };
+    let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, operation, x, y];
+    params.extend(transform([scale, 0.0, 0.0, scale, 0.0, 0.0]));
+    params.extend([0, 0, header, 40, header + 40, 48]);
+
+    if part.is_some() {
+        params.extend([cx, cy]);
+    }
+
+    params.extend(dib_of_4_by_3(3));
+    record(if part.is_some() { EMR_STRETCHBLT } else { EMR_BITBLT }, &params)
+}
+
+#[test]
+fn a_block_transfer_draws_its_source() {
+    // (description, record, viewBox of the part)
+    let cases = [
+        ("EMR_BITBLT", transfer(SRCCOPY, None), None),
+        ("EMR_STRETCHBLT", transfer(SRCCOPY, Some([0, 0, 4, 3])), None),
+        (
+            "A part, whose rows count from the top",
+            transfer(SRCCOPY, Some([1, 0, 2, 1])),
+            Some("1 0 2 1"),
+        ),
+        // CAPTUREBLT and NOMIRRORBITMAP
+        ("With flags", transfer(SRCCOPY | (0xC0 << 24), None), None),
+    ];
+
+    for (desc, block, expected) in cases {
+        let svg = draw(vec![block]);
+
+        assert_eq!(svg.matches("<image").count(), 1, "{desc}: {svg}");
+        assert_eq!(
+            attributes(&svg, "viewBox").get(1).copied(),
+            expected,
+            "{desc}: {svg}",
+        );
+        assert!(svg.contains(r#"width="40" x="5" y="6""#), "{desc}: {svg}");
+    }
+
+    let svg = draw(vec![transfer(SRCCOPY, Some([4, 0, -4, 3]))]);
+    assert_eq!(
+        attributes(&svg, "transform"),
+        ["matrix(-1 0 0 1 45 6)"],
+        "{svg}",
+    );
+}
+
+#[test]
+fn raster_operations_blend_the_source_with_the_drawing() {
+    // (operation, blend mode, whether the source is inverted)
+    let cases = [
+        (SRCCOPY, None, false),
+        (0x0033_0008, None, true), // NOTSRCCOPY
+        (0x0088_00C6, Some("multiply"), false), // SRCAND
+        (0x00EE_0086, Some("screen"), false), // SRCPAINT
+        (0x0066_0046, Some("difference"), false), // SRCINVERT
+        (0x00BB_0226, Some("screen"), true), // MERGEPAINT
+    ];
+
+    for (operation, mode, is_inverted) in cases {
+        let svg = draw(vec![transfer(operation, None)]);
+        let styles = mode.map(|v| {
+            [
+                format!("mix-blend-mode: {v};"),
+                // Smoothing would blur the edges of a mask.
+                "image-rendering: pixelated;".to_owned(),
+            ]
+        });
+
+        assert_eq!(svg.matches("<image").count(), 1, "{operation:#X}: {svg}");
+        assert_eq!(
+            attributes(&svg, "style"),
+            styles.iter().flatten().collect::<Vec<_>>(),
+            "{operation:#X}: {svg}",
+        );
+        assert_eq!(
+            attributes(&svg, "filter").len(),
+            usize::from(is_inverted),
+            "{operation:#X}: {svg}",
+        );
+        assert_eq!(
+            attributes(&svg, "color-interpolation-filters"),
+            vec!["sRGB"; usize::from(is_inverted)],
+            "{operation:#X}: {svg}",
+        );
+    }
+
+    // SRCERASE has no counterpart in SVG.
+    let svg = draw(vec![transfer(0x0044_0328, None)]);
+    assert!(!svg.contains("<image"), "{svg}");
+}
+
+#[test]
+fn a_block_transfer_does_not_need_a_source() {
+    const PATCOPY: i32 = 0x00F0_0021;
+    const BLACKNESS: i32 = 0x0000_0042;
+
+    for (operation, expected) in [
+        (PATCOPY, Some("#FFFFFF")),
+        (BLACKNESS, Some("#000000")),
+        (SRCCOPY, None),
+    ] {
+        for (record_type, length) in [(EMR_BITBLT, 23), (EMR_STRETCHBLT, 25)] {
+            let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, operation];
+            params.resize(length, 0);
+            let svg = draw(vec![record(record_type, &params)]);
+
+            assert_eq!(
+                attributes(&svg, "fill"),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{record_type:#X}, {operation:#X}: {svg}",
+            );
+            assert!(!svg.contains("<image"), "{svg}");
+        }
+    }
+}
+
+/// Copies `source` (x, y, width, height) of a DIB of 4 x 3 to (5, 6), when
+/// the record contains `count` scan lines from `first` on.
+fn copy_scans(
+    source: [i32; 4],
+    height: i32,
+    (first, count): (i32, i32),
+) -> Vec<u8> {
+    let mut params = vec![0, 0, 100, 100, 5, 6];
+    params.extend(source);
+    params.extend([76, 40, 116, 16 * count, 0, first, count]);
+    params.extend(dib_of_4_by_3(height));
+    record(EMR_SETDIBITSTODEVICE, &params)
+}
+
+#[test]
+fn pixels_that_are_set_on_the_device_are_not_scaled() {
+    let mapping = || {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[50, -50]),
+            record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+        ]
+    };
+
+    for (desc, mut records, expected) in [
+        ("Without a mapping", vec![], ["5", "6", "4", "3"]),
+        ("Scaled, y axis pointing up", mapping(), ["10", "88", "4", "3"]),
+    ] {
+        records.push(copy_scans([0, 0, 4, 3], 3, (0, 3)));
+        let svg = draw(records);
+
+        assert_eq!(area(&svg), expected, "{desc}: {svg}");
+        assert!(!svg.contains("transform"), "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn scan_lines_keep_their_place_in_the_bitmap() {
+    // (description, record, viewBox of the part, y and height of the image)
+    let cases = [
+        ("A part", copy_scans([1, 0, 2, 1], 3, (0, 3)), "1 2 2 1", None),
+        (
+            "The lowest row",
+            copy_scans([0, 0, 4, 3], 3, (0, 1)),
+            "0 0 4 3",
+            Some(["2", "1"]),
+        ),
+        (
+            "The upper rows",
+            copy_scans([0, 0, 4, 3], 3, (1, 2)),
+            "0 0 4 3",
+            Some(["0", "2"]),
+        ),
+        (
+            "Top down",
+            copy_scans([0, 0, 4, 3], -3, (1, 2)),
+            "0 0 4 3",
+            Some(["1", "2"]),
+        ),
+        (
+            "Too many",
+            copy_scans([0, 0, 4, 3], -3, (2, 3)),
+            "0 0 4 3",
+            Some(["2", "1"]),
+        ),
+    ];
+
+    for (desc, scans, view_box, band) in cases {
+        let svg = draw(vec![scans]);
+        assert_eq!(attributes(&svg, "viewBox")[1], view_box, "{desc}: {svg}");
+
+        if let Some([y, height]) = band {
+            let image = svg.split("<image").nth(1).unwrap();
+
+            assert_eq!(attributes(image, "y")[0], y, "{desc}: {svg}");
+            assert!(
+                image.starts_with(&format!(r#" height="{height}""#)),
+                "{desc}: {svg}",
+            );
+        }
+    }
+
+    for (desc, scans) in [
+        ("No scan lines", copy_scans([0, 0, 4, 3], 3, (0, 0))),
+        ("Past the bitmap", copy_scans([0, 0, 4, 3], 3, (3, 1))),
+        ("No area", copy_scans([0, 0, 0, 3], 3, (0, 3))),
+    ] {
+        assert!(!draw(vec![scans]).contains("<image"), "{desc}");
+    }
+}
+
+/// Draws a DIB, given by its header with the colors and its pixels, without
+/// the pixels in the color 0x00030201.
+fn transparent(bmi: &[i32], bits: &[i32], source: [i32; 4]) -> Vec<u8> {
+    let size = |v: &[i32]| i32::try_from(v.len() * 4).unwrap();
+    let [x, y, cx, cy] = source;
+    let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, 0x0003_0201, x, y];
+    params.extend(transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    params.extend([0, 0, 108, size(bmi), 108 + size(bmi), size(bits), cx, cy]);
+    params.extend(bmi);
+    params.extend(bits);
+    record(EMR_TRANSPARENTBLT, &params)
+}
+
+/// Decodes a data URL of a BMP file.
+fn decode_bitmap(url: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let encoded = url.split(',').nth(1).expect("not a data URL");
+    let mut bytes = vec![];
+    let (mut buffer, mut bits) = (0_u32, 0);
+
+    for c in encoded.trim_end_matches('=').bytes() {
+        let value = ALPHABET.iter().position(|v| *v == c).unwrap();
+        buffer = (buffer << 6) | u32::try_from(value).unwrap();
+        bits += 6;
+
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(u8::try_from((buffer >> bits) & 0xFF).unwrap());
+        }
+    }
+
+    bytes
+}
+
+#[test]
+fn the_transparent_color_of_a_bitmap_is_masked() {
+    // The color is red 1, green 2 and blue 3. Every DIB is 2 x 1, and the
+    // left pixel has the color.
+    let header = |bits: i32, compression: i32| {
+        vec![40, 2, 1, 1 | (bits << 16), compression, 0, 0, 0, 0, 0]
+    };
+    let with = |mut header: Vec<i32>, colors: &[i32]| {
+        header.extend(colors);
+        header
+    };
+    let mut table = vec![0x0001_0203, 0x00FF_0000];
+    table.resize(256, 0);
+
+    // (description, header with the colors, pixels, end of the mask)
+    let cases = [
+        // The table comes first, and then the same pixels.
+        (
+            "1 bit",
+            with(header(1, 0), &[0x0001_0203, 0x00FF_0000]),
+            vec![0x40],
+            vec![0, 0, 0, 0, 255, 255, 255, 0, 0x40, 0, 0, 0],
+        ),
+        ("8 bits", with(header(8, 0), &table), vec![0x0100], vec![0, 1, 0, 0]),
+        // One bit per pixel, which is set where the bitmap shows.
+        ("16 bits", header(16, 0), vec![0x7C00_0000], vec![0x40, 0, 0, 0]),
+        (
+            "16 bits with masks",
+            with(header(16, 3), &[0xF800, 0x07E0, 0x001F]),
+            vec![0x7C00_0000],
+            vec![0x40, 0, 0, 0],
+        ),
+        ("24 bits", header(24, 0), vec![0x0001_0203, 0xFF00], vec![
+            0x40, 0, 0, 0,
+        ]),
+        // The highest byte is not part of the color.
+        ("32 bits", header(32, 0), vec![0x7F01_0203, 0x00FF_0000], vec![
+            0x40, 0, 0, 0,
+        ]),
+    ];
+
+    for (desc, bmi, bits, expected) in cases {
+        let svg = draw(vec![transparent(&bmi, &bits, [0, 0, 2, 1])]);
+        let urls = attributes(&svg, "href");
+
+        assert_eq!(urls.len(), 2, "{desc}: {svg}");
+        assert!(decode_bitmap(urls[0]).ends_with(&expected), "{desc}: {svg}");
+
+        let id = attributes(&svg, "id")[0];
+        assert!(svg.contains(&format!(r#"<mask id="{id}""#)), "{desc}: {svg}");
+        assert_eq!(attributes(&svg, "mask"), [format!("url(#{id})")], "{desc}");
+        assert_eq!(
+            attributes(&svg, "style"),
+            ["image-rendering: pixelated;"; 2],
+            "{desc}: {svg}",
+        );
+        // The image is as large as the mask, and the element around it is
+        // stretched.
+        assert_eq!(attributes(&svg, "viewBox")[1], "0 0 2 1", "{desc}: {svg}");
+        assert!(svg.contains(r#"width="40" x="5" y="6""#), "{desc}: {svg}");
+    }
+
+    let bits = [0x0001_0203, 0x00FF_0000];
+    let svg = draw(vec![transparent(&header(32, 0), &bits, [1, 0, 1, 1])]);
+    assert_eq!(attributes(&svg, "viewBox")[1], "1 0 1 1", "{svg}");
+
+    // Without all of its pixels, the bitmap is drawn as it is.
+    let svg = draw(vec![transparent(&header(32, 0), &bits[..1], [0, 0, 2, 1])]);
+    assert!(!svg.contains("<mask"), "{svg}");
+    assert_eq!(svg.matches("<image").count(), 1, "{svg}");
 }

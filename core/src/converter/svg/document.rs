@@ -123,6 +123,30 @@ impl Document {
         Self::append(&mut self.elements, &element.set("id", id));
     }
 
+    /// Adds an element that is blended with everything below it.
+    ///
+    /// A group with a clip path is isolated from what is below, so the
+    /// blend mode and `clip`, the value of a `clip-path` attribute, have to
+    /// be on the same element.
+    pub fn push_blended_element(
+        &mut self,
+        record_number: usize,
+        element: Node,
+        mode: &str,
+        clip: Option<String>,
+    ) {
+        let group = Node::new("g")
+            .set("style", format!("mix-blend-mode: {mode};"))
+            .add(element);
+        let group = match clip {
+            Some(clip) => group.set("clip-path", clip),
+            None => group,
+        };
+
+        self.clip_to(None);
+        self.push_element(record_number, group);
+    }
+
     /// Serializes the document with the given `viewBox` attribute.
     pub fn render(mut self, view_box: &str) -> String {
         self.clip_to(None);
@@ -240,6 +264,24 @@ mod tests {
             r#"<g clip-path="url(#a)"><rect id="elem2"></rect>"#,
             r#"<rect id="elem3"></rect></g>"#,
             r#"<g clip-path="url(#b)"><rect id="elem4"></rect></g></svg>"#,
+        )),);
+    }
+
+    #[test]
+    fn blended_elements_are_not_isolated_by_a_clip_path() {
+        let mut document = Document::default();
+        let clip = Some("url(#a)".to_owned());
+        document.clip_to(clip.clone());
+        document.push_element(1, Node::new("rect"));
+        document.push_blended_element(2, Node::new("image"), "screen", clip);
+        document.push_blended_element(3, Node::new("image"), "screen", None);
+
+        assert!(document.render("0 0 1 2").ends_with(concat!(
+            r#"<g clip-path="url(#a)"><rect id="elem1"></rect></g>"#,
+            r#"<g clip-path="url(#a)" id="elem2" "#,
+            r#"style="mix-blend-mode: screen;"><image></image></g>"#,
+            r#"<g id="elem3" style="mix-blend-mode: screen;">"#,
+            r#"<image></image></g></svg>"#,
         )),);
     }
 

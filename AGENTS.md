@@ -176,11 +176,16 @@ Converts parsed records into an output format.
     device units, which GDI records, although MS-EMF calls them logical.
     `SVGPlayer::push_element` puts every element into a group with the
     clip path in effect; EMF+ elements are not clipped.
+    Blended elements get a group of their own, because a clip path
+    isolates a group from what is below.
   - `bitmap.rs` — turns the DIBs of EMF records into nodes: whole
     bitmaps, parts of them, and the tiles of pattern brushes. The
     document contains the bitmap of a brush once, however often it is
     used. `SVGPlayer::pattern_fill` also recognizes the raster
     operations with which GDI files imitate translucent brushes.
+    `SVGPlayer::transfer_block` approximates the raster operations that
+    combine a source bitmap with the drawing by blend modes, and skips the
+    ones without a counterpart. A transparent color becomes a `mask`.
   - `document.rs` — `Document`: the SVG document under construction.
     Serializes elements and definitions as they are added and assigns
     their ids. Nodes that others refer to get an id derived from their
