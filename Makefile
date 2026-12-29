@@ -84,6 +84,8 @@ lint-wasm:
 	cargo clippy --package emf-wasm --all-targets --all-features \
 		-- --no-deps -D warnings
 
+# `cargo release` exits with 0 when its prompt is declined or cannot be
+# answered, which would report a bump that did not happen.
 .PHONY: release
 release:
 	if [ "$(version)" = "" ]; then \
@@ -95,7 +97,7 @@ release:
 		exit 1; \
 	fi \
 	&& git switch -c "release/$(version)" \
-	&& cargo release version $(version) --execute \
+	&& cargo release version $(version) --execute --no-confirm \
 	&& cargo update --workspace \
 	&& echo "Version bumped." \
 	&& echo "Commit and open a PR; merging to master triggers the release."
