@@ -247,8 +247,9 @@ make install-tools
 
 ### CI (GitHub Actions)
 
-`.github/workflows/ci.yaml` runs the format check, clippy, cSpell, and
-`cargo test` on PRs and pushes to master.
+`.github/workflows/ci.yaml` runs the format check, clippy,
+`make doc-check`, cSpell, `make test`, and `make test-scripts` on PRs and
+pushes to master.
 
 ## Coding Conventions
 
