@@ -38,6 +38,10 @@ const EMR_SETMETARGN: u32 = 0x0000_001C;
 const EMR_EXCLUDECLIPRECT: u32 = 0x0000_001D;
 const EMR_INTERSECTCLIPRECT: u32 = 0x0000_001E;
 const EMR_SELECTCLIPPATH: u32 = 0x0000_0043;
+const EMR_FILLRGN: u32 = 0x0000_0047;
+const EMR_FRAMERGN: u32 = 0x0000_0048;
+const EMR_INVERTRGN: u32 = 0x0000_0049;
+const EMR_PAINTRGN: u32 = 0x0000_004A;
 const EMR_EXTSELECTCLIPRGN: u32 = 0x0000_004B;
 const EMR_ANGLEARC: u32 = 0x0000_0029;
 const EMR_ELLIPSE: u32 = 0x0000_002A;
@@ -1527,6 +1531,34 @@ fn select_region(mode: i32, rects: &[[i32; 4]]) -> Vec<u8> {
     params.extend([32, 1, count, 16 * count, 0, 0, 100, 100]);
     params.extend(rects.iter().flatten());
     record(EMR_EXTSELECTCLIPRGN, &params)
+}
+
+#[test]
+fn records_that_draw_a_region_do_not_stop_the_conversion() {
+    const BOUNDS: [i32; 4] = [0, 0, 100, 100];
+    const REGION: [i32; 12] = [32, 1, 1, 16, 0, 0, 100, 100, 10, 20, 40, 60];
+
+    // (description, record type, fields between RgnDataSize and RgnData)
+    let cases: [(&str, u32, &[i32]); 4] = [
+        ("EMR_FILLRGN", EMR_FILLRGN, &[1]),
+        ("EMR_FRAMERGN", EMR_FRAMERGN, &[1, 2, 2]),
+        ("EMR_INVERTRGN", EMR_INVERTRGN, &[]),
+        ("EMR_PAINTRGN", EMR_PAINTRGN, &[]),
+    ];
+
+    for (desc, record_type, fields) in cases {
+        let params = [&BOUNDS[..], &[48], fields, &REGION].concat();
+        let emf = emf_binary(100, 100, &[
+            record(record_type, &params),
+            record(EMR_RECTANGLE, &[10, 20, 40, 60]),
+            record(EMR_EOF, &[0, 0, 20]),
+        ]);
+        let svg = convert_to_svg(emf.as_slice())
+            .unwrap_or_else(|err| panic!("{desc}: {err}"));
+        let svg = String::from_utf8(svg).expect("SVG should be UTF-8");
+
+        assert!(svg.contains("<rect"), "{desc}: {svg}");
+    }
 }
 
 #[test]

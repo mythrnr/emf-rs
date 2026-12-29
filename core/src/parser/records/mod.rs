@@ -263,6 +263,34 @@ pub(crate) fn read_color_profile<R: crate::Read>(
     Ok((cb_name, cb_data, data))
 }
 
+/// Reads the RgnData field, which takes `rgn_data_size` bytes.
+///
+/// It holds one region, or none when it is empty.
+pub(crate) fn read_region_data<R: crate::Read>(
+    buf: &mut R,
+    size: &mut crate::parser::Size,
+    rgn_data_size: u32,
+) -> Result<
+    crate::imports::Vec<crate::parser::RegionData>,
+    crate::parser::ParseError,
+> {
+    crate::parser::ParseError::expect_le(
+        "rgn_data_size",
+        rgn_data_size,
+        crate::parser::MAX_RECORD_BYTES,
+    )?;
+
+    let bytes = read_bytes_field(buf, size, rgn_data_size as usize)?;
+
+    if bytes.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let (region, _) = crate::parser::RegionData::parse(&mut &bytes[..])?;
+
+    Ok(vec![region])
+}
+
 pub(crate) fn consume_remaining_bytes<R: crate::Read>(
     buf: &mut R,
     remaining_bytes: usize,
@@ -379,6 +407,88 @@ mod tests {
         assert_eq!((record.cb_name, record.cb_data), (2, 3));
         assert_eq!(record.data, [1, 2, 3, 4, 5]);
         assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn region_records_read_the_region_by_its_size_in_bytes() {
+        use crate::parser::{ParseError, RecordType, RegionData};
+
+        type Regions = crate::imports::Vec<RegionData>;
+        type Parser =
+            fn(&mut &[u8], crate::parser::Size) -> Result<Regions, ParseError>;
+        type Record<'a> = (&'a str, &'a [u32], &'a [u32], Parser);
+        type Case<'a> = (&'a str, u32, &'a [u32], Option<&'a [&'a [i32]]>);
+
+        // (record, fields before and after RgnDataSize, parser)
+        let records: [Record; 5] = [
+            ("fill", &[0, 0, 9, 9], &[1], |buf, size| {
+                EMR_FILLRGN::parse(buf, RecordType::EMR_FILLRGN, size)
+                    .map(|v| v.rgn_data)
+            }),
+            ("frame", &[0, 0, 9, 9], &[1, 2, 3], |buf, size| {
+                EMR_FRAMERGN::parse(buf, RecordType::EMR_FRAMERGN, size)
+                    .map(|v| v.rgn_data)
+            }),
+            ("invert", &[0, 0, 9, 9], &[], |buf, size| {
+                EMR_INVERTRGN::parse(buf, RecordType::EMR_INVERTRGN, size)
+                    .map(|v| v.rgn_data)
+            }),
+            ("paint", &[0, 0, 9, 9], &[], |buf, size| {
+                EMR_PAINTRGN::parse(buf, RecordType::EMR_PAINTRGN, size)
+                    .map(|v| v.rgn_data)
+            }),
+            ("select", &[], &[5], |buf, size| {
+                EMR_EXTSELECTCLIPRGN::parse(
+                    buf,
+                    RecordType::EMR_EXTSELECTCLIPRGN,
+                    size,
+                )
+                .map(|v| v.rgn_data)
+            }),
+        ];
+
+        let header = |count: u32| [32, 1, count, 16 * count, 0, 0, 9, 9];
+        let one = [&header(1)[..], &[1, 2, 3, 4]].concat();
+        let two = [&header(2)[..], &[1, 2, 3, 4, 5, 6, 7, 8]].concat();
+        let padded = [&one[..], &[0]].concat();
+        let max = crate::parser::MAX_RECORD_BYTES;
+
+        // (description, RgnDataSize, RgnData, left edges of the rectangles
+        // of each region or None for an error)
+        let cases: [Case; 8] = [
+            ("no region", 0, &[], Some(&[])),
+            ("no rectangle", 32, &header(0), Some(&[&[]])),
+            ("one rectangle", 48, &one, Some(&[&[1]])),
+            ("two rectangles", 64, &two, Some(&[&[1, 5]])),
+            ("trailing bytes", 48, &padded, Some(&[&[1]])),
+            ("size cuts the rectangle off", 40, &one, None),
+            ("size exceeds the data", 64, &one, None),
+            ("size exceeds the limit", max + 1, &one, None),
+        ];
+
+        for (record, before, after, parse) in records {
+            for (desc, rgn_data_size, region, expected) in cases {
+                let body = payload(
+                    &[before, &[rgn_data_size], after, region].concat(),
+                );
+                let mut reader = body.as_slice();
+                let result = parse(&mut reader, record_size(&body));
+
+                let Some(expected) = expected else {
+                    assert!(result.is_err(), "{record}, {desc}");
+                    continue;
+                };
+                let lefts: crate::imports::Vec<crate::imports::Vec<i32>> =
+                    result
+                        .unwrap_or_else(|err| panic!("{record}, {desc}: {err}"))
+                        .iter()
+                        .map(|v| v.data.iter().map(|r| r.left).collect())
+                        .collect();
+
+                assert_eq!(lefts, expected, "{record}, {desc}");
+                assert!(reader.is_empty(), "{record}, {desc}");
+            }
+        }
     }
 
     #[test]

@@ -28,6 +28,8 @@ pub struct EMR_FILLRGN {
     /// implementation computes the bounding region from the sum of all the
     /// rectangles specified by the RegionData object in the RgnData field.) be
     /// used as the bounding region when this record is processed.
+    ///
+    /// It holds one object, or none when RgnDataSize is zero.
     pub rgn_data: Vec<crate::parser::RegionData>,
 }
 
@@ -44,7 +46,7 @@ impl EMR_FILLRGN {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            check_total_points, consume_remaining_bytes, read_field, read_with,
+            consume_remaining_bytes, read_field, read_region_data, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -57,26 +59,7 @@ impl EMR_FILLRGN {
         let rgn_data_size: u32 = read_field(buf, &mut size)?;
         let ih_brush = read_field(buf, &mut size)?;
 
-        // Cap `rgn_data_size` so a crafted u32::MAX cannot drive the
-        // loop to exhaustion. Pre-allocating `Vec::with_capacity` is
-        // intentionally skipped: a single `RegionData` already owns
-        // a nested `Vec<RectL>`, so 16 Mi entries would still exceed
-        // the record-size cap.
-        check_total_points(rgn_data_size)?;
-
-        let rgn_data = {
-            let mut entries = vec![];
-
-            for _ in 0..rgn_data_size {
-                entries.push(read_with(
-                    buf,
-                    &mut size,
-                    crate::parser::RegionData::parse,
-                )?);
-            }
-
-            entries
-        };
+        let rgn_data = read_region_data(buf, &mut size, rgn_data_size)?;
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 

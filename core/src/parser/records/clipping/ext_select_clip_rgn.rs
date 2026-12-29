@@ -39,7 +39,7 @@ impl EMR_EXTSELECTCLIPRGN {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            consume_remaining_bytes, read_bytes_field, read_field, read_with,
+            consume_remaining_bytes, read_field, read_region_data, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -52,18 +52,7 @@ impl EMR_EXTSELECTCLIPRGN {
         let region_mode =
             read_with(buf, &mut size, crate::parser::RegionMode::parse)?;
 
-        crate::parser::ParseError::expect_le(
-            "rgn_data_size",
-            rgn_data_size,
-            crate::parser::MAX_RECORD_BYTES,
-        )?;
-
-        let bytes = read_bytes_field(buf, &mut size, rgn_data_size as usize)?;
-        let rgn_data = if bytes.is_empty() {
-            vec![]
-        } else {
-            vec![crate::parser::RegionData::parse(&mut &bytes[..])?.0]
-        };
+        let rgn_data = read_region_data(buf, &mut size, rgn_data_size)?;
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 
