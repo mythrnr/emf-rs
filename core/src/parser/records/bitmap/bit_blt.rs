@@ -112,7 +112,7 @@ impl EMR_BITBLT {
         let bit_blt_raster_operation = read_with(
             buf,
             &mut size,
-            wmf_core::parser::TernaryRasterOperation::parse,
+            crate::parser::records::bitmap::parse_raster_operation,
         )?;
         let x_src = read_field(buf, &mut size)?;
         let y_src = read_field(buf, &mut size)?;

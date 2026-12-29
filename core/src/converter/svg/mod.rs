@@ -155,6 +155,19 @@ impl SVGPlayer {
         self.document.push_element(record_number, element);
     }
 
+    /// Adds an element that is blended with what has been drawn, of which
+    /// only the part in the clipping region shows.
+    fn push_blended_element(
+        &mut self,
+        record_number: usize,
+        element: Node,
+        mode: &str,
+    ) {
+        let clip = self.clip.reference(&self.window, &mut self.document);
+
+        self.document.push_blended_element(record_number, element, mode, clip);
+    }
+
     /// Combines the clipping region with `shape`.
     fn combine_clip(&mut self, shape: Shape, mode: RegionMode) {
         self.clip.combine(shape, mode, &self.window, &mut self.document);
@@ -780,14 +793,21 @@ impl SVGPlayer {
             .close()
     }
 
-    /// Stretches `picture`, which is an `image` or a part of one in an `svg`
-    /// element, over `destination`.
+    /// Draws `picture` over `destination`.
     fn draw_picture(
         &mut self,
         record_number: usize,
         picture: Node,
         destination: &RectL,
     ) {
+        let picture = self.stretch_picture(picture, destination);
+
+        self.push_element(record_number, picture);
+    }
+
+    /// Stretches `picture`, which is an `image` or a part of one in an `svg`
+    /// element, over `destination`.
+    fn stretch_picture(&self, picture: Node, destination: &RectL) -> Node {
         // The bitmap runs from the first corner of `destination` to the
         // opposite one, which mirrors it for a negative size, and then
         // through the transform.
@@ -799,7 +819,8 @@ impl SVGPlayer {
             ..XForm::default()
         };
         let xform = origin.then(&self.context.xform);
-        let picture = if xform.is_upright() {
+
+        if xform.is_upright() {
             Self::place(picture, &self.context.transform_rect(destination))
         } else {
             let XForm { m11, m12, m21, m22, dx, dy } = xform;
@@ -819,9 +840,142 @@ impl SVGPlayer {
                 "transform",
                 format!("matrix({m11} {m12} {m21} {m22} {dx} {dy})"),
             )
+        }
+    }
+
+    /// Transfers a block of pixels to the rectangle at `position`.
+    ///
+    /// SVG can only blend colors, not combine their bits. The result is the
+    /// same as long as one of the two colors is black or white, like in the
+    /// masks that files draw to imitate transparency.
+    fn transfer_block(
+        &mut self,
+        record_number: usize,
+        operation: wmf_core::parser::TernaryRasterOperation,
+        (position, size): ((i32, i32), (i32, i32)),
+        source: bitmap::Source,
+    ) -> Result<(), PlayError> {
+        use wmf_core::parser::TernaryRasterOperation;
+
+        if size.0 == 0 || size.1 == 0 {
+            info!(?size, "a block transfer to an empty area is skipped");
+            return Ok(());
+        }
+
+        let destination = Self::rect_of_size(position, size);
+        let (is_inverted, blend_mode) = match operation {
+            TernaryRasterOperation::BLACKNESS => {
+                self.fill_block(record_number, &destination, "#000000");
+                return Ok(());
+            }
+            TernaryRasterOperation::WHITENESS => {
+                self.fill_block(record_number, &destination, "#FFFFFF");
+                return Ok(());
+            }
+            TernaryRasterOperation::PATCOPY => {
+                let fill = self.current_fill();
+                self.fill_block(record_number, &destination, &fill);
+                return Ok(());
+            }
+            TernaryRasterOperation::PATINVERT => {
+                self.invert_with_brush();
+                return Ok(());
+            }
+            TernaryRasterOperation::SRCCOPY => (false, None),
+            TernaryRasterOperation::NOTSRCCOPY => (true, None),
+            TernaryRasterOperation::SRCAND => (false, Some("multiply")),
+            TernaryRasterOperation::SRCPAINT => (false, Some("screen")),
+            TernaryRasterOperation::SRCINVERT => (false, Some("difference")),
+            TernaryRasterOperation::MERGEPAINT => (true, Some("screen")),
+            op => {
+                info!(?op, "the raster operation is not implemented");
+                return Ok(());
+            }
         };
 
-        self.push_element(record_number, picture);
+        // Mirrored only when one of the two rectangles is.
+        let RectL { left, top, right, bottom } = source.rect;
+        let direction = (
+            if right < left { -1 } else { 1 },
+            if bottom < top { -1 } else { 1 },
+        );
+        let Some((dib, area)) = source.into_dib()? else {
+            info!(?operation, "a block transfer lacks its source bitmap");
+            return Ok(());
+        };
+        let picture = self.stretch_picture(
+            bitmap::picture(dib, &area, false),
+            &Self::mirror_with_source(&destination, direction),
+        );
+        let picture = if is_inverted {
+            let filter = self.document.define(Self::inversion_filter());
+
+            Node::new("g")
+                .set("filter", url_string(&format!("#{filter}")))
+                .add(picture)
+        } else {
+            picture
+        };
+
+        if let Some(mode) = blend_mode {
+            self.push_blended_element(
+                record_number,
+                picture.set("style", bitmap::CRISP_RENDERING),
+                mode,
+            );
+        } else {
+            self.push_element(record_number, picture);
+        }
+
+        Ok(())
+    }
+
+    /// Fills `destination` without an outline.
+    fn fill_block(
+        &mut self,
+        record_number: usize,
+        destination: &RectL,
+        fill: &str,
+    ) {
+        let rect = self
+            .rectangle_node(destination)
+            .set("fill", fill)
+            .set("stroke", "none");
+
+        self.push_element(record_number, rect);
+    }
+
+    /// Keeps track of an inversion of the drawing with the selected brush.
+    ///
+    /// The inversion itself is not drawn. `pattern_fill` needs the color for
+    /// what is drawn before the inversion is reverted.
+    fn invert_with_brush(&mut self) {
+        self.inversion =
+            match (self.inversion.take(), &self.selected_emf_object.brush) {
+                (None, Brush::LogBrushEx(LogBrushEx::Solid { color })) => {
+                    Some(color.clone())
+                }
+                _ => None,
+            };
+    }
+
+    /// Returns a filter that inverts the colors.
+    fn inversion_filter() -> Node {
+        let channels = ["feFuncR", "feFuncG", "feFuncB"].into_iter().fold(
+            Node::new("feComponentTransfer"),
+            |transfer, name| {
+                transfer.add(
+                    Node::new(name)
+                        .set("type", "table")
+                        .set("tableValues", "1 0"),
+                )
+            },
+        );
+
+        // Filters use linear light by default, but GDI inverts the values.
+        Node::new("filter")
+            .set("color-interpolation-filters", "sRGB")
+            .add(channels)
     }
 
     /// Returns the rectangle at (`x`, `y`) that a record gives by its size.
@@ -982,55 +1136,20 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_BITBLT,
     ) -> Result<Self, PlayError> {
-        use wmf_core::parser::TernaryRasterOperation;
+        let size = (record.cx_dest, record.cy_dest);
 
-        if record.cx_dest == 0 || record.cy_dest == 0 {
-            info!(
-                cx_dest = %record.cx_dest,
-                cy_dest = %record.cy_dest,
-                "EMR_BITBLT is skipped because cx_dest or cy_dest is zero.",
-            );
-            return Ok(self);
-        }
-
-        // Approximate ROP3 operations that do not consume a source
-        // bitmap as a filled rectangle. Source-dependent operations
-        // such as SRCCOPY are not implemented and only logged.
-        let fill = match record.bit_blt_raster_operation {
-            TernaryRasterOperation::BLACKNESS => "#000000".to_owned(),
-            TernaryRasterOperation::WHITENESS => "#FFFFFF".to_owned(),
-            TernaryRasterOperation::PATCOPY => self.current_fill(),
-            TernaryRasterOperation::PATINVERT => {
-                // SVG cannot invert what has been drawn. `pattern_fill`
-                // needs the color for what is drawn before the inversion is
-                // reverted.
-                self.inversion = match (
-                    self.inversion.take(),
-                    &self.selected_emf_object.brush,
-                ) {
-                    (None, Brush::LogBrushEx(LogBrushEx::Solid { color })) => {
-                        Some(color.clone())
-                    }
-                    _ => None,
-                };
-
-                return Ok(self);
-            }
-            op => {
-                info!(?op, "EMR_BITBLT raster operation is not implemented",);
-                return Ok(self);
-            }
-        };
-
-        let rect = self
-            .rectangle_node(&Self::rect_of_size(
-                (record.x_dest, record.y_dest),
-                (record.cx_dest, record.cy_dest),
-            ))
-            .set("fill", fill.as_str())
-            .set("stroke", "none");
-
-        self.push_element(record_number, rect);
+        self.transfer_block(
+            record_number,
+            record.bit_blt_raster_operation,
+            ((record.x_dest, record.y_dest), size),
+            bitmap::Source {
+                bmi_src: record.bmi_src,
+                bits_src: record.bits_src,
+                usage_src: record.usage_src,
+                x_form_src: record.x_form_src,
+                rect: Self::rect_of_size((record.x_src, record.y_src), size),
+            },
+        )?;
 
         Ok(self)
     }
@@ -1069,11 +1188,44 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn set_dibits_to_device(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_SETDIBITSTODEVICE,
     ) -> Result<Self, PlayError> {
-        info!("EMR_SETDIBITSTODEVICE: not implemented");
+        if record.cx_src <= 0 || record.cy_src <= 0 {
+            info!(
+                cx_src = %record.cx_src,
+                cy_src = %record.cy_src,
+                "EMR_SETDIBITSTODEVICE is skipped because its area is empty.",
+            );
+            return Ok(self);
+        }
+
+        let dib = bitmap::parse_dib(
+            &record.bmi_src,
+            record.bits_src,
+            record.usage_src,
+        )?;
+        let size = (record.cx_src, record.cy_src);
+        let picture = bitmap::scans_picture(
+            dib,
+            &Self::rect_of_size((record.x_src, record.y_src), size),
+            record.i_start_scan,
+            record.c_scans,
+        );
+
+        if let Some(picture) = picture {
+            // Only the position is subject to the transform. A pixel of the
+            // bitmap always covers a pixel of the device.
+            let PointL { x, y } = self.context.transform_point_l(&PointL {
+                x: record.x_dest,
+                y: record.y_dest,
+            });
+            let area = Area::from(&Self::rect_of_size((x, y), size));
+
+            self.push_element(record_number, Self::place(picture, &area));
+        }
+
         Ok(self)
     }
 
@@ -1083,11 +1235,26 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn stretch_blt(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_STRETCHBLT,
     ) -> Result<Self, PlayError> {
-        info!("EMR_STRETCHBLT: not implemented");
+        self.transfer_block(
+            record_number,
+            record.bit_bt_raster_operation,
+            ((record.x_dest, record.y_dest), (record.cx_dest, record.cy_dest)),
+            bitmap::Source {
+                bmi_src: record.bmi_src,
+                bits_src: record.bits_src,
+                usage_src: record.usage_src,
+                x_form_src: record.x_form_src,
+                rect: Self::rect_of_size(
+                    (record.x_src, record.y_src),
+                    (record.cx_src, record.cy_src),
+                ),
+            },
+        )?;
+
         Ok(self)
     }
 
@@ -1145,11 +1312,52 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn transparent_blt(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_TRANSPARENTBLT,
     ) -> Result<Self, PlayError> {
-        info!("EMR_TRANSPARENTBLT: not implemented");
+        if record.cx_dest == 0 || record.cy_dest == 0 {
+            info!(
+                cx_dest = %record.cx_dest,
+                cy_dest = %record.cy_dest,
+                "EMR_TRANSPARENTBLT is skipped because its area is empty.",
+            );
+            return Ok(self);
+        }
+
+        let dib = bitmap::parse_dib(
+            &record.bmi_src,
+            record.bits_src,
+            record.usage_src,
+        )?;
+        let size = (record.cx_src, record.cy_src);
+        let source = bitmap::area_from_transform(
+            &record.x_form_src,
+            &Self::rect_of_size((record.x_src, record.y_src), size),
+        );
+        let mask = bitmap::transparency_mask(&dib, &record.transparent_color);
+        let picture = if let Some(mask) = mask {
+            let mask = self.document.define(mask);
+
+            bitmap::masked_picture(dib, &source, &mask)
+        } else {
+            info!("the transparent color of a bitmap is ignored");
+
+            bitmap::picture(dib, &source, false)
+        };
+
+        self.draw_picture(
+            record_number,
+            picture,
+            &Self::mirror_with_source(
+                &Self::rect_of_size(
+                    (record.x_dest, record.y_dest),
+                    (record.cx_dest, record.cy_dest),
+                ),
+                size,
+            ),
+        );
+
         Ok(self)
     }
 

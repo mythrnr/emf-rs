@@ -118,7 +118,7 @@ impl EMR_STRETCHBLT {
         let bit_bt_raster_operation = read_with(
             buf,
             &mut size,
-            wmf_core::parser::TernaryRasterOperation::parse,
+            crate::parser::records::bitmap::parse_raster_operation,
         )?;
         let x_src = read_field(buf, &mut size)?;
         let y_src = read_field(buf, &mut size)?;
@@ -128,9 +128,9 @@ impl EMR_STRETCHBLT {
             read_with(buf, &mut size, wmf_core::parser::ColorRef::parse)?;
         let usage_src =
             read_with(buf, &mut size, crate::parser::DIBColors::parse)?;
-        let off_bmi_src = read_field(buf, &mut size)?;
+        let off_bmi_src: u32 = read_field(buf, &mut size)?;
         let cb_bmi_src: u32 = read_field(buf, &mut size)?;
-        let off_bits_src = read_field(buf, &mut size)?;
+        let off_bits_src: u32 = read_field(buf, &mut size)?;
         let cb_bits_src: u32 = read_field(buf, &mut size)?;
         let cx_src = read_field(buf, &mut size)?;
         let cy_src = read_field(buf, &mut size)?;
@@ -149,13 +149,21 @@ impl EMR_STRETCHBLT {
             crate::parser::MAX_RECORD_BYTES,
         )?;
 
-        let undef_offset = size.checked_offset(off_bmi_src)?;
-        discard_bytes_field(buf, &mut size, undef_offset)?;
-        let bmi_src = read_bytes_field(buf, &mut size, cb_bmi_src as usize)?;
+        let bmi_src = if off_bmi_src > 0 && cb_bmi_src > 0 {
+            let undef_offset = size.checked_offset(off_bmi_src)?;
+            discard_bytes_field(buf, &mut size, undef_offset)?;
+            read_bytes_field(buf, &mut size, cb_bmi_src as usize)?
+        } else {
+            vec![]
+        };
 
-        let undef_offset = size.checked_offset(off_bits_src)?;
-        discard_bytes_field(buf, &mut size, undef_offset)?;
-        let bits_src = read_bytes_field(buf, &mut size, cb_bits_src as usize)?;
+        let bits_src = if off_bits_src > 0 && cb_bits_src > 0 {
+            let undef_offset = size.checked_offset(off_bits_src)?;
+            discard_bytes_field(buf, &mut size, undef_offset)?;
+            read_bytes_field(buf, &mut size, cb_bits_src as usize)?
+        } else {
+            vec![]
+        };
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 

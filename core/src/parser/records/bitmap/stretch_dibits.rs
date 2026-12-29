@@ -130,7 +130,7 @@ impl EMR_STRETCHDIBITS {
         let bit_bt_raster_operation = read_with(
             buf,
             &mut size,
-            wmf_core::parser::TernaryRasterOperation::parse,
+            crate::parser::records::bitmap::parse_raster_operation,
         )?;
         let cx_dest = read_field(buf, &mut size)?;
         let cy_dest = read_field(buf, &mut size)?;
