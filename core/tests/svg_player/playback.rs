@@ -11,6 +11,7 @@ const EMR_POLYLINE: u32 = 0x0000_0004;
 const EMR_POLYBEZIERTO: u32 = 0x0000_0005;
 const EMR_POLYLINETO: u32 = 0x0000_0006;
 const EMR_POLYPOLYLINE: u32 = 0x0000_0007;
+const EMR_SETARCDIRECTION: u32 = 0x0000_0039;
 const EMR_SETWINDOWEXTEX: u32 = 0x0000_0009;
 const EMR_SETWINDOWORGEX: u32 = 0x0000_000A;
 const EMR_SETVIEWPORTEXTEX: u32 = 0x0000_000B;
@@ -31,8 +32,10 @@ const EMR_LINETO: u32 = 0x0000_0036;
 const EMR_BEGINPATH: u32 = 0x0000_003B;
 const EMR_ENDPATH: u32 = 0x0000_003C;
 const EMR_CLOSEFIGURE: u32 = 0x0000_003D;
+const EMR_FILLPATH: u32 = 0x0000_003E;
 const EMR_STROKEANDFILLPATH: u32 = 0x0000_003F;
 const EMR_STROKEPATH: u32 = 0x0000_0040;
+const EMR_ABORTPATH: u32 = 0x0000_0044;
 const EMR_BITBLT: u32 = 0x0000_004C;
 const EMR_STRETCHDIBITS: u32 = 0x0000_0051;
 const EMR_EXTCREATEFONTINDIRECTW: u32 = 0x0000_0052;
@@ -47,6 +50,8 @@ const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
 const EMR_EXTCREATEPEN: u32 = 0x0000_005F;
 const EMR_ALPHABLEND: u32 = 0x0000_0072;
 
+const GM_COMPATIBLE: i32 = 1;
+const GM_ADVANCED: i32 = 2;
 const MM_TEXT: i32 = 1;
 const MM_ISOTROPIC: i32 = 7;
 const MM_ANISOTROPIC: i32 = 8;
@@ -131,14 +136,18 @@ fn create_font(height: i32, escapement: i32, orientation: i32) -> Vec<u8> {
     record(EMR_EXTCREATEFONTINDIRECTW, &params)
 }
 
-/// Draws "Hi" at (`x`, `y`).
+/// Draws "Hi" at (`x`, `y`) in the compatible graphics mode.
 fn text(x: i32, y: i32) -> Vec<u8> {
+    text_in_mode(GM_COMPATIBLE, x, y)
+}
+
+fn text_in_mode(graphics_mode: i32, x: i32, y: i32) -> Vec<u8> {
     record(EMR_EXTTEXTOUTW, &[
         0,
         0,
         0,
         0,
-        1,
+        graphics_mode,
         0,
         0,
         x,
@@ -329,11 +338,16 @@ fn a_path_continues_only_from_the_current_position() {
     let mut polygons_16 = vec![0, 0, 100, 100, 1, 3, 3];
     polygons_16.extend(corners_16);
     let polygon = corners.map(|(x, y)| (i32::from(x), i32::from(y)));
+    let triangle = " M 60 60 L 90 60 L 90 90 Z M 10 0";
 
     for (desc, shape, figure) in [
-        ("EMR_POLYGON", points(EMR_POLYGON, &polygon), ""),
-        ("EMR_POLYGON16", points_16(EMR_POLYGON16, &corners), ""),
-        ("EMR_POLYPOLYGON16", record(EMR_POLYPOLYGON16, &polygons_16), ""),
+        ("EMR_POLYGON", points(EMR_POLYGON, &polygon), triangle),
+        ("EMR_POLYGON16", points_16(EMR_POLYGON16, &corners), triangle),
+        (
+            "EMR_POLYPOLYGON16",
+            record(EMR_POLYPOLYGON16, &polygons_16),
+            triangle,
+        ),
         (
             "EMR_POLYBEZIER",
             points(EMR_POLYBEZIER, &[(1, 1), (2, 2), (3, 3), (4, 4)]),
@@ -358,6 +372,152 @@ fn a_path_continues_only_from_the_current_position() {
             "{desc}",
         );
     }
+}
+
+#[test]
+fn closed_shapes_extend_a_path() {
+    const AD_COUNTERCLOCKWISE: i32 = 1;
+    const AD_CLOCKWISE: i32 = 2;
+
+    let direction = |v: i32| record(EMR_SETARCDIRECTION, &[v]);
+    let rectangle = || record(EMR_RECTANGLE, &[10, 20, 30, 50]);
+    let ellipse = || record(EMR_ELLIPSE, &[0, 0, 200, 400]);
+    let counterclockwise = "M 30 20 L 10 20 L 10 50 L 30 50 Z";
+    let clockwise = "M 30 50 L 10 50 L 10 20 L 30 20 Z";
+
+    // (description, records, path data)
+    let cases = [
+        ("Rectangle", vec![rectangle()], counterclockwise),
+        (
+            "Rectangle with swapped edges",
+            vec![record(EMR_RECTANGLE, &[30, 50, 10, 20])],
+            counterclockwise,
+        ),
+        (
+            "Clockwise rectangle",
+            vec![direction(AD_CLOCKWISE), rectangle()],
+            clockwise,
+        ),
+        (
+            "Counterclockwise rectangle",
+            vec![
+                direction(AD_CLOCKWISE),
+                direction(AD_COUNTERCLOCKWISE),
+                rectangle(),
+            ],
+            counterclockwise,
+        ),
+        (
+            "Rotated rectangle",
+            vec![set_world(ROTATION), record(EMR_RECTANGLE, &[0, 0, 50, 100])],
+            "M 30 40 L 0 0 L -80 60 L -50 100 Z",
+        ),
+        (
+            "Ellipse",
+            vec![ellipse()],
+            concat!(
+                "M 200 200 C 200 89 155 0 100 0 C 44 0 0 89 0 200",
+                " C 0 310 44 400 100 400 C 155 400 200 310 200 200 Z",
+            ),
+        ),
+        (
+            "Clockwise ellipse",
+            vec![direction(AD_CLOCKWISE), ellipse()],
+            concat!(
+                "M 200 200 C 200 310 155 400 100 400 C 44 400 0 310 0 200",
+                " C 0 89 44 0 100 0 C 155 0 200 89 200 200 Z",
+            ),
+        ),
+        (
+            "Polygons, of which one has a single corner and one has none",
+            vec![record(EMR_POLYPOLYGON16, &[
+                0,
+                0,
+                100,
+                100,
+                4,
+                6,
+                2,
+                1,
+                0,
+                3,
+                point_s(1, 1),
+                point_s(2, 2),
+                point_s(3, 3),
+                point_s(4, 4),
+                point_s(5, 5),
+                point_s(6, 4),
+            ])],
+            "M 1 1 L 2 2 Z M 4 4 L 5 5 L 6 4 Z",
+        ),
+        (
+            "Rectangle between lines",
+            vec![
+                record(EMR_MOVETOEX, &[1, 2]),
+                record(EMR_LINETO, &[3, 4]),
+                rectangle(),
+                record(EMR_LINETO, &[5, 6]),
+            ],
+            concat!(
+                "M 1 2 L 3 4 M 30 20 L 10 20 L 10 50 L 30 50 Z",
+                " M 3 4 L 5 6",
+            ),
+        ),
+        (
+            "Shapes without an outline between lines",
+            vec![
+                record(EMR_MOVETOEX, &[1, 2]),
+                record(EMR_LINETO, &[3, 4]),
+                record(EMR_ELLIPSE, &[5, 5, 5, 9]),
+                points(EMR_POLYGON, &[(7, 7)]),
+                record(EMR_LINETO, &[5, 6]),
+            ],
+            "M 1 2 L 3 4 L 5 6",
+        ),
+    ];
+
+    for (desc, shapes, expected) in cases {
+        for draw_path in [EMR_FILLPATH, EMR_STROKEPATH, EMR_STROKEANDFILLPATH] {
+            let mut records = vec![record(EMR_BEGINPATH, &[])];
+            records.extend_from_slice(&shapes);
+            records.push(record(EMR_ENDPATH, &[]));
+            records.push(record(draw_path, &[0, 0, 100, 100]));
+            let svg = draw(records);
+
+            // The figures that lines leave open are closed for the fill.
+            let expected = if draw_path == EMR_STROKEANDFILLPATH {
+                match desc {
+                    "Rectangle between lines" => concat!(
+                        "M 1 2 L 3 4 Z M 30 20 L 10 20 L 10 50 L 30 50 Z",
+                        " M 3 4 L 5 6 Z",
+                    )
+                    .to_owned(),
+                    "Shapes without an outline between lines" => {
+                        format!("{expected} Z")
+                    }
+                    _ => expected.to_owned(),
+                }
+            } else {
+                expected.to_owned()
+            };
+
+            assert_eq!(attributes(&svg, "d"), [expected], "{desc}: {svg}");
+            // The shapes are part of the path only.
+            assert_eq!(attributes(&svg, "id").len(), 1, "{desc}: {svg}");
+        }
+    }
+}
+
+#[test]
+fn an_aborted_path_drops_its_closed_shapes() {
+    let svg = draw(vec![
+        record(EMR_BEGINPATH, &[]),
+        record(EMR_RECTANGLE, &[10, 20, 30, 50]),
+        record(EMR_ABORTPATH, &[]),
+        record(EMR_STROKEPATH, &[0, 0, 100, 100]),
+    ]);
+
+    assert!(attributes(&svg, "id").is_empty(), "{svg}");
 }
 
 #[test]
@@ -668,7 +828,7 @@ fn restoring_a_device_context_restores_the_selected_objects() {
     let cases = [
         (None, ["#0000FF", "#0000FF"]),
         (Some(-1), ["#FF0000", "#FF0000"]),
-        (Some(-2), ["#000000", "#000000"]),
+        (Some(-2), ["#000000", "#FFFFFF"]),
     ];
 
     for (saved_dc, expected) in cases {
@@ -1051,6 +1211,139 @@ fn a_font_turns_the_baseline_and_the_characters() {
 
         assert_eq!(attributes(&svg, "transform"), transform, "{svg}");
         assert_eq!(attributes(&svg, "rotate"), rotate, "{svg}");
+    }
+}
+
+#[test]
+fn text_follows_the_transform() {
+    const QUARTER_TURN: [f32; 6] = [0.0, 1.0, -1.0, 0.0, 0.0, 0.0];
+    const MIRROR_Y: [f32; 6] = [1.0, 0.0, 0.0, -1.0, 0.0, 100.0];
+
+    let y_up = || {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[100, -100]),
+            record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+        ]
+    };
+    let with = |mut records: Vec<Vec<u8>>, world: [f32; 6]| {
+        records.push(set_world(world));
+        records
+    };
+
+    // Text at (10, 20) in a font of 20 units.
+    // Device coordinates are truncated: 79 stands for 79.99.
+    // (description, records, transform in the compatible and in the
+    // advanced graphics mode, font size)
+    let cases = [
+        (
+            "Moved",
+            vec![set_world([1.0, 0.0, 0.0, 1.0, 5.0, 7.0])],
+            None,
+            None,
+            "20",
+        ),
+        (
+            "Scaled",
+            vec![set_world([2.0, 0.0, 0.0, 2.0, 0.0, 0.0])],
+            None,
+            None,
+            "40",
+        ),
+        (
+            "Rotated",
+            vec![set_world(ROTATION)],
+            Some("matrix(0.6 0.8 -0.8 0.6 -10 20)"),
+            Some("matrix(0.6 0.8 -0.8 0.6 -10 20)"),
+            "20",
+        ),
+        (
+            "Quarter turn, scaled",
+            vec![set_world(QUARTER_TURN.map(|v| v * 2.0))],
+            Some("matrix(0 1 -1 0 -40 20)"),
+            Some("matrix(0 1 -1 0 -40 20)"),
+            "40",
+        ),
+        (
+            "Mirrored",
+            vec![set_world(MIRROR_Y)],
+            Some("matrix(1 0 0 -1 10 80)"),
+            Some("matrix(1 0 0 -1 10 80)"),
+            "20",
+        ),
+        // Only the advanced mode mirrors text along with the mapping.
+        (
+            "y axis pointing up",
+            y_up(),
+            None,
+            Some("matrix(1 0 0 -1 10 80)"),
+            "20",
+        ),
+        (
+            "Rotated on a y axis pointing up",
+            with(y_up(), ROTATION),
+            Some("matrix(0.6 -0.8 0.8 0.6 -10 79)"),
+            Some("matrix(0.6 -0.8 -0.8 -0.6 -10 79)"),
+            "20",
+        ),
+        (
+            "Mirrored back on a y axis pointing up",
+            with(y_up(), MIRROR_Y),
+            Some("matrix(1 0 0 -1 10 20)"),
+            None,
+            "20",
+        ),
+    ];
+
+    for (desc, records, compatible, advanced, size) in cases {
+        for (mode, matrix) in
+            [(GM_COMPATIBLE, compatible), (GM_ADVANCED, advanced)]
+        {
+            // (escapement, turn of the font)
+            for (escapement, turn) in [(0, ""), (900, "rotate(-90, 0 0)")] {
+                let mut records = records.clone();
+                records.push(create_font(-20, escapement, escapement));
+                records.push(record(EMR_SELECTOBJECT, &[1]));
+                records.push(text_in_mode(mode, 10, 20));
+                let svg = draw(records);
+                let transform = attributes(&svg, "transform");
+                let desc = format!("{desc}, mode {mode}: {svg}");
+
+                assert_eq!(attributes(&svg, "font-size"), [size], "{desc}");
+
+                let Some(matrix) = matrix else {
+                    // The text keeps its position as attributes.
+                    assert_eq!(
+                        transform.len(),
+                        usize::from(escapement != 0),
+                        "{desc}",
+                    );
+                    assert!(!svg.contains("matrix"), "{desc}");
+                    assert_ne!(attributes(&svg, "x"), ["0"], "{desc}");
+                    continue;
+                };
+
+                assert_eq!(
+                    transform,
+                    [format!("{matrix} {turn}").trim_end()],
+                    "{desc}",
+                );
+                assert_eq!(attributes(&svg, "x"), ["0"], "{desc}");
+                assert_eq!(attributes(&svg, "y"), ["0"], "{desc}");
+            }
+        }
+    }
+
+    // A transform without an area or out of range has no orientation.
+    for world in [
+        [0.0; 6],
+        [1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+        [f32::MAX, f32::MAX, -f32::MAX, f32::MAX, 0.0, 0.0],
+        [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0],
+    ] {
+        let svg = draw(vec![set_world(world), text(10, 20)]);
+
+        assert!(attributes(&svg, "transform").is_empty(), "{world:?}: {svg}");
     }
 }
 

@@ -61,6 +61,11 @@ impl XForm {
             || (self.m11 == 0.0 && self.m22 == 0.0)
     }
 
+    /// Whether the transform neither turns, mirrors nor shears.
+    pub(crate) fn is_upright(&self) -> bool {
+        self.m11 > 0.0 && self.m12 == 0.0 && self.m21 == 0.0 && self.m22 > 0.0
+    }
+
     /// Returns the transform that applies `self` first and `next` second.
     pub(crate) fn then(&self, next: &Self) -> Self {
         Self {
