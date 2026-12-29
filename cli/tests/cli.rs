@@ -136,16 +136,36 @@ fn failure_keeps_a_link_at_the_output_path() {
     assert_eq!(fs::read(dir.join("target.svg")).unwrap(), EXISTING);
 }
 
+/// Lists the names in `dir`, to find temporary files that were left behind.
+#[cfg(unix)]
+fn names(dir: &Path) -> Vec<String> {
+    let mut names = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// A file size limit of zero makes every write to a regular file fail.
 #[cfg(unix)]
 #[test]
-fn a_failed_write_removes_only_a_regular_file() {
-    let dir = test_dir("a_failed_write_removes_only_a_regular_file");
+fn a_failed_write_keeps_what_existed() {
+    let dir = test_dir("a_failed_write_keeps_what_existed");
     fs::write(dir.join("in.emf"), valid_emf()).unwrap();
+    fs::write(dir.join("existing.svg"), EXISTING).unwrap();
     fs::write(dir.join("target.svg"), EXISTING).unwrap();
     std::os::unix::fs::symlink("target.svg", dir.join("link.svg")).unwrap();
+    let before = names(&dir);
 
-    for path in ["regular.svg", "link.svg"] {
+    for path in ["new.svg", "existing.svg", "link.svg"] {
         let output = Command::new("sh")
             .current_dir(&dir)
             .env_remove("RUST_LOG")
@@ -161,10 +181,87 @@ fn a_failed_write_removes_only_a_regular_file() {
             "{path}: {}",
             stderr(&output)
         );
+        assert_eq!(names(&dir), before, "{path}");
     }
 
-    assert!(!dir.join("regular.svg").exists());
+    assert_eq!(fs::read(dir.join("existing.svg")).unwrap(), EXISTING);
+    assert_eq!(fs::read(dir.join("target.svg")).unwrap(), EXISTING);
     assert!(dir.join("link.svg").is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_keeps_links_and_permissions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = test_dir("replacing_keeps_links_and_permissions");
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("in.emf"), valid_emf()).unwrap();
+    fs::write(dir.join("sub/target.svg"), EXISTING).unwrap();
+    set_mode(&dir.join("sub/target.svg"), 0o640);
+    symlink("sub/target.svg", dir.join("link.svg")).unwrap();
+    symlink("sub/new.svg", dir.join("dangling.svg")).unwrap();
+
+    for (path, target) in
+        [("link.svg", "sub/target.svg"), ("dangling.svg", "sub/new.svg")]
+    {
+        let output = run(&dir, &["-i", "in.emf", "-o", path]);
+
+        assert!(output.status.success(), "{path}: {}", stderr(&output));
+        assert!(dir.join(path).is_symlink(), "{path}");
+        let svg = fs::read_to_string(dir.join(target)).unwrap();
+        assert!(svg.ends_with("</svg>"), "{path}: {svg}");
+    }
+
+    let metadata = fs::metadata(dir.join("sub/target.svg")).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+    assert_eq!(names(&dir), ["dangling.svg", "in.emf", "link.svg", "sub"]);
+    assert_eq!(names(&dir.join("sub")), ["new.svg", "target.svg"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_output_is_not_replaced() {
+    let dir = test_dir("a_read_only_output_is_not_replaced");
+    let existing = dir.join("existing.svg");
+    fs::write(dir.join("in.emf"), valid_emf()).unwrap();
+    fs::write(&existing, EXISTING).unwrap();
+    set_mode(&existing, 0o444);
+
+    // Permissions do not bind root.
+    if fs::OpenOptions::new().write(true).open(&existing).is_ok() {
+        return;
+    }
+
+    let output = run(&dir, &["-i", "in.emf", "-o", "existing.svg"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("failed to write existing.svg"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read(&existing).unwrap(), EXISTING);
+}
+
+#[cfg(unix)]
+#[test]
+fn writes_an_existing_output_in_a_read_only_directory() {
+    let dir = test_dir("writes_an_existing_output_in_a_read_only_directory");
+    let locked = dir.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(dir.join("in.emf"), valid_emf()).unwrap();
+    fs::write(locked.join("out.svg"), EXISTING).unwrap();
+    set_mode(&locked, 0o555);
+
+    let output = run(&dir, &["-i", "in.emf", "-o", "locked/out.svg"]);
+
+    // The next run could not clean up otherwise.
+    set_mode(&locked, 0o755);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let svg = fs::read_to_string(locked.join("out.svg")).unwrap();
+    assert!(svg.ends_with("</svg>"), "{svg}");
 }
 
 #[test]
