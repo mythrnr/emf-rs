@@ -163,9 +163,12 @@ Converts parsed records into an output format.
     `EmfPlusPlayer` traits, with the SVG generation logic for each
     record. Line and curve records build their path data and pass it to
     `draw_figures`, which extends the path inside of a path bracket and
-    strokes the figures right away outside of one. Rectangles, ellipses
-    and polygons add closed figures to the path (`extend_path`), or are
-    elements of their own outside of a path bracket.
+    strokes the figures right away outside of one. Rectangles, ellipses,
+    polygons, pies and chords add closed figures to the path
+    (`extend_path`), or are elements of their own outside of a path
+    bracket.
+  - `arc.rs` — the geometry of elliptical arcs, which become Bezier
+    curves so that they can be transformed point by point.
   - `clip.rs` — `Clip`: the clipping region and the metaregion as
     `clipPath` elements that refer to each other. Only `RGN_XOR` is
     approximated. The rectangles of EMR_EXTSELECTCLIPRGN are taken as

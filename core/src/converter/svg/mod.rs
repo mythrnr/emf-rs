@@ -1,3 +1,4 @@
+mod arc;
 mod bitmap;
 mod clip;
 mod document;
@@ -20,6 +21,7 @@ use crate::{
             point_s_to_point_l,
         },
         svg::{
+            arc::{Ellipse, Position, sweep_between},
             clip::{Clip, Shape},
             node::{Data, Node},
             util::{
@@ -494,6 +496,154 @@ impl SVGPlayer {
                     point(KAPPA * x - y, x + KAPPA * y),
                     point(-y, x),
                 ])
+            })
+            .close()
+    }
+
+    /// Returns the coordinates of `position` in path data. They are rounded
+    /// instead of cut off, because the ends of an arc rarely are integers.
+    fn path_position(&self, (x, y): Position) -> String {
+        let (x, y) = self.context.transform(x, y);
+
+        format!("{} {}", x.round() as i32, y.round() as i32)
+    }
+
+    /// Adds an arc of `ellipse` to `data`, which ends at the start of it.
+    fn append_arc(
+        &self,
+        data: Data,
+        ellipse: &Ellipse,
+        start: f64,
+        sweep: f64,
+    ) -> Data {
+        ellipse.curves(start, sweep).into_iter().fold(data, |data, curve| {
+            data.curve_to(Vec::from(curve.map(|v| self.path_position(v))))
+        })
+    }
+
+    /// Returns the ellipse of a record with the start and the sweep of the
+    /// arc between two radials, or `None` for an ellipse that is flat.
+    fn arc_between(
+        &self,
+        rect: &RectL,
+        start: &PointL,
+        end: &PointL,
+    ) -> Option<(Ellipse, f64, f64)> {
+        let ellipse = Ellipse::within(rect)?;
+        // The direction is the one on the device, unless a world transform
+        // mirrors the arc.
+        let direction = match (
+            self.context.graphics_environment.drawing.arc_direction,
+            self.context.is_page_mirrored(),
+        ) {
+            (ArcDirection::AD_CLOCKWISE, true) => {
+                ArcDirection::AD_COUNTERCLOCKWISE
+            }
+            (ArcDirection::AD_COUNTERCLOCKWISE, true) => {
+                ArcDirection::AD_CLOCKWISE
+            }
+            (direction, false) => direction,
+        };
+        let start = ellipse.angle_towards(start);
+        let end = ellipse.angle_towards(end);
+
+        Some((ellipse, start, sweep_between(start, end, direction)))
+    }
+
+    /// Draws a line from the current position to the start of an arc and the
+    /// arc itself, whose end becomes the current position.
+    fn draw_arc_to(
+        &mut self,
+        record_number: usize,
+        ellipse: &Ellipse,
+        start: f64,
+        sweep: f64,
+    ) {
+        let data = self
+            .figure_from_current_position()
+            .line_to(self.path_position(ellipse.point(start)));
+        let figures = self.append_arc(data, ellipse, start, sweep);
+        let (x, y) = ellipse.point(start + sweep);
+        let end = PointL { x: x.round() as i32, y: y.round() as i32 };
+
+        self.context.graphics_environment.drawing.current_position =
+            end.clone();
+        self.draw_figures(record_number, &figures, Some(end));
+    }
+
+    /// Fills and strokes a closed figure, or adds it to the path that is
+    /// under construction.
+    fn draw_closed_figure(&mut self, record_number: usize, outline: &Data) {
+        if self.context.graphics_environment.drawing.path_bracket {
+            self.extend_path(outline);
+            return;
+        }
+
+        let stroke = self.current_stroke();
+        let fill = self.current_fill();
+        let fill_rule = polygon_fill_rule(
+            self.context.graphics_environment.drawing.polyfill_mode,
+        );
+        let path = Node::new("path")
+            .set("fill", fill)
+            .set("fill-rule", fill_rule)
+            .set("d", outline.to_string());
+        let path = stroke.set_props(&self.context, path);
+
+        self.push_element(record_number, path);
+    }
+
+    /// Returns the outline of `rect` with corners that are quarters of an
+    /// ellipse of the size `corner`.
+    fn round_rectangle_outline(&self, rect: &RectL, corner: &SizeL) -> Data {
+        use core::f64::consts::FRAC_PI_2;
+
+        let area = Area::from(rect);
+        // `SizeL` stores negative sizes as their u32 bit pattern.
+        let radius = |size: u32, side: u32| {
+            f64::from(size.cast_signed().unsigned_abs().min(side)) / 2.0
+        };
+        let radii =
+            (radius(corner.cx, area.width()), radius(corner.cy, area.height()));
+
+        if radii.0 == 0.0 || radii.1 == 0.0 {
+            return self.rectangle_outline(rect);
+        }
+
+        let left = f64::from(area.left) + radii.0;
+        let top = f64::from(area.top) + radii.1;
+        let right = f64::from(area.right) - radii.0;
+        let bottom = f64::from(area.bottom) - radii.1;
+        // The centers of the corners with the angle at which their quarter
+        // starts, clockwise from the top right one.
+        let mut corners = [
+            ((right, top), -FRAC_PI_2),
+            ((right, bottom), 0.0),
+            ((left, bottom), FRAC_PI_2),
+            ((left, top), 2.0 * FRAC_PI_2),
+        ];
+        let sweep =
+            match self.context.graphics_environment.drawing.arc_direction {
+                ArcDirection::AD_CLOCKWISE => FRAC_PI_2,
+                ArcDirection::AD_COUNTERCLOCKWISE => {
+                    corners.reverse();
+                    -FRAC_PI_2
+                }
+            };
+
+        corners
+            .into_iter()
+            .fold(Data::new(), |data, (center, angle)| {
+                let start = if sweep < 0.0 { angle + FRAC_PI_2 } else { angle };
+                let ellipse = Ellipse { center, radii };
+                let position = self.path_position(ellipse.point(start));
+                let data = if data.is_empty() {
+                    data.move_to(position)
+                } else {
+                    data.line_to(position)
+                };
+
+                self.append_arc(data, &ellipse, start, sweep)
             })
             .close()
     }
@@ -1144,11 +1294,39 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn angle_arc(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_ANGLEARC,
     ) -> Result<Self, PlayError> {
-        info!("EMR_ANGLEARC: not implemented");
+        const FULL_TURN: f32 = 360.0;
+
+        let EMR_ANGLEARC { center, radius, start_angle, sweep_angle, .. } =
+            record;
+
+        if !start_angle.is_finite() || !sweep_angle.is_finite() {
+            return Err(PlayError::invalid_record(format!(
+                "angles of EMR_ANGLEARC are not finite: start={start_angle}, \
+                 sweep={sweep_angle}",
+            )));
+        }
+
+        // Every turn after the first one covers it again.
+        let sweep = if sweep_angle.abs() > FULL_TURN {
+            sweep_angle % FULL_TURN + FULL_TURN.copysign(sweep_angle)
+        } else {
+            sweep_angle
+        };
+        // These angles run counterclockwise.
+        let start = -f64::from(start_angle % FULL_TURN).to_radians();
+        let sweep = -f64::from(sweep).to_radians();
+        let radius = f64::from(radius);
+        let ellipse = Ellipse {
+            center: (center.x.into(), center.y.into()),
+            radii: (radius, radius),
+        };
+
+        self.draw_arc_to(record_number, &ellipse, start, sweep);
+
         Ok(self)
     }
 
@@ -1158,11 +1336,24 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn arc(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_ARC,
     ) -> Result<Self, PlayError> {
-        info!("EMR_ARC: not implemented");
+        let Some((ellipse, start, sweep)) =
+            self.arc_between(&record.bx, &record.start, &record.end)
+        else {
+            info!("EMR_ARC is skipped because it has no extent.");
+
+            return Ok(self);
+        };
+        let data =
+            Data::new().move_to(self.path_position(ellipse.point(start)));
+        let figures = self.append_arc(data, &ellipse, start, sweep);
+
+        // The current position is neither used nor updated.
+        self.draw_figures(record_number, &figures, None);
+
         Ok(self)
     }
 
@@ -1172,11 +1363,20 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn arc_to(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_ARCTO,
     ) -> Result<Self, PlayError> {
-        info!("EMR_ARCTO: not implemented");
+        let Some((ellipse, start, sweep)) =
+            self.arc_between(&record.bx, &record.start, &record.end)
+        else {
+            info!("EMR_ARCTO is skipped because it has no extent.");
+
+            return Ok(self);
+        };
+
+        self.draw_arc_to(record_number, &ellipse, start, sweep);
+
         Ok(self)
     }
 
@@ -1186,11 +1386,23 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn chord(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_CHORD,
     ) -> Result<Self, PlayError> {
-        info!("EMR_CHORD: not implemented");
+        let Some((ellipse, start, sweep)) =
+            self.arc_between(&record.bx, &record.start, &record.end)
+        else {
+            info!("EMR_CHORD is skipped because it has no extent.");
+
+            return Ok(self);
+        };
+        let data =
+            Data::new().move_to(self.path_position(ellipse.point(start)));
+        let outline = self.append_arc(data, &ellipse, start, sweep).close();
+
+        self.draw_closed_figure(record_number, &outline);
+
         Ok(self)
     }
 
@@ -1463,11 +1675,26 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn pie(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_PIE,
     ) -> Result<Self, PlayError> {
-        info!("EMR_PIE: not implemented");
+        let Some((ellipse, start, sweep)) =
+            self.arc_between(&record.bx, &record.start, &record.end)
+        else {
+            info!("EMR_PIE is skipped because it has no extent.");
+
+            return Ok(self);
+        };
+        let data =
+            Data::new().move_to(self.path_position(ellipse.point(start)));
+        let outline = self
+            .append_arc(data, &ellipse, start, sweep)
+            .line_to(self.path_position(ellipse.center))
+            .close();
+
+        self.draw_closed_figure(record_number, &outline);
+
         Ok(self)
     }
 
@@ -2199,11 +2426,14 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn round_rect(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_ROUNDRECT,
     ) -> Result<Self, PlayError> {
-        info!("EMR_ROUNDRECT: not implemented");
+        let outline = self.round_rectangle_outline(&record.bx, &record.corner);
+
+        self.draw_closed_figure(record_number, &outline);
+
         Ok(self)
     }
 

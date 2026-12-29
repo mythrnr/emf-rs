@@ -46,6 +46,14 @@ impl PlaybackDeviceContext {
         }
     }
 
+    /// Whether the mapping of the window to the viewport flips one of the
+    /// axes, which reverses the direction in which angles grow.
+    pub fn is_page_mirrored(&self) -> bool {
+        let page = self.page_transform();
+
+        (page.m11 < 0.0) != (page.m22 < 0.0)
+    }
+
     /// Returns M11, M12, M21 and M22 of the transform that turns, mirrors
     /// or shears text, or `None` for upright text. It leaves out the scale,
     /// which the font size already contains.
