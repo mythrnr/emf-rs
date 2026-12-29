@@ -39,7 +39,13 @@ const EMR_EXCLUDECLIPRECT: u32 = 0x0000_001D;
 const EMR_INTERSECTCLIPRECT: u32 = 0x0000_001E;
 const EMR_SELECTCLIPPATH: u32 = 0x0000_0043;
 const EMR_EXTSELECTCLIPRGN: u32 = 0x0000_004B;
+const EMR_ANGLEARC: u32 = 0x0000_0029;
 const EMR_ELLIPSE: u32 = 0x0000_002A;
+const EMR_ROUNDRECT: u32 = 0x0000_002C;
+const EMR_ARC: u32 = 0x0000_002D;
+const EMR_CHORD: u32 = 0x0000_002E;
+const EMR_PIE: u32 = 0x0000_002F;
+const EMR_ARCTO: u32 = 0x0000_0037;
 const EMR_LINETO: u32 = 0x0000_0036;
 const EMR_BEGINPATH: u32 = 0x0000_003B;
 const EMR_ENDPATH: u32 = 0x0000_003C;
@@ -2082,5 +2088,236 @@ fn bitmaps_are_clipped() {
             simple("10 10 20 20"),
             "{desc}: {svg}",
         );
+    }
+}
+
+const BOX: [i32; 4] = [0, 0, 100, 100];
+const TO_RIGHT: [i32; 2] = [200, 50];
+const TO_TOP: [i32; 2] = [50, -7];
+
+/// An arc record in `BOX` between two radials.
+fn arc(record_type: u32, start: [i32; 2], end: [i32; 2]) -> Vec<u8> {
+    record(record_type, &[&BOX[..], &start, &end].concat())
+}
+
+fn angle_arc(center: [i32; 2], radius: i32, start: f32, sweep: f32) -> Vec<u8> {
+    let angles = [start, sweep].map(|v| v.to_bits().cast_signed());
+
+    record(EMR_ANGLEARC, &[&center[..], &[radius], &angles].concat())
+}
+
+#[test]
+fn arcs_run_between_two_radials() {
+    const UP: &str = "C 100 22 78 0 50 0";
+
+    let clockwise = || record(EMR_SETARCDIRECTION, &[2]);
+    let y_up = || {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[100, -100]),
+            record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+            record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+        ]
+    };
+    let quarter = |record_type| arc(record_type, TO_RIGHT, TO_TOP);
+
+    // (description, records, path data)
+    let cases = [
+        ("Counterclockwise by default", vec![quarter(EMR_ARC)], {
+            format!("M 100 50 {UP}")
+        }),
+        (
+            "Clockwise",
+            vec![clockwise(), arc(EMR_ARC, TO_TOP, TO_RIGHT)],
+            "M 50 0 C 78 0 100 22 100 50".to_owned(),
+        ),
+        (
+            "The long way round",
+            vec![clockwise(), quarter(EMR_ARC)],
+            "M 100 50 C 100 78 78 100 50 100 C 22 100 0 78 0 50 C 0 22 22 0 \
+             50 0"
+                .to_owned(),
+        ),
+        (
+            "Equal radials draw the whole ellipse",
+            vec![arc(EMR_ARC, TO_RIGHT, TO_RIGHT)],
+            format!(
+                "M 100 50 {UP} C 22 0 0 22 0 50 C 0 78 22 100 50 100 C 78 100 \
+                 100 78 100 50"
+            ),
+        ),
+        (
+            "A y axis pointing up keeps the direction on the device",
+            [y_up(), vec![arc(EMR_ARC, TO_RIGHT, [50, 200])]].concat(),
+            format!("M 100 50 {UP}"),
+        ),
+        (
+            "A world transform mirrors the arc",
+            vec![
+                set_world([-1.0, 0.0, 0.0, 1.0, 100.0, 0.0]),
+                quarter(EMR_ARC),
+            ],
+            "M 0 50 C 0 22 22 0 50 0".to_owned(),
+        ),
+        (
+            "A rotation",
+            vec![
+                set_world([0.0, 1.0, -1.0, 0.0, 100.0, 0.0]),
+                quarter(EMR_ARC),
+            ],
+            "M 50 100 C 78 100 100 78 100 50".to_owned(),
+        ),
+        ("A chord", vec![quarter(EMR_CHORD)], format!("M 100 50 {UP} Z")),
+        ("A pie", vec![quarter(EMR_PIE)], format!("M 100 50 {UP} L 50 50 Z")),
+    ];
+
+    for (desc, records, expected) in cases {
+        assert_eq!(path_data(records), [expected], "{desc}");
+    }
+}
+
+#[test]
+fn chords_and_pies_are_filled() {
+    for (record_type, fill) in
+        [(EMR_ARC, "none"), (EMR_CHORD, "#FFFFFF"), (EMR_PIE, "#FFFFFF")]
+    {
+        let svg = draw(vec![arc(record_type, TO_RIGHT, TO_TOP)]);
+
+        assert_eq!(attributes(&svg, "fill"), [fill], "{svg}");
+        assert_eq!(attributes(&svg, "stroke"), ["#000000"], "{svg}");
+    }
+}
+
+#[test]
+fn some_arcs_continue_from_the_current_position() {
+    let move_to = || record(EMR_MOVETOEX, &[50, 50]);
+    let line_to = || record(EMR_LINETO, &[7, 7]);
+
+    // (description, record, its path data, start of the line that follows)
+    let cases = [
+        (
+            "EMR_ARC",
+            arc(EMR_ARC, TO_RIGHT, TO_TOP),
+            "M 100 50 C 100 22 78 0 50 0",
+            "50 50",
+        ),
+        (
+            "EMR_ARCTO",
+            arc(EMR_ARCTO, TO_RIGHT, TO_TOP),
+            "M 50 50 L 100 50 C 100 22 78 0 50 0",
+            "50 0",
+        ),
+        (
+            "EMR_ANGLEARC",
+            angle_arc([50, 50], 50, 0.0, 90.0),
+            "M 50 50 L 100 50 C 100 22 78 0 50 0",
+            "50 0",
+        ),
+        (
+            "EMR_ANGLEARC, clockwise",
+            angle_arc([50, 50], 50, 450.0, -90.0),
+            "M 50 50 L 50 0 C 78 0 100 22 100 50",
+            "100 50",
+        ),
+    ];
+
+    for (desc, arc, data, start) in cases {
+        assert_eq!(
+            path_data(vec![move_to(), arc.clone(), line_to()]),
+            [data.to_owned(), format!("M {start} L 7 7")],
+            "{desc}",
+        );
+
+        // In a path, the line continues the figure where the arc ends.
+        let line = if start == "50 50" { "M 50 50 L 7 7" } else { "L 7 7" };
+        assert_eq!(
+            path_data(stroked_path(&[move_to(), arc, line_to()])),
+            [if start == "50 50" {
+                format!("M 50 50 {data} {line}")
+            } else {
+                format!("{data} {line}")
+            }],
+            "{desc} in a path",
+        );
+    }
+}
+
+#[test]
+fn more_than_one_turn_is_drawn_once() {
+    let curves = |sweep| {
+        let data = path_data(vec![angle_arc([50, 50], 50, 0.0, sweep)]);
+        data[0].matches('C').count()
+    };
+
+    assert_eq!(curves(360.0), 4);
+    assert_eq!(curves(-360.0), 4);
+    assert_eq!(curves(450.0), 5);
+    assert!(curves(1.0e30) <= 8);
+
+    for (start, sweep) in [(f32::NAN, 90.0), (0.0, f32::INFINITY)] {
+        assert!(convert(vec![angle_arc([50, 50], 50, start, sweep)]).is_err());
+    }
+}
+
+#[test]
+fn rectangles_have_round_corners() {
+    const COUNTERCLOCKWISE: &str = "M 20 0 C 9 0 0 4 0 10 L 0 90 C 0 96 9 100 \
+                                    20 100 L 80 100 C 91 100 100 96 100 90 L \
+                                    100 10 C 100 4 91 0 80 0 Z";
+
+    let round =
+        |corner: [i32; 2]| record(EMR_ROUNDRECT, &[&BOX[..], &corner].concat());
+    // (description, records, path data)
+    let cases = [
+        ("Counterclockwise", vec![round([40, 20])], COUNTERCLOCKWISE),
+        ("A negative size", vec![round([-40, 20])], COUNTERCLOCKWISE),
+        (
+            "Clockwise",
+            vec![record(EMR_SETARCDIRECTION, &[2]), round([40, 20])],
+            "M 80 0 C 91 0 100 4 100 10 L 100 90 C 100 96 91 100 80 100 L 20 \
+             100 C 9 100 0 96 0 90 L 0 10 C 0 4 9 0 20 0 Z",
+        ),
+        (
+            "Corners larger than the rectangle",
+            vec![round([500, 500])],
+            "M 50 0 C 22 0 0 22 0 50 L 0 50 C 0 78 22 100 50 100 L 50 100 C \
+             78 100 100 78 100 50 L 100 50 C 100 22 78 0 50 0 Z",
+        ),
+        (
+            "Without corners",
+            vec![round([0, 20])],
+            "M 100 0 L 0 0 L 0 100 L 100 100 Z",
+        ),
+    ];
+
+    for (desc, records, expected) in cases {
+        assert_eq!(path_data(records), [expected], "{desc}");
+    }
+}
+
+#[test]
+fn round_shapes_extend_a_path() {
+    let shapes = [
+        arc(EMR_CHORD, TO_RIGHT, TO_TOP),
+        arc(EMR_PIE, TO_RIGHT, TO_TOP),
+        record(EMR_ROUNDRECT, &[0, 0, 100, 100, 40, 20]),
+    ];
+    let alone = shapes
+        .iter()
+        .map(|shape| path_data(vec![shape.clone()]).remove(0))
+        .collect::<Vec<_>>();
+
+    assert_eq!(path_data(stroked_path(&shapes)), [alone.join(" ")]);
+}
+
+#[test]
+fn flat_arcs_draw_nothing() {
+    for record_type in [EMR_ARC, EMR_ARCTO, EMR_CHORD, EMR_PIE] {
+        for size in [[0, 100], [100, 0]] {
+            let params = [&[0, 0][..], &size, &TO_RIGHT, &TO_TOP].concat();
+            let svg = draw(vec![record(record_type, &params)]);
+
+            assert!(!svg.contains("<path"), "{record_type}: {svg}");
+        }
     }
 }
