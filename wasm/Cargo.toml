@@ -36,6 +36,9 @@ console_error_panic_hook = { workspace = true, optional = true }
 [dev-dependencies]
 wasm-bindgen-test = { workspace = true }
 
+[lints]
+workspace = true
+
 [package.metadata.wasm-pack.profile.release]
 # `-Oz` strips unreachable wasm sections and re-runs `wasm-opt` size
 # passes on the bundle. The proposal whitelist matches Binaryen 116:
