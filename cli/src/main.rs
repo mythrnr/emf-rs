@@ -4,7 +4,7 @@ use std::{
     error::Error,
     fs::{self, File},
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -27,10 +27,10 @@ use tracing_subscriber::{
 struct Cli {
     /// The EMF file path to convert to SVG
     #[arg(short, long)]
-    input: String,
+    input: PathBuf,
     /// The destination file path to save converted SVG
     #[arg(short, long, default_value = "output.svg")]
-    output: String,
+    output: PathBuf,
     /// Omit logs except error log
     #[arg(short, long, conflicts_with = "verbose")]
     quiet: bool,
@@ -100,12 +100,12 @@ fn main() -> ExitCode {
 
     let _span = tracing::info_span!(
         "main",
-        input = %cli.input,
-        output = %cli.output,
+        input = %cli.input.display(),
+        output = %cli.output.display(),
     )
     .entered();
 
-    match run(cli.input.as_ref(), cli.output.as_ref()) {
+    match run(&cli.input, &cli.output) {
         Ok(()) => {
             tracing::info!("Converted successfully.");
             ExitCode::SUCCESS
