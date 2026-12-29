@@ -81,10 +81,15 @@ impl Player for MyPlayer {
         todo!()
     }
 
-    // Implement all required record handler methods...
+    // Override the handlers of the records to render. All others do nothing.
     // See `emf_core::converter::Player` for the full list.
-    # fn bit_blt(self, _: usize, _: EMR_BITBLT) -> Result<Self, PlayError> { Ok(self) }
-    // ...
+    fn bit_blt(
+        self,
+        _record_number: usize,
+        _record: EMR_BITBLT,
+    ) -> Result<Self, PlayError> {
+        Ok(self)
+    }
 }
 ```
 
