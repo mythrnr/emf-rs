@@ -20,8 +20,8 @@ use crate::{
             node::{Data, Node},
             util::{
                 Fill, Stroke, as_point_string_from_point_l,
-                as_point_string_from_point_s, color_from_color_ref,
-                polygon_fill_rule, text_align, text_baseline, url_string,
+                color_from_color_ref, polygon_fill_rule, text_align,
+                text_baseline, url_string,
             },
         },
     },
@@ -117,6 +117,8 @@ impl SVGPlayer {
     /// never restore a saved context, and keeps the stack within a few
     /// tens of megabytes.
     const MAX_SAVED_CONTEXTS: usize = 64 * 1024;
+    /// Corners that a polygon needs to add a figure to a path.
+    const MIN_POLYGON_CORNERS: usize = 2;
     /// Points that a polyline needs to draw a line. Leaving out shorter
     /// ones keeps a record of many tiny polylines from expanding into as
     /// many invisible elements.
@@ -161,6 +163,53 @@ impl SVGPlayer {
         self.document.push_element(record_number, path);
     }
 
+    /// Draws polygons, given by their corners in device coordinates: they
+    /// extend the path that is under construction, or are separate elements
+    /// outside of a path bracket.
+    fn draw_polygons(
+        &mut self,
+        record_number: usize,
+        polygons: &[Vec<PointL>],
+    ) {
+        if self.context.graphics_environment.drawing.path_bracket {
+            let figures = polygons
+                .iter()
+                .filter(|corners| corners.len() >= Self::MIN_POLYGON_CORNERS)
+                .fold(Data::new(), |data, corners| {
+                    data.append(&Self::polygon_outline(corners))
+                });
+
+            self.extend_path(&figures);
+            return;
+        }
+
+        let stroke = self.current_stroke();
+        let fill = self.current_fill();
+        let fill_rule = polygon_fill_rule(
+            self.context.graphics_environment.drawing.polyfill_mode,
+        );
+
+        for corners in polygons {
+            let polygon = Self::polygon_node(corners)
+                .set("fill", fill.as_str())
+                .set("fill-rule", fill_rule.as_str());
+            let polygon = stroke.set_props(&self.context, polygon);
+
+            self.document.push_element(record_number, polygon);
+        }
+    }
+
+    /// Adds closed figures to the path that is under construction. They do
+    /// not move the current position, so nothing continues from their end.
+    fn extend_path(&mut self, figures: &Data) {
+        if figures.is_empty() {
+            return;
+        }
+
+        self.path = core::mem::take(&mut self.path).append(figures);
+        self.path_end = None;
+    }
+
     /// Returns the start of the figure of a record that draws from the
     /// current position. This is a moveto, unless the path that is under
     /// construction ends there. Records such as EMR_POLYLINE extend the
@@ -201,8 +250,29 @@ impl SVGPlayer {
             );
         }
 
-        let corners = self.context.transform_corners(rect);
+        Self::polygon_node(&self.context.transform_corners(rect))
+    }
 
+    /// Returns the closed figure that connects `corners`, which are in
+    /// device coordinates.
+    fn polygon_outline(corners: &[PointL]) -> Data {
+        let Some((start, rest)) = corners.split_first() else {
+            return Data::new();
+        };
+
+        rest.iter()
+            .fold(
+                Data::new().move_to(format!("{} {}", start.x, start.y)),
+                |data, corner| {
+                    data.line_to(format!("{} {}", corner.x, corner.y))
+                },
+            )
+            .close()
+    }
+
+    /// Returns the element that connects `corners`, which are in device
+    /// coordinates.
+    fn polygon_node(corners: &[PointL]) -> Node {
         Node::new("polygon").set(
             "points",
             corners
@@ -213,11 +283,34 @@ impl SVGPlayer {
         )
     }
 
+    /// Returns the outline of `rect` as a figure of a path. Its direction
+    /// decides whether the winding fill mode leaves a hole where figures
+    /// overlap.
+    fn rectangle_outline(&self, rect: &RectL) -> Data {
+        let Area { left, top, right, bottom } = Area::from(rect);
+        let [left_top, right_top, right_bottom, left_bottom] =
+            self.context.transform_corners(&RectL { left, top, right, bottom });
+
+        Self::polygon_outline(&match self
+            .context
+            .graphics_environment
+            .drawing
+            .arc_direction
+        {
+            ArcDirection::AD_COUNTERCLOCKWISE => {
+                [right_top, left_top, left_bottom, right_bottom]
+            }
+            ArcDirection::AD_CLOCKWISE => {
+                [right_bottom, left_bottom, left_top, right_top]
+            }
+        })
+    }
+
     /// Returns the outline of the ellipse inside of `rect`, with a curve
     /// for each quarter. A curve can be transformed by its points, while an
     /// `ellipse` element has no way to express a rotation other than a
     /// transform, which would also distort its stroke.
-    fn ellipse_outline(&self, rect: &RectL) -> Data {
+    fn ellipse_outline(&self, rect: &RectL, direction: ArcDirection) -> Data {
         /// Distance of the control points from the ends of a quarter, which
         /// makes the curve follow a circle of radius 1.
         const KAPPA: f64 = 0.552_284_749_8;
@@ -226,6 +319,11 @@ impl SVGPlayer {
         let (rx, ry) =
             (f64::from(area.width()) / 2.0, f64::from(area.height()) / 2.0);
         let (cx, cy) = (f64::from(area.left) + rx, f64::from(area.top) + ry);
+        // The quarters below run clockwise, as the y axis points down.
+        let ry = match direction {
+            ArcDirection::AD_CLOCKWISE => ry,
+            ArcDirection::AD_COUNTERCLOCKWISE => -ry,
+        };
         let point = |x: f64, y: f64| {
             let (x, y) = self.context.transform(cx + x * rx, cy + y * ry);
 
@@ -288,12 +386,11 @@ impl SVGPlayer {
             dy: destination.top as f32,
             ..XForm::default()
         };
-        let XForm { m11, m12, m21, m22, dx, dy } =
-            origin.then(&self.context.xform);
-        let is_upright = m11 > 0.0 && m12 == 0.0 && m21 == 0.0 && m22 > 0.0;
-        let image = if is_upright {
+        let xform = origin.then(&self.context.xform);
+        let image = if xform.is_upright() {
             Self::place(image, &self.context.transform_rect(destination))
         } else {
+            let XForm { m11, m12, m21, m22, dx, dy } = xform;
             let area = Area::from(destination);
 
             image
@@ -893,6 +990,17 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
+        let drawing = &self.context.graphics_environment.drawing;
+
+        if drawing.path_bracket {
+            let outline =
+                self.ellipse_outline(&record.bx, drawing.arc_direction);
+
+            self.extend_path(&outline);
+
+            return Ok(self);
+        }
+
         let ellipse = if is_axis_aligned {
             Node::new("ellipse")
                 .set("cx", i32::midpoint(area.left, area.right).to_string())
@@ -900,8 +1008,10 @@ impl crate::converter::Player for SVGPlayer {
                 .set("rx", rx.to_string())
                 .set("ry", ry.to_string())
         } else {
-            Node::new("path")
-                .set("d", self.ellipse_outline(&record.bx).to_string())
+            let outline =
+                self.ellipse_outline(&record.bx, ArcDirection::AD_CLOCKWISE);
+
+            Node::new("path").set("d", outline.to_string())
         };
 
         let stroke = self.current_stroke();
@@ -965,6 +1075,22 @@ impl crate::converter::Player for SVGPlayer {
         let alignment = self.context.graphics_environment.text.text_alignment;
         let point =
             self.context.transform_point_l(&record.w_emr_text.reference);
+        // The transform of turned text moves it to its reference point, so
+        // that the text itself starts at the origin.
+        let (point, placement) = match self
+            .context
+            .text_orientation(record.i_graphics_mode)
+        {
+            Some([m11, m12, m21, m22]) => {
+                let PointL { x, y } = point;
+
+                (
+                    PointL { x: 0, y: 0 },
+                    Some(format!("matrix({m11} {m12} {m21} {m22} {x} {y})")),
+                )
+            }
+            None => (point, None),
+        };
 
         let text = Node::new("text")
             .set("x", point.x.to_string())
@@ -973,7 +1099,8 @@ impl crate::converter::Player for SVGPlayer {
             .set("dominant-baseline", text_baseline(alignment))
             .set("fill", color)
             .add(Node::new_text(record.w_emr_text.string_buffer));
-        let (text, styles) = font.set_props(&self.context, text, &point);
+        let (text, styles) =
+            font.set_props(&self.context, text, &point, placement);
         let text = text.set("style", styles.join(""));
 
         self.document.push_element(record_number, text);
@@ -1375,14 +1502,9 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = self.current_stroke();
-        let fill = self.current_fill();
-        let fill_rule = polygon_fill_rule(
-            self.context.graphics_environment.drawing.polyfill_mode,
-        );
-
         let mut a_point: VecDeque<_> = record.a_points.into();
         let mut current_point_index = 0;
+        let mut polygons = vec![];
 
         for i in 0..record.number_of_polygons {
             let Some(points_of_polygon) =
@@ -1399,7 +1521,7 @@ impl crate::converter::Player for SVGPlayer {
                 continue;
             }
 
-            let mut points = vec![];
+            let mut corners = vec![];
 
             for _ in 0..*points_of_polygon {
                 let Some(point) = a_point.pop_front() else {
@@ -1409,18 +1531,14 @@ impl crate::converter::Player for SVGPlayer {
                 };
 
                 let point = self.context.transform_point_s(&point);
-                points.push(as_point_string_from_point_s(&point));
+                corners.push(point_s_to_point_l(&point));
                 current_point_index += 1;
             }
 
-            let polygon = Node::new("polygon")
-                .set("fill", fill.as_str())
-                .set("fill-rule", fill_rule.as_str())
-                .set("points", points.join(" "));
-            let polygon = stroke.set_props(&self.context, polygon);
-
-            self.document.push_element(record_number, polygon);
+            polygons.push(corners);
         }
+
+        self.draw_polygons(record_number, &polygons);
 
         Ok(self)
     }
@@ -1591,13 +1709,7 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = self.current_stroke();
-        let fill = self.current_fill();
-        let fill_rule = polygon_fill_rule(
-            self.context.graphics_environment.drawing.polyfill_mode,
-        );
-
-        let mut points = vec![];
+        let mut corners = vec![];
 
         for i in 0..record.count {
             let Some(point) = record.a_points.get(i as usize) else {
@@ -1607,16 +1719,10 @@ impl crate::converter::Player for SVGPlayer {
             };
 
             let point = self.context.transform_point_l(point);
-            points.push(as_point_string_from_point_l(&point));
+            corners.push(point);
         }
 
-        let polygon = Node::new("polygon")
-            .set("fill", fill.as_str())
-            .set("fill-rule", fill_rule.as_str())
-            .set("points", points.join(" "));
-        let polygon = stroke.set_props(&self.context, polygon);
-
-        self.document.push_element(record_number, polygon);
+        self.draw_polygons(record_number, &[corners]);
 
         Ok(self)
     }
@@ -1636,13 +1742,7 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = self.current_stroke();
-        let fill = self.current_fill();
-        let fill_rule = polygon_fill_rule(
-            self.context.graphics_environment.drawing.polyfill_mode,
-        );
-
-        let mut points = vec![];
+        let mut corners = vec![];
 
         for i in 0..record.count {
             let Some(point) = record.a_points.get(i as usize) else {
@@ -1652,16 +1752,10 @@ impl crate::converter::Player for SVGPlayer {
             };
 
             let point = self.context.transform_point_s(point);
-            points.push(as_point_string_from_point_s(&point));
+            corners.push(point_s_to_point_l(&point));
         }
 
-        let polygon = Node::new("polygon")
-            .set("fill", fill.as_str())
-            .set("fill-rule", fill_rule.as_str())
-            .set("points", points.join(" "));
-        let polygon = stroke.set_props(&self.context, polygon);
-
-        self.document.push_element(record_number, polygon);
+        self.draw_polygons(record_number, &[corners]);
 
         Ok(self)
     }
@@ -1836,6 +1930,14 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_RECTANGLE,
     ) -> Result<Self, PlayError> {
+        if self.context.graphics_environment.drawing.path_bracket {
+            let outline = self.rectangle_outline(&record.bx);
+
+            self.extend_path(&outline);
+
+            return Ok(self);
+        }
+
         let stroke = self.current_stroke();
         let fill = self.current_fill();
         let fill_rule = polygon_fill_rule(

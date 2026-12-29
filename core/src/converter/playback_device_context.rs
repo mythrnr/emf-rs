@@ -16,6 +16,11 @@ impl PlaybackDeviceContext {
     /// Derives `xform` from the world transform and the mapping of the
     /// window to the viewport.
     pub fn apply_transformation(&mut self) {
+        self.xform = self.world_transform.then(&self.page_transform());
+    }
+
+    /// Maps page coordinates to device coordinates.
+    fn page_transform(&self) -> crate::parser::XForm {
         let PlaybackStateRegions { viewport, window } =
             &self.graphics_environment.regions;
 
@@ -31,16 +36,58 @@ impl PlaybackDeviceContext {
         // The mapping of a window to a viewport is
         //   device_x = (page_x - window.x) * sx + viewport.x
         //   device_y = (page_y - window.y) * sy + viewport.y
-        let page_transform = crate::parser::XForm {
+        crate::parser::XForm {
             m11: sx,
             m12: 0.0,
             m21: 0.0,
             m22: sy,
             dx: viewport.origin.x as f32 - window.origin.x as f32 * sx,
             dy: viewport.origin.y as f32 - window.origin.y as f32 * sy,
+        }
+    }
+
+    /// Returns M11, M12, M21 and M22 of the transform that turns, mirrors
+    /// or shears text, or `None` for upright text. It leaves out the scale,
+    /// which the font size already contains.
+    ///
+    /// Text of the compatible graphics mode stays readable when the mapping
+    /// of the window to the viewport flips an axis. In the advanced mode,
+    /// text conforms to the whole transform.
+    pub fn text_orientation(
+        &self,
+        mode: crate::parser::GraphicsMode,
+    ) -> Option<[f32; 4]> {
+        let xform = match mode {
+            crate::parser::GraphicsMode::GM_ADVANCED => self.xform.clone(),
+            crate::parser::GraphicsMode::GM_COMPATIBLE => {
+                let page = self.page_transform();
+
+                crate::parser::XForm {
+                    m11: if page.m11 < 0.0 { -1.0 } else { 1.0 },
+                    m22: if page.m22 < 0.0 { -1.0 } else { 1.0 },
+                    ..crate::parser::XForm::default()
+                }
+                .then(&self.xform)
+            }
         };
 
-        self.xform = self.world_transform.then(&page_transform);
+        if xform.is_upright() {
+            return None;
+        }
+
+        let scale = xform.calc_scale();
+
+        // A transform that flattens the text, or that is out of range, has
+        // no orientation.
+        if !scale.is_normal() {
+            return None;
+        }
+
+        // Adding zero turns a negative zero into a positive one.
+        let orientation = [xform.m11, xform.m12, xform.m21, xform.m22]
+            .map(|v| v / scale + 0.0);
+
+        orientation.iter().all(|v| v.is_finite()).then_some(orientation)
     }
 
     /// Returns the device area that `rect` covers. The transform has to be
@@ -238,7 +285,7 @@ impl Default for SelectedObject {
     fn default() -> Self {
         Self {
             dib: None,
-            brush: crate::parser::LogBrushEx::black_brush(),
+            brush: crate::parser::LogBrushEx::white_brush(),
             // color_space: None,
             // color_space_w: None,
             font: Arc::new(system_font()),
