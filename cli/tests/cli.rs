@@ -378,6 +378,54 @@ fn errors_name_the_file_that_failed() {
     }
 }
 
+/// Runs with file names that are not valid UTF-8.
+#[cfg(unix)]
+fn run_with_non_utf8_names(dir: &Path) -> Output {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    emf_cli(dir, &[])
+        .arg("-i")
+        .arg(OsStr::from_bytes(b"in-\xFF.emf"))
+        .arg("-o")
+        .arg(OsStr::from_bytes(b"out-\xFF.svg"))
+        .output()
+        .expect("should start emf-cli")
+}
+
+#[cfg(unix)]
+#[test]
+fn errors_name_a_file_whose_name_is_not_utf8() {
+    let dir = test_dir("errors_name_a_file_whose_name_is_not_utf8");
+
+    let expected =
+        format!("failed to read in-{}.emf", char::REPLACEMENT_CHARACTER);
+
+    let output = run_with_non_utf8_names(&dir);
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains(&expected), "{}", stderr(&output));
+}
+
+/// Limited to Linux because the file system of macOS refuses such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn converts_files_whose_names_are_not_utf8() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let dir = test_dir("converts_files_whose_names_are_not_utf8");
+    let svg = dir.join(OsStr::from_bytes(b"out-\xFF.svg"));
+    fs::write(dir.join(OsStr::from_bytes(b"in-\xFF.emf")), valid_emf())
+        .unwrap();
+
+    // The first run creates the output, the second one replaces it.
+    for _ in 0..2 {
+        let output = run_with_non_utf8_names(&dir);
+
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(fs::read_to_string(&svg).unwrap().ends_with("</svg>"));
+    }
+}
+
 /// As in `emf-cli --verbose ... 2>&1 | head -1`.
 #[test]
 fn converts_although_nobody_reads_the_log() {
