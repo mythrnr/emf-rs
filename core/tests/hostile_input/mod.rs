@@ -526,6 +526,36 @@ fn flatten_path_does_not_draw_the_path() {
     assert!(svg.contains("L 10 20 L 30 40"), "path data missing: {svg}");
 }
 
+/// Renderers follow the references between clip paths recursively.
+#[test]
+fn clip_paths_do_not_refer_to_each_other_without_a_limit() {
+    const EMR_OFFSETCLIPRGN: u32 = 0x0000_001A;
+    const EMR_SETMETARGN: u32 = 0x0000_001C;
+    const EMR_EXCLUDECLIPRECT: u32 = 0x0000_001D;
+
+    // (description, record that follows every excluded rectangle)
+    let cases = [
+        ("excluded", None),
+        ("moved", Some(record(EMR_OFFSETCLIPRGN, &[1, 1]))),
+        ("metaregion", Some(record(EMR_SETMETARGN, &[]))),
+    ];
+
+    for (desc, next) in cases {
+        let mut records = vec![];
+
+        for i in 0..1000 {
+            records.push(record(EMR_EXCLUDECLIPRECT, &[i, i, i + 1, i + 1]));
+            records.extend(next.clone());
+        }
+
+        records.push(record(crate::support::EMR_RECTANGLE, &[0, 0, 9, 9]));
+        let svg = convert(records).expect("conversion failed");
+
+        let count = svg.matches("<clipPath").count();
+        assert!((100..400).contains(&count), "{desc}: {count}");
+    }
+}
+
 #[test]
 fn repeated_hatched_fills_share_one_pattern() {
     let rectangle = record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]);

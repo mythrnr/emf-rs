@@ -27,6 +27,12 @@ const EMR_MODIFYWORLDTRANSFORM: u32 = 0x0000_0024;
 const EMR_SELECTOBJECT: u32 = 0x0000_0025;
 const EMR_CREATEPEN: u32 = 0x0000_0026;
 const EMR_CREATEBRUSHINDIRECT: u32 = 0x0000_0027;
+const EMR_OFFSETCLIPRGN: u32 = 0x0000_001A;
+const EMR_SETMETARGN: u32 = 0x0000_001C;
+const EMR_EXCLUDECLIPRECT: u32 = 0x0000_001D;
+const EMR_INTERSECTCLIPRECT: u32 = 0x0000_001E;
+const EMR_SELECTCLIPPATH: u32 = 0x0000_0043;
+const EMR_EXTSELECTCLIPRGN: u32 = 0x0000_004B;
 const EMR_ELLIPSE: u32 = 0x0000_002A;
 const EMR_LINETO: u32 = 0x0000_0036;
 const EMR_BEGINPATH: u32 = 0x0000_003B;
@@ -1425,4 +1431,281 @@ fn bounds_larger_than_i32_become_the_view_box() {
         let [x, y, ..] = area(&svg);
         assert!(!x.starts_with('-') && !y.starts_with('-'), "{svg}");
     }
+}
+
+const RGN_AND: i32 = 1;
+const RGN_OR: i32 = 2;
+const RGN_XOR: i32 = 3;
+const RGN_DIFF: i32 = 4;
+const RGN_COPY: i32 = 5;
+
+/// A clip path of a test document, without what does not affect the shape.
+#[derive(Debug, Eq, PartialEq)]
+struct ClipPath {
+    /// The clip path that limits this one.
+    within: Option<Box<ClipPath>>,
+    /// The shapes, each with the clip path that limits it.
+    shapes: Vec<(String, Option<Box<ClipPath>>)>,
+}
+
+/// Follows the reference in the first `clip-path` attribute of `markup`.
+fn clip_path(svg: &str, markup: &str) -> Option<Box<ClipPath>> {
+    let id = markup.split(r#"clip-path="url(#"#).nth(1)?.split(')').next()?;
+    let definition = svg
+        .split("<clipPath ")
+        .skip(1)
+        .find(|v| v.split('>').next().unwrap().contains(&format!("id=\"{id}")))
+        .unwrap_or_else(|| panic!("{id} is not defined: {svg}"))
+        .split("</clipPath>")
+        .next()?;
+    let (attributes_of_path, content) = definition.split_once('>')?;
+    let shapes = content
+        .split_inclusive('>')
+        .filter(|tag| !tag.starts_with("</"))
+        .map(|tag| {
+            let values = ["x", "y", "width", "height", "d", "clip-rule"]
+                .into_iter()
+                .chain(["transform"])
+                .flat_map(|name| attributes(tag, name))
+                .collect::<Vec<_>>();
+
+            (values.join(" "), clip_path(svg, tag))
+        })
+        .collect();
+
+    Some(Box::new(ClipPath {
+        within: clip_path(svg, attributes_of_path),
+        shapes,
+    }))
+}
+
+fn shape(values: &str) -> (String, Option<Box<ClipPath>>) {
+    (values.to_owned(), None)
+}
+
+/// A clip path of a single shape that nothing else limits.
+// The tests compare it with an optional clip path.
+#[allow(clippy::unnecessary_wraps)]
+fn simple(values: &str) -> Option<Box<ClipPath>> {
+    Some(Box::new(ClipPath { within: None, shapes: vec![shape(values)] }))
+}
+
+/// A path of a triangle that EMR_SELECTCLIPPATH then uses.
+fn clip_to_triangle(mode: i32) -> Vec<Vec<u8>> {
+    vec![
+        record(EMR_BEGINPATH, &[]),
+        points(EMR_POLYGON, &[(0, 0), (50, 0), (0, 50)]),
+        record(EMR_ENDPATH, &[]),
+        record(EMR_SELECTCLIPPATH, &[mode]),
+    ]
+}
+
+/// Combines the clipping region with rectangles.
+fn select_region(mode: i32, rects: &[[i32; 4]]) -> Vec<u8> {
+    let count = i32::try_from(rects.len()).expect("too many rectangles");
+    let mut params = vec![32 + 16 * count, mode];
+    params.extend([32, 1, count, 16 * count, 0, 0, 100, 100]);
+    params.extend(rects.iter().flatten());
+    record(EMR_EXTSELECTCLIPRGN, &params)
+}
+
+#[test]
+fn clipping_records_limit_what_is_drawn() {
+    const TRIANGLE: &str = "M 0 0 L 50 0 L 0 50 Z evenodd";
+    // Three times the view box, which is larger than what can show.
+    const ALL: &str = "-100 -100 300 300";
+    const ALL_OUTLINE: &str = "M -100 -100 L 200 -100 L 200 200 L -100 200 Z";
+
+    let intersect = |rect: [i32; 4]| record(EMR_INTERSECTCLIPRECT, &rect);
+    let nested = |within, shapes| Some(Box::new(ClipPath { within, shapes }));
+    let turn = || set_world([0.0, 1.0, -1.0, 0.0, 100.0, 0.0]);
+
+    // (description, records, expected)
+    let cases = [
+        ("No clipping", vec![], None),
+        ("A rectangle", vec![intersect([10, 20, 40, 60])], {
+            simple("10 20 30 40")
+        }),
+        (
+            "Two rectangles",
+            vec![intersect([10, 20, 40, 60]), intersect([20, 0, 90, 50])],
+            simple("20 20 20 30"),
+        ),
+        (
+            "Rectangles that have nothing in common",
+            vec![intersect([10, 10, 20, 20]), intersect([50, 50, 60, 60])],
+            simple("50 50 0 0"),
+        ),
+        (
+            "A quarter turn",
+            vec![turn(), intersect([10, 20, 40, 60])],
+            simple("40 10 40 30"),
+        ),
+        (
+            "A rotation",
+            vec![set_world(ROTATION), intersect([0, 0, 50, 50])],
+            simple("M 0 0 L 30 40 L -9 70 L -40 30 Z nonzero"),
+        ),
+        ("A path", clip_to_triangle(RGN_COPY), simple(TRIANGLE)),
+        (
+            "A path replaces a rectangle",
+            [vec![intersect([10, 20, 40, 60])], clip_to_triangle(RGN_COPY)]
+                .concat(),
+            simple(TRIANGLE),
+        ),
+        (
+            "A path within a rectangle",
+            [vec![intersect([10, 20, 40, 60])], clip_to_triangle(RGN_AND)]
+                .concat(),
+            nested(simple("10 20 30 40"), vec![shape(TRIANGLE)]),
+        ),
+        (
+            "A path in addition to a rectangle",
+            [vec![intersect([10, 20, 40, 60])], clip_to_triangle(RGN_OR)]
+                .concat(),
+            nested(None, vec![
+                (ALL.to_owned(), simple("10 20 30 40")),
+                shape(TRIANGLE),
+            ]),
+        ),
+        ("A path in addition to everything", clip_to_triangle(RGN_OR), None),
+        (
+            "Everything but a path",
+            clip_to_triangle(RGN_XOR),
+            simple(&format!("{ALL_OUTLINE} M 0 0 L 50 0 L 0 50 Z evenodd")),
+        ),
+        (
+            "Everything but a rectangle",
+            vec![record(EMR_EXCLUDECLIPRECT, &[10, 20, 40, 60])],
+            simple(&format!(
+                "{ALL_OUTLINE} M 10 20 L 40 20 L 40 60 L 10 60 Z evenodd"
+            )),
+        ),
+        (
+            "A region is not transformed",
+            vec![turn(), select_region(RGN_COPY, &[[10, 20, 40, 60]])],
+            simple("10 20 30 40"),
+        ),
+        (
+            "A region of two rectangles",
+            vec![select_region(RGN_COPY, &[[0, 0, 10, 10], [20, 0, 30, 10]])],
+            simple(
+                "M 0 0 L 10 0 L 10 10 L 0 10 Z M 20 0 L 30 0 L 30 10 L 20 10 \
+                 Z nonzero",
+            ),
+        ),
+        (
+            "A region without a rectangle hides everything",
+            vec![select_region(RGN_COPY, &[])],
+            simple("0 0 0 0"),
+        ),
+        (
+            "A rectangle without a region",
+            vec![
+                select_region(RGN_COPY, &[[0, 0, 50, 50]]),
+                select_region(RGN_DIFF, &[[10, 10, 20, 20]]),
+            ],
+            nested(simple("0 0 50 50"), vec![shape(&format!(
+                "{ALL_OUTLINE} M 10 10 L 20 10 L 20 20 L 10 20 Z evenodd"
+            ))]),
+        ),
+        (
+            "The default region",
+            vec![
+                intersect([10, 20, 40, 60]),
+                record(EMR_EXTSELECTCLIPRGN, &[0, RGN_COPY]),
+            ],
+            None,
+        ),
+        (
+            "A moved rectangle",
+            vec![
+                intersect([10, 20, 40, 60]),
+                set_world([2.0, 0.0, 0.0, 2.0, 50.0, 50.0]),
+                record(EMR_OFFSETCLIPRGN, &[5, -5]),
+            ],
+            simple("20 10 30 40"),
+        ),
+        (
+            "A moved path",
+            [clip_to_triangle(RGN_COPY), vec![record(EMR_OFFSETCLIPRGN, &[
+                5, -5,
+            ])]]
+            .concat(),
+            nested(None, vec![(
+                format!("{ALL} translate(5 -5)"),
+                simple(TRIANGLE),
+            )]),
+        ),
+        (
+            "The metaregion survives the default region",
+            vec![
+                intersect([10, 20, 40, 60]),
+                record(EMR_SETMETARGN, &[]),
+                intersect([20, 0, 90, 50]),
+                record(EMR_EXTSELECTCLIPRGN, &[0, RGN_COPY]),
+            ],
+            simple("10 20 30 40"),
+        ),
+        (
+            "The metaregion limits the clipping region",
+            [
+                vec![intersect([10, 20, 40, 60]), record(EMR_SETMETARGN, &[])],
+                clip_to_triangle(RGN_COPY),
+            ]
+            .concat(),
+            nested(simple(TRIANGLE), vec![shape("10 20 30 40")]),
+        ),
+        (
+            "Two paths",
+            [
+                clip_to_triangle(RGN_COPY),
+                vec![record(EMR_SETMETARGN, &[])],
+                clip_to_triangle(RGN_COPY),
+            ]
+            .concat(),
+            nested(simple(TRIANGLE), vec![(ALL.to_owned(), simple(TRIANGLE))]),
+        ),
+        (
+            "A restored context",
+            vec![
+                record(EMR_SAVEDC, &[]),
+                intersect([10, 20, 40, 60]),
+                record(EMR_RESTOREDC, &[-1]),
+            ],
+            None,
+        ),
+        (
+            "A path without figures",
+            vec![
+                record(EMR_BEGINPATH, &[]),
+                record(EMR_ENDPATH, &[]),
+                record(EMR_SELECTCLIPPATH, &[RGN_AND]),
+            ],
+            None,
+        ),
+    ];
+
+    for (desc, mut records, expected) in cases {
+        records.push(record(EMR_RECTANGLE, &[0, 0, 100, 100]));
+        let svg = draw(records);
+        let elements = svg.split("</defs>").last().unwrap();
+
+        assert_eq!(clip_path(&svg, elements), expected, "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn a_clipping_path_is_not_drawn() {
+    let mut records = clip_to_triangle(RGN_COPY);
+    records.push(record(EMR_STROKEPATH, &[0, 0, 100, 100]));
+    records.push(record(EMR_LINETO, &[10, 10]));
+    let svg = draw(records);
+
+    // Only the line, which is not part of a path any more.
+    assert_eq!(
+        svg.split("</defs>").last().unwrap().matches("<path").count(),
+        1
+    );
+    assert!(svg.contains(r#"d="M 0 0 L 10 10""#), "{svg}");
 }

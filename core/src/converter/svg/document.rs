@@ -11,6 +11,8 @@ pub(crate) struct Document {
     // Ids of the nodes that `identify` has handed out.
     content_ids: BTreeSet<String>,
     elements: String,
+    // The `clip-path` attribute of the group that is open in `elements`.
+    clip: Option<String>,
     // Tracks how many SVG elements have already been emitted under each
     // EMF record number. Records like POLYPOLYGON / POLYPOLYLINE expand
     // into multiple sub-shapes; without per-record counters they would
@@ -79,6 +81,30 @@ impl Document {
         (id, node)
     }
 
+    /// Clips the elements that are added from here on to `clip`, the value
+    /// of a `clip-path` attribute.
+    ///
+    /// The elements go into a group. An element with a transform would
+    /// apply it to a clip path of its own as well.
+    pub fn clip_to(&mut self, clip: Option<String>) {
+        if self.clip == clip {
+            return;
+        }
+
+        if self.clip.is_some() {
+            self.elements.push_str("</g>");
+        }
+
+        if let Some(clip) = &clip {
+            // A reference to an id needs no escaping.
+            self.elements.push_str(r#"<g clip-path=""#);
+            self.elements.push_str(clip);
+            self.elements.push_str(r#"">"#);
+        }
+
+        self.clip = clip;
+    }
+
     // The first emission for a record keeps `id="elem{N}"`; subsequent
     // emissions get `id="elem{N}-1"`, `id="elem{N}-2"`, ... The suffix
     // form lets call sites address individual sub-shapes (e.g. one
@@ -98,7 +124,9 @@ impl Document {
     }
 
     /// Serializes the document with the given `viewBox` attribute.
-    pub fn render(self, view_box: &str) -> String {
+    pub fn render(mut self, view_box: &str) -> String {
+        self.clip_to(None);
+
         let mut root = Node::new("svg")
             .set("xmlns", "http://www.w3.org/2000/svg")
             .set("viewBox", view_box);
@@ -193,6 +221,26 @@ mod tests {
         assert!(other.is_some());
         // Only `define` writes to the `defs` element.
         assert!(document.definitions.is_empty());
+    }
+
+    #[test]
+    fn groups_elements_with_the_same_clip_path() {
+        let mut document = Document::default();
+        let clip = |id: &str| Some(format!("url(#{id})"));
+
+        for (record_number, clip) in
+            [(1, None), (2, clip("a")), (3, clip("a")), (4, clip("b"))]
+        {
+            document.clip_to(clip);
+            document.push_element(record_number, Node::new("rect"));
+        }
+
+        assert!(document.render("0 0 1 2").ends_with(concat!(
+            r#"<rect id="elem1"></rect>"#,
+            r#"<g clip-path="url(#a)"><rect id="elem2"></rect>"#,
+            r#"<rect id="elem3"></rect></g>"#,
+            r#"<g clip-path="url(#b)"><rect id="elem4"></rect></g></svg>"#,
+        )),);
     }
 
     #[test]
