@@ -15,6 +15,9 @@ use wasm_bindgen::prelude::*;
 /// # Returns
 ///
 /// - SVG string (UTF-8)
+///
+/// # Errors
+///
 /// - On failure, returns a JsValue containing error details
 ///
 /// # Example
@@ -54,7 +57,7 @@ pub fn convert_emf_to_svg(buf: &[u8]) -> Result<String, JsValue> {
 ///
 /// - `level` - "error", "warn", "info", "debug" or "trace"
 ///
-/// # Returns
+/// # Errors
 ///
 /// - On an unknown level, returns a JsValue containing error details
 ///
@@ -85,6 +88,10 @@ pub fn set_log_level(level: &str) -> Result<(), JsValue> {
 }
 
 /// Sets the log level (no-op if `tracing` feature is disabled).
+///
+/// # Errors
+///
+/// - Never, the signature matches the one with the `tracing` feature
 #[cfg(not(feature = "tracing"))]
 #[wasm_bindgen(js_name = setLogLevel)]
 pub fn set_log_level(_: &str) -> Result<(), JsValue> {
