@@ -1223,6 +1223,58 @@ fn dashes_are_scaled_with_the_width_of_the_pen() {
 }
 
 #[test]
+fn wide_pens_keep_32bit_widths() {
+    // (window extent, viewport extent, logical width, expected stroke-width)
+    let cases = [
+        (100, 100, 40_000_u32, "40000"),
+        (10_000, 100, 40_000, "400"),
+        (10_000, 100, 70_000, "700"),
+        (100, 100, u32::MAX, "4294967295"),
+        (100, 100, 0, "1"),
+    ];
+
+    for (window, viewport, width, expected) in cases {
+        let svg = draw(vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[window, window]),
+            record(EMR_SETVIEWPORTEXTEX, &[viewport, viewport]),
+            record(EMR_EXTCREATEPEN, &[
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                width.cast_signed(),
+                0,
+                0x00FF_0000,
+                0,
+                0,
+            ]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_LINETO, &[3, 4]),
+        ]);
+
+        assert_eq!(
+            attributes(&svg, "stroke-width"),
+            [expected],
+            "window={window}, viewport={viewport}, width={width}: {svg}",
+        );
+    }
+
+    // EMR_CREATEPEN also converts a 32-bit LogPen width through LogPenEx.
+    let svg = draw(vec![
+        record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+        record(EMR_SETWINDOWEXTEX, &[10_000, 10_000]),
+        record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+        record(EMR_CREATEPEN, &[1, 0, 40_000, 0, 0]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_LINETO, &[3, 4]),
+    ]);
+    assert_eq!(attributes(&svg, "stroke-width"), ["400"], "{svg}");
+}
+
+#[test]
 fn a_font_turns_the_baseline_and_the_characters() {
     // (escapement, orientation, transform, rotate)
     let cases = [
