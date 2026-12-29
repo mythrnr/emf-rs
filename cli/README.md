@@ -34,8 +34,13 @@ Options:
   -V, --version          Print version
 ```
 
-The output file is written only after the conversion has succeeded. Logs go to
-standard error, so `--output /dev/stdout` can feed the SVG into a pipe.
+The output file is written only after the conversion has succeeded. An existing
+file is replaced in one step, so it survives a failed write, for example on a
+full disk. If its directory takes no new files, it is overwritten in place
+instead, with a warning.
+
+Logs go to standard error, so `--output /dev/stdout` can feed the SVG into a
+pipe.
 
 ## License
 

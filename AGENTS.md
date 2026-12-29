@@ -187,6 +187,8 @@ Converts parsed records into an output format.
   `--help` for the flags), log control via `tracing-subscriber` with
   `EnvFilter`. Logs go to stderr, and the output path is not touched
   until the conversion has succeeded.
+- `cli/src/output.rs` writes the SVG. An existing regular file is
+  replaced by renaming a temporary file, so a failed write keeps it.
 - `cli/tests/cli.rs` runs the binary and checks its exit code, the
   files it leaves behind, and its streams.
 

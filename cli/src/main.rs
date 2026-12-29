@@ -1,7 +1,9 @@
+mod output;
+
 use std::{
     error::Error,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::Path,
     process::ExitCode,
 };
@@ -118,7 +120,8 @@ fn main() -> ExitCode {
 /// Converts the file at `input` and writes the SVG to `output`.
 ///
 /// `output` is not touched before the conversion has succeeded, so a file
-/// that cannot be converted costs nothing that existed there.
+/// that cannot be converted costs nothing that existed there. See
+/// [`output::write`] for what a failed write leaves.
 fn run(input: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
     let read_error =
         |err: io::Error| format!("failed to read {}: {err}", input.display());
@@ -134,17 +137,7 @@ fn run(input: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
 
     let svg = emf_core::converter::convert_to_svg(emf.as_slice())?;
 
-    let mut file = File::create(output).map_err(|err| {
-        format!("failed to create {}: {err}", output.display())
-    })?;
-
-    if let Err(err) = file.write_all(&svg) {
-        remove_partial_output(output);
-
-        return Err(
-            format!("failed to write {}: {err}", output.display()).into()
-        );
-    }
+    output::write(output, &svg)?;
 
     Ok(())
 }
@@ -176,18 +169,4 @@ fn is_same_file(input: &Path, _source: &File, output: &Path) -> bool {
     fs::canonicalize(input).is_ok_and(|input| {
         fs::canonicalize(output).is_ok_and(|output| input == output)
     })
-}
-
-/// Removes the file that a failed write left at `output`.
-///
-/// Only a regular file is removed. The path can also name a device or a link,
-/// such as `/dev/stdout`, which existed before and must stay.
-fn remove_partial_output(output: &Path) {
-    if !fs::symlink_metadata(output).is_ok_and(|metadata| metadata.is_file()) {
-        return;
-    }
-
-    if let Err(err) = fs::remove_file(output) {
-        tracing::error!(%err, "failed to remove the incomplete output");
-    }
 }
