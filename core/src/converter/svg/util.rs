@@ -10,13 +10,17 @@ impl LogFont {
     /// Unit of the angles of a font.
     const TENTHS_PER_DEGREE: i32 = 10;
 
+    /// Applies the font to a `text` element at `point`. `placement` is the
+    /// transform of the text as a whole, around the turn of the font.
     pub fn set_props(
         &self,
         ctx: &PlaybackDeviceContext,
         mut elem: Node,
         point: &wmf_core::parser::PointL,
+        placement: Option<String>,
     ) -> (Node, Vec<String>) {
         let mut styles = vec![];
+        let mut transforms = Vec::from_iter(placement);
 
         if self.italic {
             styles.push("font-style: italic;".to_owned());
@@ -39,15 +43,16 @@ impl LogFont {
         };
 
         if self.escapement != 0 {
-            elem = elem.set(
-                "transform",
-                format!(
-                    "rotate({}, {} {})",
-                    self.escapement.saturating_neg() / Self::TENTHS_PER_DEGREE,
-                    point.x,
-                    point.y
-                ),
-            );
+            transforms.push(format!(
+                "rotate({}, {} {})",
+                self.escapement.saturating_neg() / Self::TENTHS_PER_DEGREE,
+                point.x,
+                point.y
+            ));
+        }
+
+        if !transforms.is_empty() {
+            elem = elem.set("transform", transforms.join(" "));
         }
 
         // `orientation` is the absolute angle of the characters, and the
@@ -363,13 +368,6 @@ pub fn text_baseline(value: u32) -> String {
 #[inline]
 pub fn as_point_string_from_point_l(
     point: &wmf_core::parser::PointL,
-) -> String {
-    format!("{},{}", point.x, point.y)
-}
-
-#[inline]
-pub fn as_point_string_from_point_s(
-    point: &wmf_core::parser::PointS,
 ) -> String {
     format!("{},{}", point.x, point.y)
 }

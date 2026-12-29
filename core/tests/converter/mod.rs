@@ -74,7 +74,7 @@ fn convert_to_svg_renders_records() {
                 crate::support::record(EMR_RECTANGLE, &[10, 20, 150, 120]),
                 crate::support::record(crate::support::EMR_EOF, &[0, 0]),
             ],
-            expected_svg: r##"<svg viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg"><rect fill="#000000" fill-rule="evenodd" height="100" id="elem1" stroke="#000000" stroke-dasharray="none" stroke-linecap="butt" stroke-linejoin="miter" stroke-opacity="1.00" stroke-width="1" width="140" x="10" y="20"></rect></svg>"##,
+            expected_svg: r##"<svg viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg"><rect fill="#FFFFFF" fill-rule="evenodd" height="100" id="elem1" stroke="#000000" stroke-dasharray="none" stroke-linecap="butt" stroke-linejoin="miter" stroke-opacity="1.00" stroke-width="1" width="140" x="10" y="20"></rect></svg>"##,
         },
     ];
 

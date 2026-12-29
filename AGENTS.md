@@ -161,7 +161,9 @@ Converts parsed records into an output format.
     `EmfPlusPlayer` traits, with the SVG generation logic for each
     record. Line and curve records build their path data and pass it to
     `draw_figures`, which extends the path inside of a path bracket and
-    strokes the figures right away outside of one.
+    strokes the figures right away outside of one. Rectangles, ellipses
+    and polygons add closed figures to the path (`extend_path`), or are
+    elements of their own outside of a path bracket.
   - `document.rs` — `Document`: the SVG document under construction.
     Serializes elements and definitions as they are added and assigns
     their ids. Nodes that others refer to get an id derived from their
