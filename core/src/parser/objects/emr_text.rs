@@ -54,7 +54,12 @@ pub struct EmrText {
     /// to output. The location of this field is specified by the value of
     /// offString in bytes from the start of this record. The number of
     /// characters is specified by the value of Chars.
+    ///
+    /// 8-bit characters are decoded as Windows-1252, because the record does
+    /// not tell their character set. See [`EmrText::decode`].
     pub string_buffer: String,
+    /// The bytes of a string of 8-bit characters. Empty for a Unicode string.
+    pub ansi_string: Vec<u8>,
     /// DxBuffer (variable, optional): The character spacing buffer.
     ///
     /// OutputDx (variable): An array of 32-bit unsigned integers that specify
@@ -67,6 +72,16 @@ pub struct EmrText {
 }
 
 impl EmrText {
+    /// Returns the string. 8-bit characters are decoded with `charset`, the
+    /// character set of the selected font.
+    pub fn decode(&self, charset: wmf_core::parser::CharacterSet) -> String {
+        if self.ansi_string.is_empty() {
+            return self.string_buffer.clone();
+        }
+
+        decode_ansi(&self.ansi_string, charset)
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -123,19 +138,17 @@ impl EmrText {
             crate::parser::checked_gap(off_string, offset + consumed_bytes)?;
         discard_bytes_field(buf, &mut consumed_bytes, undefined_space1_len)?;
 
+        let mut ansi_string = vec![];
         let string_buffer = match record_type {
             crate::parser::RecordType::EMR_EXTTEXTOUTA
             | crate::parser::RecordType::EMR_POLYTEXTOUTA => {
-                let buffer =
+                ansi_string =
                     read_bytes_field(buf, &mut consumed_bytes, chars as usize)?;
 
-                str::from_utf8(&buffer)
-                    .map_err(|err| {
-                        crate::parser::ParseError::UnexpectedPattern {
-                            cause: err.to_string().into(),
-                        }
-                    })?
-                    .to_string()
+                decode_ansi(
+                    &ansi_string,
+                    wmf_core::parser::CharacterSet::ANSI_CHARSET,
+                )
             }
             crate::parser::RecordType::EMR_EXTTEXTOUTW
             | crate::parser::RecordType::EMR_POLYTEXTOUTW => {
@@ -199,11 +212,148 @@ impl EmrText {
                 rectangle,
                 off_dx,
                 string_buffer,
+                ansi_string,
                 dx_buffer,
             },
             consumed_bytes,
         ))
     }
+
+    /// Parses the `count` objects of an EMR_POLYTEXTOUTA or
+    /// EMR_POLYTEXTOUTW record from `data`, the rest of the record, which
+    /// starts at `offset`.
+    ///
+    /// The fixed parts of all objects come first. Rectangle is always
+    /// present there, as each object is an EMRTEXT structure of the Windows
+    /// API. The strings and spacing arrays follow in any order.
+    pub(crate) fn parse_array(
+        data: &[u8],
+        offset: usize,
+        count: u32,
+        is_unicode: bool,
+    ) -> Result<Vec<Self>, crate::parser::ParseError> {
+        use crate::parser::records::{
+            bounded_vec, check_total_points, read_field, read_with,
+        };
+
+        const FIXED_BYTES: usize = 40;
+
+        check_total_points(count)?;
+
+        let fixed_bytes = count as usize * FIXED_BYTES;
+        let Some((mut fixed, variable)) = data.split_at_checked(fixed_bytes)
+        else {
+            return Err(crate::parser::ParseError::UnexpectedPattern {
+                cause: format!("the record has no room for {count} strings")
+                    .into(),
+            });
+        };
+        // Objects can point to the same bytes. The limit keeps a small
+        // record from expanding into many copies of one long string.
+        let mut available = variable.len();
+        let mut read_at = |field_offset: u32, len: usize| {
+            if len == 0 {
+                return Ok(&[][..]);
+            }
+
+            let start =
+                crate::parser::checked_gap(field_offset, offset + fixed_bytes)?;
+            let bytes = start
+                .checked_add(len)
+                .and_then(|end| variable.get(start..end))
+                .filter(|_| len <= available)
+                .ok_or_else(|| {
+                    crate::parser::ParseError::UnexpectedPattern {
+                        cause: format!(
+                            "{len} bytes at offset {field_offset:#010X} \
+                             exceed the record",
+                        )
+                        .into(),
+                    }
+                })?;
+
+            available -= len;
+
+            Ok::<_, crate::parser::ParseError>(bytes)
+        };
+        let mut objects = bounded_vec(count as usize);
+
+        for _ in 0..count {
+            let buf = &mut fixed;
+            let mut consumed_bytes: usize = 0;
+            let reference = read_with(
+                buf,
+                &mut consumed_bytes,
+                wmf_core::parser::PointL::parse,
+            )?;
+            let chars: u32 = read_field(buf, &mut consumed_bytes)?;
+            check_total_points(chars)?;
+            let off_string = read_field(buf, &mut consumed_bytes)?;
+            let options = crate::parser::ExtTextOutOptionsFlags::from_raw(
+                read_field(buf, &mut consumed_bytes)?,
+            );
+            let rectangle = read_with(
+                buf,
+                &mut consumed_bytes,
+                wmf_core::parser::RectL::parse,
+            )?;
+            let off_dx = read_field(buf, &mut consumed_bytes)?;
+
+            let char_bytes = if is_unicode { 2 } else { 1 };
+            let string = read_at(off_string, chars as usize * char_bytes)?;
+            let (string_buffer, ansi_string) = if is_unicode {
+                (crate::parser::utf16le_bytes_to_string(string)?, vec![])
+            } else {
+                let charset = wmf_core::parser::CharacterSet::ANSI_CHARSET;
+
+                (decode_ansi(string, charset), string.to_vec())
+            };
+
+            let distances = if options
+                .contains(crate::parser::ExtTextOutOptions::ETO_PDY)
+            {
+                2
+            } else {
+                1
+            };
+            let dx_buffer = read_at(off_dx, chars as usize * distances * 4)?
+                .chunks_exact(4)
+                .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                .collect();
+
+            objects.push(Self {
+                reference,
+                chars,
+                off_string,
+                options,
+                rectangle: Some(rectangle),
+                off_dx,
+                string_buffer,
+                ansi_string,
+                dx_buffer,
+            });
+        }
+
+        Ok(objects)
+    }
+}
+
+/// Decodes 8-bit characters. Invalid ones are replaced.
+///
+/// Character sets without an encoding fall back to Windows-1252. One of them
+/// is SYMBOL_CHARSET, whose characters are numbers of glyphs in the font.
+fn decode_ansi(
+    bytes: &[u8],
+    charset: wmf_core::parser::CharacterSet,
+) -> String {
+    let encoding: &'static encoding_rs::Encoding = charset.into();
+    let encoding = if encoding == encoding_rs::REPLACEMENT {
+        encoding_rs::WINDOWS_1252
+    } else {
+        encoding
+    };
+
+    encoding.decode_without_bom_handling(bytes).0.into_owned()
 }
 
 #[cfg(test)]
@@ -262,6 +412,33 @@ mod tests {
             assert_eq!(text.string_buffer, "Hi", "offString {off_string}");
             assert_eq!(text.dx_buffer, [5, 6], "offString {off_string}");
             assert_eq!(consumed_bytes, 52, "offString {off_string}");
+        }
+    }
+
+    #[test]
+    fn ansi_strings_are_decoded_with_the_character_set() {
+        use wmf_core::parser::CharacterSet;
+
+        // (bytes, character set, expected)
+        let cases: [(&[u8], CharacterSet, &str); 8] = [
+            (b"Hi", CharacterSet::ANSI_CHARSET, "Hi"),
+            (b"\xE9\x80", CharacterSet::ANSI_CHARSET, "\u{E9}\u{20AC}"),
+            (b"\xE9", CharacterSet::DEFAULT_CHARSET, "\u{E9}"),
+            (b"\xE9", CharacterSet::RUSSIAN_CHARSET, "\u{439}"),
+            (b"\x82\xA0", CharacterSet::SHIFTJIS_CHARSET, "\u{3042}"),
+            // The second byte of the character is missing.
+            (b"A\x82", CharacterSet::SHIFTJIS_CHARSET, "A\u{FFFD}"),
+            (b"a\xB7", CharacterSet::SYMBOL_CHARSET, "a\u{B7}"),
+            // The byte order mark of UTF-8 is no mark in this encoding.
+            (b"\xEF\xBB\xBF", CharacterSet::ANSI_CHARSET, "\u{EF}\u{BB}\u{BF}"),
+        ];
+
+        for (bytes, charset, expected) in cases {
+            assert_eq!(
+                decode_ansi(bytes, charset),
+                expected,
+                "{bytes:X?} in {charset:?}",
+            );
         }
     }
 }

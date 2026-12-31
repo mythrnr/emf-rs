@@ -75,7 +75,7 @@ impl EMR_SMALLTEXTOUT {
         let c_chars: u32 = read_field(buf, &mut size)?;
 
         // `c_chars` is unbounded in the spec; cap it at 16 Mi before
-        // it drives the string read (`c_chars * 2` bytes).
+        // it drives the string read (up to `c_chars * 2` bytes).
         check_total_points(c_chars)?;
         let fu_options = crate::parser::ExtTextOutOptionsFlags::from_raw(
             read_field(buf, &mut size)?,
@@ -94,29 +94,22 @@ impl EMR_SMALLTEXTOUT {
             Some(read_with(buf, &mut size, wmf_core::parser::RectL::parse)?)
         };
 
-        let text_string = {
+        let text_string = if fu_options
+            .contains(crate::parser::ExtTextOutOptions::ETO_SMALL_CHARS)
+        {
+            // Each byte is the low byte of a UTF-16 code unit.
+            read_bytes_field(buf, &mut size, c_chars as usize)?
+                .into_iter()
+                .map(char::from)
+                .collect()
+        } else {
             // Multiply in usize so a crafted `c_chars` close to
             // u32::MAX cannot overflow before being passed to
             // `read_bytes_field`.
             let bytes =
                 read_bytes_field(buf, &mut size, (c_chars as usize) * 2)?;
 
-            if fu_options
-                .contains(crate::parser::ExtTextOutOptions::ETO_SMALL_CHARS)
-            {
-                let mut entries = Vec::with_capacity(bytes.len() / 2);
-
-                for mut v in bytes.chunks(2) {
-                    let (value, _) =
-                        <u16 as crate::parser::ReadLeField>::read_le(&mut v)?;
-
-                    entries.push(value & 0x00FF);
-                }
-
-                String::from_utf16_lossy(&entries)
-            } else {
-                crate::parser::utf16le_bytes_to_string(&bytes)?
-            }
+            crate::parser::utf16le_bytes_to_string(&bytes)?
         };
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;

@@ -68,6 +68,7 @@ const EMR_STRETCHBLT: u32 = 0x0000_004D;
 const EMR_SETDIBITSTODEVICE: u32 = 0x0000_0050;
 const EMR_STRETCHDIBITS: u32 = 0x0000_0051;
 const EMR_EXTCREATEFONTINDIRECTW: u32 = 0x0000_0052;
+const EMR_EXTTEXTOUTA: u32 = 0x0000_0053;
 const EMR_EXTTEXTOUTW: u32 = 0x0000_0054;
 const EMR_POLYBEZIER16: u32 = 0x0000_0055;
 const EMR_POLYGON16: u32 = 0x0000_0056;
@@ -77,6 +78,9 @@ const EMR_POLYLINETO16: u32 = 0x0000_0059;
 const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
 const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
 const EMR_EXTCREATEPEN: u32 = 0x0000_005F;
+const EMR_POLYTEXTOUTA: u32 = 0x0000_0060;
+const EMR_POLYTEXTOUTW: u32 = 0x0000_0061;
+const EMR_SMALLTEXTOUT: u32 = 0x0000_006C;
 const EMR_ALPHABLEND: u32 = 0x0000_0072;
 const EMR_TRANSPARENTBLT: u32 = 0x0000_0074;
 
@@ -190,6 +194,145 @@ fn text_in_mode(graphics_mode: i32, x: i32, y: i32) -> Vec<u8> {
         5,
         5,
     ])
+}
+
+/// Packs bytes into the parameters of a record.
+fn packed(bytes: &[u8]) -> Vec<i32> {
+    bytes
+        .chunks(4)
+        .map(|chunk| {
+            let mut word = [0; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            i32::from_le_bytes(word)
+        })
+        .collect()
+}
+
+fn utf16(string: &str) -> Vec<u8> {
+    string.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Draws strings of (x, y, number of characters, bytes). The strings and
+/// spacing arrays follow behind the fixed parts of all strings, like in the
+/// files that GDI writes.
+fn poly_text(record_type: u32, texts: &[(i32, i32, usize, &[u8])]) -> Vec<u8> {
+    let int = |v: usize| i32::try_from(v).expect("too long");
+    let mut params = vec![0, 0, 0, 0, GM_COMPATIBLE, 0, 0, int(texts.len())];
+    let mut variable = vec![];
+    let start = 8 + 4 * (params.len() + 10 * texts.len());
+
+    for (x, y, chars, bytes) in texts {
+        let off_string = start + 4 * variable.len();
+        variable.extend(packed(bytes));
+        let off_dx = start + 4 * variable.len();
+        variable.extend(vec![5; *chars]);
+        params.extend([*x, *y, int(*chars), int(off_string), 0]);
+        params.extend([0, 0, 0, 0, int(off_dx)]);
+    }
+
+    params.extend(variable);
+    record(record_type, &params)
+}
+
+/// Returns the position and the content of each `text` element.
+fn texts(svg: &str) -> Vec<(&str, &str, &str)> {
+    svg.split("<text")
+        .skip(1)
+        .map(|rest| {
+            let (tag, content) = rest.split_once('>').expect("broken element");
+            let content = content.split('<').next().unwrap_or_default();
+
+            (attributes(tag, "x")[0], attributes(tag, "y")[0], content)
+        })
+        .collect()
+}
+
+#[test]
+fn all_text_records_draw_their_strings() {
+    const ETO_NO_RECT: i32 = 0x0100;
+    const ETO_SMALL_CHARS: i32 = 0x0200;
+
+    let small = |chars, options: i32, bounds: &[i32], bytes: &[u8]| {
+        let mut params = vec![7, 9, chars, options, GM_COMPATIBLE, 0, 0];
+        params.extend(bounds);
+        params.extend(packed(bytes));
+        record(EMR_SMALLTEXTOUT, &params)
+    };
+    let ansi = |bytes: &[u8]| {
+        let chars = i32::try_from(bytes.len()).expect("too long");
+        let string = packed(bytes);
+        let off_dx = 76 + 4 * i32::try_from(string.len()).expect("too long");
+        let mut params = vec![0, 0, 0, 0, GM_COMPATIBLE, 0, 0, 7, 9, chars, 76];
+        params.extend([0, 0, 0, 0, 0, off_dx]);
+        params.extend(string);
+        params.extend(vec![5; bytes.len()]);
+        record(EMR_EXTTEXTOUTA, &params)
+    };
+    // The font "A" for Russian text.
+    let russian_font = || {
+        let mut params = vec![1, 10, 0, 0, 0, 400, 0xCC << 24, 0];
+        params.push(i32::from(b'A'));
+        params.resize(81, 0);
+        record(EMR_EXTCREATEFONTINDIRECTW, &params)
+    };
+    let hi = utf16("Hi");
+
+    // (description, records, expected)
+    let cases = [
+        (
+            "EMR_SMALLTEXTOUT of UTF-16",
+            vec![small(2, ETO_NO_RECT, &[], &hi)],
+            vec![("7", "9", "Hi")],
+        ),
+        (
+            "EMR_SMALLTEXTOUT with bounds",
+            vec![small(2, 0, &[1, 2, 3, 4], &hi)],
+            vec![("7", "9", "Hi")],
+        ),
+        (
+            "EMR_SMALLTEXTOUT of 8-bit characters",
+            vec![small(3, ETO_NO_RECT | ETO_SMALL_CHARS, &[], b"Hi\xE9")],
+            vec![("7", "9", "Hi\u{E9}")],
+        ),
+        ("EMR_EXTTEXTOUTA", vec![ansi(b"Hi\xE9")], vec![(
+            "7", "9", "Hi\u{E9}",
+        )]),
+        (
+            "EMR_EXTTEXTOUTA with the character set of the font",
+            vec![
+                russian_font(),
+                record(EMR_SELECTOBJECT, &[1]),
+                ansi(b"Hi\xE9"),
+            ],
+            vec![("7", "9", "Hi\u{439}")],
+        ),
+        (
+            "EMR_POLYTEXTOUTA",
+            vec![poly_text(EMR_POLYTEXTOUTA, &[
+                (1, 2, 2, b"Hi"),
+                (3, 4, 0, b""),
+                (5, 6, 5, b"there"),
+            ])],
+            vec![("1", "2", "Hi"), ("5", "6", "there")],
+        ),
+        (
+            "EMR_POLYTEXTOUTW",
+            vec![poly_text(EMR_POLYTEXTOUTW, &[
+                (1, 2, 2, &hi),
+                (5, 6, 5, &utf16("there")),
+            ])],
+            vec![("1", "2", "Hi"), ("5", "6", "there")],
+        ),
+    ];
+
+    for (desc, mut records, expected) in cases {
+        // What follows shows whether the record has ended in time.
+        records.push(record(EMR_RECTANGLE, &[10, 20, 40, 60]));
+        let svg = draw(records);
+
+        assert_eq!(texts(&svg), expected, "{desc}: {svg}");
+        assert_eq!(svg.matches("<rect ").count(), 1, "{desc}: {svg}");
+    }
 }
 
 #[test]
