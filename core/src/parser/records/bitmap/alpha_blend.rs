@@ -159,8 +159,8 @@ impl EMR_ALPHABLEND {
         let bounds = read_with(buf, &mut size, wmf_core::parser::RectL::parse)?;
         let x_dest = read_field(buf, &mut size)?;
         let y_dest = read_field(buf, &mut size)?;
-        let cx_dest: i32 = read_field(buf, &mut size)?;
-        let cy_dest: i32 = read_field(buf, &mut size)?;
+        let cx_dest = read_field(buf, &mut size)?;
+        let cy_dest = read_field(buf, &mut size)?;
         let blend_function = read_with(buf, &mut size, BlendFunction::parse)?;
         let x_src = read_field(buf, &mut size)?;
         let y_src = read_field(buf, &mut size)?;
@@ -174,8 +174,8 @@ impl EMR_ALPHABLEND {
         let cb_bmi_src: u32 = read_field(buf, &mut size)?;
         let off_bits_src = read_field(buf, &mut size)?;
         let cb_bits_src: u32 = read_field(buf, &mut size)?;
-        let cx_src: i32 = read_field(buf, &mut size)?;
-        let cy_src: i32 = read_field(buf, &mut size)?;
+        let cx_src = read_field(buf, &mut size)?;
+        let cy_src = read_field(buf, &mut size)?;
 
         // Defense in depth: reject byte-count fields that exceed the
         // record-size cap before they reach
@@ -190,11 +190,6 @@ impl EMR_ALPHABLEND {
             cb_bits_src,
             crate::parser::MAX_RECORD_BYTES,
         )?;
-
-        crate::parser::ParseError::expect_gt("cx_dest", cx_dest, 0_i32)?;
-        crate::parser::ParseError::expect_gt("cy_dest", cy_dest, 0_i32)?;
-        crate::parser::ParseError::expect_gt("cx_src", cx_src, 0_i32)?;
-        crate::parser::ParseError::expect_gt("cy_src", cy_src, 0_i32)?;
 
         let undef_offset_bmi = size.checked_offset(off_bmi_src)?;
         discard_bytes_field(buf, &mut size, undef_offset_bmi)?;

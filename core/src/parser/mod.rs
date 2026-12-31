@@ -67,9 +67,9 @@ pub enum ParseError {
         w = hex_width(*width_bits),
     ))]
     ForbiddenField { field: &'static str, forbidden: u64, width_bits: u8 },
-    /// A field violated a spec-mandated strictly-greater bound (e.g.
-    /// `EMR_ALPHABLEND::cxDest MUST be greater than zero`). Display
-    /// uses decimal because callers may pass signed integers.
+    /// A field violated a strictly-greater bound. No parser of this crate
+    /// returns it. Display uses decimal because callers may pass signed
+    /// integers.
     #[snafu(display(
         "field `{field}` must be greater than {min}, but actual {actual}"
     ))]
@@ -167,29 +167,6 @@ impl ParseError {
             field,
             forbidden: forbidden.into_u64_bits(),
             width_bits: bits_of::<T>(),
-        })
-    }
-
-    /// Returns `Ok(())` when `actual > min`, otherwise produces
-    /// `FieldNotGreater`. Used for spec-mandated strictly-positive
-    /// invariants (e.g. `EMR_ALPHABLEND::cxDest MUST be greater than
-    /// zero`).
-    pub(crate) fn expect_gt<T>(
-        field: &'static str,
-        actual: T,
-        min: T,
-    ) -> Result<(), Self>
-    where
-        T: Copy + PartialOrd + Into<i64>,
-    {
-        if actual > min {
-            return Ok(());
-        }
-
-        Err(Self::FieldNotGreater {
-            field,
-            actual: actual.into(),
-            min: min.into(),
         })
     }
 
@@ -775,25 +752,6 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
-    }
-
-    #[test]
-    fn expect_gt_accepts_above() {
-        assert!(ParseError::expect_gt("cx", 1_i32, 0_i32).is_ok());
-    }
-
-    #[test]
-    fn expect_gt_rejects_at_or_below() {
-        let err = ParseError::expect_gt("cx", 0_i32, 0_i32).unwrap_err();
-        match err {
-            ParseError::FieldNotGreater { field, actual, min } => {
-                assert_eq!(field, "cx");
-                assert_eq!(actual, 0);
-                assert_eq!(min, 0);
-            }
-            _ => panic!("unexpected variant"),
-        }
-        assert!(ParseError::expect_gt("cx", -1_i32, 0_i32).is_err());
     }
 
     #[test]

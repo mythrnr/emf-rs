@@ -145,9 +145,34 @@ fn convert_to_svg_rejects_broken_input() {
             expected: Expected::ParseError,
         },
         TestCase {
-            desc: "Unknown record type after the header",
+            desc: "Unknown record that reaches beyond the end",
+            data: emf_binary(100, 100, &[crate::support::record(
+                0x7FFF_FFFF,
+                &[0, 0],
+            )[..12]
+                .to_vec()]),
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "Unknown record of 1 byte, less than its type and size",
             data: emf_binary(100, 100, &[
-                crate::support::record(0x7FFF_FFFF, &[]),
+                [0x7FFF_FFFF_u32.to_le_bytes(), 1_u32.to_le_bytes()].concat(),
+                crate::support::record(crate::support::EMR_EOF, &[0, 0]),
+            ]),
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "Unknown record of 7 bytes, less than its type and size",
+            data: emf_binary(100, 100, &[
+                [0x7FFF_FFFF_u32.to_le_bytes(), 7_u32.to_le_bytes()].concat(),
+                crate::support::record(crate::support::EMR_EOF, &[0, 0]),
+            ]),
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "Further EMR_HEADER of 7 bytes, less than its type and size",
+            data: emf_binary(100, 100, &[
+                [1_u32.to_le_bytes(), 7_u32.to_le_bytes()].concat(),
                 crate::support::record(crate::support::EMR_EOF, &[0, 0]),
             ]),
             expected: Expected::ParseError,
@@ -403,6 +428,32 @@ fn a_further_header_is_skipped() {
 
     assert!(svg.contains(r#"viewBox="0 0 100 100""#), "{svg}");
     assert_eq!(svg.matches("<rect ").count(), 1, "{svg}");
+}
+
+#[test]
+fn records_of_an_unknown_type_are_skipped() {
+    let rectangle = crate::support::record(EMR_RECTANGLE, &[10, 20, 150, 120]);
+
+    for (desc, unknown) in [
+        ("Without fields", crate::support::record(0x7FFF_FFFF, &[])),
+        // Its content looks like a record.
+        ("With fields", crate::support::record(0, &[0x2B, 24, 1, 2, 3, 4])),
+        ("Between two known types", crate::support::record(0x75, &[1])),
+        ("Without a size", vec![0; 8]),
+    ] {
+        let data = emf_binary(100, 100, &[
+            unknown.clone(),
+            rectangle.clone(),
+            unknown,
+            crate::support::record(crate::support::EMR_EOF, &[0, 0]),
+        ]);
+        let svg = emf_core::converter::convert_to_svg(data.as_slice())
+            .unwrap_or_else(|err| panic!("{desc}: {err}"));
+        let svg = String::from_utf8(svg).expect("SVG output is not UTF-8");
+
+        assert_eq!(svg.matches("<rect ").count(), 1, "{desc}: {svg}");
+        assert!(svg.contains(r#"id="elem2""#), "{desc}: {svg}");
+    }
 }
 
 /// Fails once it has handed out all of its data.

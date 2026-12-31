@@ -115,7 +115,7 @@ where
         err(level = tracing::Level::ERROR, Display),
     ))]
     pub fn run(self) -> Result<Vec<u8>, ConvertError> {
-        use crate::parser::records::{read_field, read_with};
+        use crate::parser::records::read_field;
 
         let Self { mut buffer, mut player, wmf_player } = self;
 
@@ -193,8 +193,7 @@ where
             // Track header bytes via a stand-alone counter; the record
             // payload uses its own `Size` tracker created below.
             let mut header_bytes: usize = 0;
-            let record_type =
-                read_with(buf, &mut header_bytes, RecordType::parse)?;
+            let record_type: u32 = read_field(buf, &mut header_bytes)?;
             let size_raw = read_field(buf, &mut header_bytes)?;
 
             // Reject malformed/oversized record sizes up front. Without
@@ -209,6 +208,21 @@ where
                 continue;
             }
 
+            // The size counts the type and itself. No parser would notice
+            // that they do not fit when the record is skipped.
+            if size.is_overrun() {
+                return Err(ConvertError::ParseError {
+                    source: ParseError::UnexpectedPattern {
+                        cause: format!(
+                            "The size of a record must be at least \
+                             {header_bytes} bytes. But parsed value is \
+                             `{size}`",
+                        )
+                        .into(),
+                    },
+                });
+            }
+
             // A record cannot read past its own size: its missing fields
             // would come from the record behind it, which then starts in
             // the wrong place.
@@ -216,6 +230,17 @@ where
                 buf.split_at(size.remaining_bytes().min(buf.len()));
             *buf = rest;
             let buf = &mut &record[..];
+
+            // GDI also ignores the records that it does not recognize.
+            let Some(record_type) = RecordType::from_repr(record_type) else {
+                info!(
+                    %record_number,
+                    record_type = %format_args!("{record_type:#010X}"),
+                    "a record of an unknown type is skipped",
+                );
+
+                continue;
+            };
 
             if player.skips_emf_records()
                 && !Self::is_always_played(record_type)
