@@ -4,7 +4,7 @@
 
 - `make ci-suite` runs all checks of CI, `make udeps`, and the WASM builds.
   It needs Docker for the spell check, and it modifies files through
-  `cargo fix` and `cargo fmt`.
+  `cargo fix`. It only checks the formatting, so run `make fmt` first.
 - Run tests with `make test`: `cargo test --all-targets` alone skips the
   doctests.
 - Run `make compare samples="<dir>..."` for every change that can affect
