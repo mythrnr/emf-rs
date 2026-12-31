@@ -439,6 +439,113 @@ fn polylines_are_separate_elements_only_outside_of_a_path() {
 }
 
 #[test]
+fn path_records_depend_on_the_path_bracket() {
+    let line = || {
+        [record(EMR_MOVETOEX, &[1, 2]), record(EMR_LINETO, &[3, 4])].concat()
+    };
+    let begin = || record(EMR_BEGINPATH, &[]);
+    let end = || record(EMR_ENDPATH, &[]);
+    let close = || record(EMR_CLOSEFIGURE, &[]);
+    let stroke = || record(EMR_STROKEPATH, &[0, 0, 100, 100]);
+
+    assert_eq!(
+        path_data(vec![begin(), line(), close(), end(), stroke()]),
+        ["M 1 2 L 3 4 Z"],
+        "a figure is closed in the bracket",
+    );
+    assert_eq!(
+        path_data(vec![begin(), line(), end(), close(), stroke()]),
+        ["M 1 2 L 3 4"],
+        "a figure is not closed behind the bracket",
+    );
+
+    for (desc, record_type) in [
+        ("EMR_FILLPATH", EMR_FILLPATH),
+        ("EMR_STROKEANDFILLPATH", EMR_STROKEANDFILLPATH),
+        ("EMR_STROKEPATH", EMR_STROKEPATH),
+    ] {
+        let early = record(record_type, &[0, 0, 100, 100]);
+
+        assert_eq!(
+            path_data(vec![begin(), line(), early, end(), stroke()]),
+            ["M 1 2 L 3 4"],
+            "{desc} leaves an unfinished path alone",
+        );
+    }
+
+    let svg = draw(vec![
+        begin(),
+        line(),
+        record(EMR_SELECTCLIPPATH, &[5]),
+        end(),
+        stroke(),
+    ]);
+    assert!(!svg.contains("clip-path"), "{svg}");
+    assert_eq!(attributes(&svg, "d"), ["M 1 2 L 3 4"], "{svg}");
+}
+
+/// Wraps an EMF+ record in an EMR_COMMENT record.
+fn emf_plus_comment(record_type: u16, flags: u16, data: &[u32]) -> Vec<u8> {
+    const EMR_COMMENT: u32 = 0x0000_0046;
+
+    let data_size = i32::try_from(4 * data.len()).expect("too long");
+    let mut params = vec![
+        16 + data_size,
+        i32::from_le_bytes(*b"EMF+"),
+        i32::from(flags) << 16 | i32::from(record_type),
+        12 + data_size,
+        data_size,
+    ];
+    params.extend(data.iter().map(|v| v.cast_signed()));
+    record(EMR_COMMENT, &params)
+}
+
+#[test]
+fn emf_records_of_an_emf_plus_only_file_need_to_be_announced() {
+    const DUAL: u16 = 1;
+
+    let header =
+        |flags| emf_plus_comment(0x4001, flags, &[0xDBC0_1002, 0, 96, 96]);
+    let get_dc = || emf_plus_comment(0x4004, 0, &[]);
+    let clear = || emf_plus_comment(0x4009, 0, &[0]);
+    let end = || emf_plus_comment(0x4002, 0, &[]);
+
+    // (description, records, whether what follows is drawn)
+    let cases = [
+        ("EMF", vec![], true),
+        ("EMF+ Dual", vec![header(DUAL)], true),
+        ("EMF+ Only", vec![header(0)], false),
+        ("EMF+ Only with EmfPlusGetDC", vec![header(0), get_dc()], true),
+        (
+            "EMF+ Only behind a later record",
+            vec![header(0), get_dc(), clear()],
+            false,
+        ),
+        ("EMF+ Only after the end", vec![header(0), end()], false),
+        // Only the first header counts.
+        ("Two headers", vec![header(DUAL), header(0)], true),
+    ];
+
+    let drawings = [
+        ("a rectangle", record(EMR_RECTANGLE, &[10, 20, 40, 60])),
+        // Blended with white paper, which must not show on its own.
+        ("an inversion", draw_region(EMR_INVERTRGN, &[], &[[10, 20, 40, 60]])),
+    ];
+
+    for (desc, records, is_drawn) in cases {
+        for (drawing_desc, drawing) in &drawings {
+            let svg = draw([&records[..], &[drawing.clone()]].concat());
+
+            assert_eq!(
+                svg.contains("fill="),
+                is_drawn,
+                "{desc}, {drawing_desc}: {svg}",
+            );
+        }
+    }
+}
+
+#[test]
 fn a_finished_path_is_not_extended() {
     let records = vec![
         record(EMR_BEGINPATH, &[]),

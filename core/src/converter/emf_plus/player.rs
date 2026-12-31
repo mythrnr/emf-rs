@@ -126,11 +126,57 @@ pub trait EmfPlusPlayer: Sized {
 #[derive(Clone, Debug, Default)]
 pub struct EmfPlusDispatcher {
     assembler: EmfPlusObjectAssembler,
+    // How many EmfPlusHeader records wait for their EmfPlusEndOfFile. A
+    // metafile that was played into another one brings along its own pair.
+    depth: usize,
+    has_ended: bool,
+    // Whether the last EMF+ record was EmfPlusGetDC.
+    is_emf_announced: bool,
 }
 
 impl EmfPlusDispatcher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether the EMF records from here on belong to the drawing of a
+    /// metafile that is EMF+ Only: an EmfPlusGetDC record announces them,
+    /// and the next EMF+ record ends them.
+    pub fn is_emf_announced(&self) -> bool {
+        self.is_emf_announced
+    }
+
+    /// Updates the state for a record of the type `record_type`, and
+    /// returns whether to play the record: it has to lie between
+    /// EmfPlusHeader and EmfPlusEndOfFile. Those of a nested metafile are
+    /// not played, as they describe neither the start nor the end of the
+    /// data as a whole.
+    fn enter_record(&mut self, record_type: Option<RecordType>) -> bool {
+        if self.has_ended {
+            return false;
+        }
+
+        if record_type != Some(RecordType::EmfPlusObject) {
+            self.assembler.discard_pending();
+        }
+
+        self.is_emf_announced =
+            self.depth > 0 && record_type == Some(RecordType::EmfPlusGetDC);
+
+        match record_type {
+            Some(RecordType::EmfPlusHeader) => {
+                self.depth += 1;
+
+                self.depth == 1
+            }
+            Some(RecordType::EmfPlusEndOfFile) => {
+                self.has_ended = self.depth == 1;
+                self.depth = self.depth.saturating_sub(1);
+
+                self.has_ended
+            }
+            _ => self.depth > 0,
+        }
     }
 
     /// Parses the EMF+ records of one EMR_COMMENT payload and folds the
@@ -160,8 +206,10 @@ impl EmfPlusDispatcher {
             let data_size = Size::from(header.data_size);
             let flags = header.flags;
 
-            let Some(record_type) = RecordType::from_repr(header.record_type)
-            else {
+            let record_type = RecordType::from_repr(header.record_type);
+            let is_played = self.enter_record(record_type);
+
+            let Some(record_type) = record_type else {
                 // Unknown record type: skip its data and padding so a
                 // single unknown record does not derail the stream.
                 skip_record(&mut buf, &header)?;
@@ -169,7 +217,8 @@ impl EmfPlusDispatcher {
                 continue;
             };
 
-            if record_type.is_reserved() {
+            if record_type.is_reserved() || !is_played {
+                info!(?record_type, "EMF+ record is skipped");
                 skip_record(&mut buf, &header)?;
 
                 continue;
@@ -608,6 +657,7 @@ mod tests {
     #[test]
     fn skips_unknown_record_types() {
         let mut data = b"EMF+".to_vec();
+        data.extend(record(0x4001, 0, &header_data()));
         data.extend(record(0x40FF, 0x1234, &[0_u8; 4])); // unknown
         data.extend(record(0x4009, 0, &0_u32.to_le_bytes())); // Clear
 
@@ -615,7 +665,7 @@ mod tests {
         let player =
             dispatcher.play_comment(Recorder::default(), 1, &data).unwrap();
 
-        assert_eq!(player.events, ["clear"]);
+        assert_eq!(player.events, ["header:dual=false", "clear"]);
     }
 
     #[test]
@@ -630,6 +680,7 @@ mod tests {
         fragment_2.extend_from_slice(second);
 
         let mut data = b"EMF+".to_vec();
+        data.extend(record(0x4001, 0, &header_data()));
         // ObjectType image (5) in bits 8-14, ObjectId 4 in the low byte;
         // the C flag (0x8000) marks the non-final fragment.
         data.extend(record(0x4008, 0x8000 | (5 << 8) | 4, &fragment_1));
@@ -639,7 +690,118 @@ mod tests {
         let player =
             dispatcher.play_comment(Recorder::default(), 1, &data).unwrap();
 
-        assert_eq!(player.events, ["object:4"]);
+        assert_eq!(player.events, ["header:dual=false", "object:4"]);
+    }
+
+    #[test]
+    fn plays_only_what_lies_between_header_and_end_of_file() {
+        let header = || record(0x4001, 0, &header_data());
+        let dual_header = || record(0x4001, 1, &header_data());
+        let clear = || record(0x4009, 0, &0_u32.to_le_bytes());
+        let end = || record(0x4002, 0, &[]);
+
+        // (description, records of each comment, expected events)
+        let cases = [
+            ("No header", vec![vec![clear(), end(), clear()]], &[][..]),
+            (
+                "Records before the header",
+                vec![vec![clear(), header(), clear()]],
+                &["header:dual=false", "clear"],
+            ),
+            (
+                "Records in the comments after the end",
+                vec![vec![header(), end()], vec![clear()], vec![
+                    dual_header(),
+                    clear(),
+                ]],
+                &["header:dual=false", "end_of_file"],
+            ),
+            (
+                "A nested metafile",
+                vec![vec![header(), clear(), dual_header()], vec![
+                    clear(),
+                    end(),
+                    clear(),
+                    end(),
+                    clear(),
+                ]],
+                &[
+                    "header:dual=false",
+                    "clear",
+                    "clear",
+                    "clear",
+                    "end_of_file",
+                ],
+            ),
+        ];
+
+        for (desc, comments, expected) in cases {
+            let mut dispatcher = EmfPlusDispatcher::new();
+            let mut player = Recorder::default();
+
+            for records in comments {
+                let data = [b"EMF+".to_vec(), records.concat()].concat();
+                player = dispatcher.play_comment(player, 1, &data).unwrap();
+            }
+
+            assert_eq!(player.events, expected, "{desc}");
+        }
+    }
+
+    #[test]
+    fn drops_a_continued_object_that_other_records_interrupt() {
+        let whole = image_object(b"0123456789");
+        let total = u32::try_from(whole.len()).unwrap().to_le_bytes();
+        let first = [&total[..], &whole[..20]].concat();
+        // Complete on its own. As the end of the interrupted object, it
+        // would be rejected.
+        let last = record(0x4008, (5 << 8) | 4, &whole);
+        let interruptions = [
+            ("a known record", record(0x4009, 0, &0_u32.to_le_bytes())),
+            ("an unknown record", record(0x40FF, 0, &[])),
+        ];
+
+        for (desc, interruption) in interruptions {
+            let data = [
+                b"EMF+".to_vec(),
+                record(0x4001, 0, &header_data()),
+                record(0x4008, 0x8000 | (5 << 8) | 4, &first),
+                interruption,
+                last.clone(),
+            ]
+            .concat();
+            let player = EmfPlusDispatcher::new()
+                .play_comment(Recorder::default(), 1, &data)
+                .unwrap_or_else(|err| panic!("{desc}: {err}"));
+
+            assert_eq!(
+                player.events.last().map(String::as_str),
+                Some("object:4"),
+                "{desc}",
+            );
+        }
+    }
+
+    #[test]
+    fn announces_emf_records_until_the_next_emf_plus_record() {
+        let get_dc = || record(0x4004, 0, &[]);
+        let clear = || record(0x4009, 0, &0_u32.to_le_bytes());
+        let header = || record(0x4001, 0, &header_data());
+        let cases = [
+            ("Nothing", vec![], false),
+            ("Without a header", vec![get_dc()], false),
+            ("After the header", vec![header()], false),
+            ("After EmfPlusGetDC", vec![header(), get_dc()], true),
+            ("After a later record", vec![header(), get_dc(), clear()], false),
+        ];
+
+        for (desc, records, expected) in cases {
+            let mut dispatcher = EmfPlusDispatcher::new();
+            let data = [b"EMF+".to_vec(), records.concat()].concat();
+            dispatcher.play_comment(Recorder::default(), 1, &data).unwrap();
+
+            assert_eq!(dispatcher.is_emf_announced(), expected, "{desc}");
+        }
     }
 
     #[test]
