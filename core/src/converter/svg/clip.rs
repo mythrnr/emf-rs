@@ -100,7 +100,7 @@ fn outline(area: &Area) -> Data {
 /// Returns an area that contains everything a renderer can show of
 /// `window`. It is three times as wide and high, because a renderer also
 /// shows what is beside the view box when the proportions differ.
-fn everything(window: &Window) -> Area {
+pub(crate) fn everything(window: &Window) -> Area {
     let range = |origin: i32, extent: u32| {
         let origin = i64::from(origin);
         let extent = i64::from(extent);

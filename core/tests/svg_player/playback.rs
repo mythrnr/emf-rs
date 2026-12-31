@@ -1613,6 +1613,182 @@ fn records_that_draw_a_region_do_not_stop_the_conversion() {
     }
 }
 
+/// Builds a record that draws a region. `fields` lie between RgnDataSize and
+/// RgnData.
+fn draw_region(
+    record_type: u32,
+    fields: &[i32],
+    rects: &[[i32; 4]],
+) -> Vec<u8> {
+    let count = i32::try_from(rects.len()).expect("too many rectangles");
+    let mut params = vec![0, 0, 100, 100, 32 + 16 * count];
+    params.extend(fields);
+    params.extend([32, 1, count, 16 * count, 0, 0, 100, 100]);
+    params.extend(rects.iter().flatten());
+    record(record_type, &params)
+}
+
+#[test]
+fn regions_are_filled_with_a_brush() {
+    const WHITE_BRUSH: i32 = i32::MIN;
+    const BLACK_BRUSH: i32 = i32::MIN + 4;
+    const RECT: [i32; 4] = [10, 20, 40, 60];
+
+    let blue_brush = || record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0xFF_0000, 0]);
+    let fill = |brush: i32, rects: &[[i32; 4]]| {
+        draw_region(EMR_FILLRGN, &[brush], rects)
+    };
+    let paint = |rects: &[[i32; 4]]| draw_region(EMR_PAINTRGN, &[], rects);
+    let outline = "M 10 20 L 40 20 L 40 60 L 10 60 Z";
+
+    // (description, records, expected outline and fill)
+    let cases = [
+        (
+            "EMR_FILLRGN with a stock brush",
+            vec![fill(BLACK_BRUSH, &[RECT])],
+            Some((outline, "#000000")),
+        ),
+        (
+            "EMR_FILLRGN does not use the selected brush",
+            vec![
+                blue_brush(),
+                record(EMR_SELECTOBJECT, &[WHITE_BRUSH]),
+                fill(1, &[RECT]),
+            ],
+            Some((outline, "#0000FF")),
+        ),
+        (
+            "EMR_PAINTRGN uses the selected brush",
+            vec![blue_brush(), record(EMR_SELECTOBJECT, &[1]), paint(&[RECT])],
+            Some((outline, "#0000FF")),
+        ),
+        (
+            "Several rectangles are one shape",
+            vec![paint(&[[0, 0, 10, 10], [0, 10, 20, 20]])],
+            Some((
+                "M 0 0 L 10 0 L 10 10 L 0 10 Z M 0 10 L 20 10 L 20 20 L 0 20 Z",
+                "#FFFFFF",
+            )),
+        ),
+        (
+            "Logical coordinates",
+            vec![
+                set_world([2.0, 0.0, 0.0, 1.0, 5.0, 0.0]),
+                paint(&[[0, 0, 10, 10]]),
+            ],
+            Some(("M 5 0 L 25 0 L 25 10 L 5 10 Z", "#FFFFFF")),
+        ),
+        (
+            "A rotation",
+            vec![set_world(ROTATION), paint(&[[0, 0, 50, 50]])],
+            Some(("M 0 0 L 30 40 L -9 70 L -40 30 Z", "#FFFFFF")),
+        ),
+        ("No brush at the index", vec![fill(1, &[RECT])], None),
+        (
+            "A pen at the index",
+            vec![record(EMR_CREATEPEN, &[1, 0, 1, 0, 0]), fill(1, &[RECT])],
+            None,
+        ),
+        ("No rectangle", vec![paint(&[])], None),
+        ("An empty rectangle", vec![paint(&[[10, 10, 10, 50]])], None),
+        ("No region", vec![record(EMR_PAINTRGN, &[0, 0, 100, 100, 0])], None),
+    ];
+
+    for (desc, records, expected) in cases {
+        let svg = draw(records);
+
+        assert_eq!(
+            attributes(&svg, "d"),
+            expected.map(|(d, _)| d).into_iter().collect::<Vec<_>>(),
+            "{desc}",
+        );
+        assert_eq!(
+            attributes(&svg, "fill"),
+            expected.map(|(_, fill)| fill).into_iter().collect::<Vec<_>>(),
+            "{desc}",
+        );
+    }
+}
+
+#[test]
+fn a_region_is_framed_inside_of_its_edges() {
+    const BLACK_BRUSH: i32 = i32::MIN + 4;
+    const RECTS: [[i32; 4]; 2] = [[0, 0, 40, 20], [0, 20, 20, 40]];
+
+    let frame = |width, height| {
+        draw_region(EMR_FRAMERGN, &[BLACK_BRUSH, width, height], &RECTS)
+    };
+    // (description, records, expected moves of the copies of the region)
+    let cases = [
+        (
+            "Both sizes",
+            vec![frame(2, 3)],
+            &[
+                "translate(2 0)",
+                "translate(-4 0)",
+                "translate(2 3)",
+                "translate(0 -6)",
+            ][..],
+        ),
+        ("Negative sizes", vec![frame(-2, -3)], &[
+            "translate(2 0)",
+            "translate(-4 0)",
+            "translate(2 3)",
+            "translate(0 -6)",
+        ]),
+        ("Only a width", vec![frame(2, 0)], &[
+            "translate(2 0)",
+            "translate(-4 0)",
+            "translate(2 0)",
+            "translate(0 0)",
+        ]),
+        ("No size", vec![frame(0, 0)], &[]),
+        (
+            "A scale",
+            vec![set_world([2.0, 0.0, 0.0, 0.25, 7.0, 7.0]), frame(2, 2)],
+            // The height would be half a unit.
+            &[
+                "translate(4 0)",
+                "translate(-8 0)",
+                "translate(4 1)",
+                "translate(0 -2)",
+            ],
+        ),
+        (
+            "A transform without an extent",
+            vec![set_world([0.0; 6]), frame(2, 2)],
+            &[],
+        ),
+    ];
+
+    for (desc, records, expected) in cases {
+        let svg = draw(records);
+
+        assert_eq!(attributes(&svg, "transform"), expected, "{desc}: {svg}");
+
+        // The region itself is written only once.
+        assert_eq!(
+            attributes(&svg, "d").len(),
+            usize::from(!expected.is_empty()),
+            "{desc}: {svg}",
+        );
+    }
+}
+
+#[test]
+fn a_region_is_inverted_by_its_difference_to_white() {
+    let invert = |rects: &[[i32; 4]]| draw_region(EMR_INVERTRGN, &[], rects);
+    let svg = draw(vec![invert(&[[10, 20, 40, 60]])]);
+    let outline = "M 10 20 L 40 20 L 40 60 L 10 60 Z";
+
+    // The paper to invert, and the inversion.
+    assert_eq!(attributes(&svg, "d"), [outline; 2], "{svg}");
+    assert_eq!(attributes(&svg, "fill"), ["#FFFFFF"; 2], "{svg}");
+    assert_eq!(attributes(&svg, "style"), ["mix-blend-mode: difference;"]);
+
+    assert!(attributes(&draw(vec![invert(&[])]), "d").is_empty());
+}
+
 #[test]
 fn clipping_records_limit_what_is_drawn() {
     const TRIANGLE: &str = "M 0 0 L 50 0 L 0 50 Z evenodd";

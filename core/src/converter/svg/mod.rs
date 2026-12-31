@@ -22,7 +22,7 @@ use crate::{
         },
         svg::{
             arc::{Ellipse, Position, sweep_between},
-            clip::{Clip, Shape},
+            clip::{Clip, Shape, everything},
             node::{Data, Node},
             util::{
                 Fill, Stroke, as_point_string_from_point_l,
@@ -188,13 +188,16 @@ impl SVGPlayer {
 
     /// The `fill` attribute value of the selected brush.
     fn current_fill(&mut self) -> String {
-        let brush = match &self.selected_emf_object.brush {
-            Brush::LogBrushEx(brush) => brush,
-            Brush::Pattern(brush) => {
-                let brush = Arc::clone(brush);
+        let brush = self.selected_emf_object.brush.clone();
 
-                return self.pattern_fill(&brush);
-            }
+        self.fill_with(&brush)
+    }
+
+    /// The `fill` attribute value of `brush`.
+    fn fill_with(&mut self, brush: &Brush) -> String {
+        let brush = match brush {
+            Brush::LogBrushEx(brush) => brush,
+            Brush::Pattern(brush) => return self.pattern_fill(brush),
         };
 
         match Fill::from(&self.context, brush) {
@@ -952,6 +955,162 @@ impl SVGPlayer {
             .set("stroke", "none");
 
         self.push_element(record_number, rect);
+    }
+
+    /// Returns the outline of the region of a record, whose rectangles are
+    /// in logical coordinates, or `None` when it covers nothing.
+    fn region_outline(&self, region: &[RegionData]) -> Option<Data> {
+        let outline = region
+            .iter()
+            .flat_map(|region| &region.data)
+            .filter(|rect| rect.left != rect.right && rect.top != rect.bottom)
+            .fold(Data::new(), |data, rect| {
+                data.append(&Self::polygon_outline(
+                    &self.context.transform_corners(rect),
+                ))
+            });
+
+        (!outline.is_empty()).then_some(outline)
+    }
+
+    /// Fills the region of a record with `fill`.
+    fn fill_region(
+        &mut self,
+        record_number: usize,
+        region: &[RegionData],
+        fill: &str,
+    ) {
+        let Some(outline) = self.region_outline(region) else {
+            return;
+        };
+
+        self.push_element(
+            record_number,
+            Node::new("path")
+                .set("d", outline.to_string())
+                .set("fill", fill)
+                .set("stroke", "none"),
+        );
+    }
+
+    /// Fills the border inside of the region of a record with `fill`. It is
+    /// `width` wide at the left and right edges of the region, and `height`
+    /// high at the top and bottom edges, in logical units.
+    ///
+    /// Like in GDI, the border is what the region loses when it is
+    /// intersected with copies of itself that are moved in each direction.
+    /// The rectangles of a region touch each other, so their own outlines
+    /// do not tell where its edges are.
+    fn frame_region(
+        &mut self,
+        record_number: usize,
+        region: &[RegionData],
+        (width, height): (i32, i32),
+        fill: &str,
+    ) {
+        let Some(outline) = self.region_outline(region) else {
+            return;
+        };
+        let (horizontal, vertical) = (
+            self.device_distance(width.unsigned_abs().into(), 0.0),
+            self.device_distance(0.0, height.unsigned_abs().into()),
+        );
+
+        if (horizontal, vertical) == ((0.0, 0.0), (0.0, 0.0)) {
+            return;
+        }
+
+        let region = self.document.define(
+            Node::new("clipPath")
+                .add(Node::new("path").set("d", outline.to_string())),
+        );
+        let clip = url_string(&format!("#{region}"));
+        let page = Self::place(Node::new("rect"), &everything(&self.window));
+        // Each group is moved relative to the one around it.
+        let steps = [
+            horizontal,
+            (-2.0 * horizontal.0, -2.0 * horizontal.1),
+            (horizontal.0 + vertical.0, horizontal.1 + vertical.1),
+            (-2.0 * vertical.0, -2.0 * vertical.1),
+        ];
+        let inside = steps.into_iter().rev().fold(
+            page.clone().set("fill", "#000000"),
+            |inner, (x, y)| {
+                Node::new("g")
+                    .set("clip-path", &clip)
+                    // Adding zero turns a negative zero into a positive one.
+                    .set(
+                        "transform",
+                        format!("translate({} {})", x + 0.0, y + 0.0),
+                    )
+                    .add(inner)
+            },
+        );
+        let mask = self.document.define(
+            Self::place(Node::new("mask"), &everything(&self.window))
+                .set("maskUnits", "userSpaceOnUse")
+                .add(page.clone().set("fill", "#FFFFFF"))
+                .add(inside),
+        );
+
+        self.push_element(
+            record_number,
+            Node::new("g").set("clip-path", clip).add(
+                page.set("fill", fill)
+                    .set("mask", url_string(&format!("#{mask}"))),
+            ),
+        );
+    }
+
+    /// Returns a distance in logical units as one in device units. Like the
+    /// width of a pen, it does not get shorter than one unit.
+    fn device_distance(&self, x: f64, y: f64) -> (f64, f64) {
+        let origin = self.context.transform(0.0, 0.0);
+        let (x, y) = self.context.transform(x, y);
+        let (x, y) = (x - origin.0, y - origin.1);
+        // SVG has no notation for the values that a broken transform gives.
+        let longest = x.abs().max(y.abs());
+
+        if longest == 0.0 || !longest.is_finite() {
+            return (0.0, 0.0);
+        }
+
+        let scale = (1.0 / longest).max(1.0);
+
+        (x * scale, y * scale)
+    }
+
+    /// Returns the `fill` attribute value of the brush at `index` of the
+    /// object table, which can also stand for a stock object. Without a
+    /// brush there, GDI draws nothing.
+    fn fill_at(&mut self, index: u32) -> Option<String> {
+        if let Ok(GraphicsObject::Brush(brush)) = self.graphics_object(index) {
+            return Some(self.fill_with(&brush));
+        }
+
+        info!(index, "the brush is not found");
+
+        None
+    }
+
+    /// Returns the object at `index` of the object table, which can also
+    /// stand for a stock object.
+    fn graphics_object(&self, index: u32) -> Result<GraphicsObject, PlayError> {
+        match self.emf_object_table.get(index as usize) {
+            GraphicsObject::Null => StockObject::from_repr(index)
+                .map(|stock_object| {
+                    GraphicsObject::from(
+                        &self.selected_emf_object,
+                        stock_object,
+                    )
+                })
+                .ok_or_else(|| {
+                    PlayError::invalid_record(format!(
+                        "stock object is not found: index={index}",
+                    ))
+                }),
+            object => Ok(object.clone()),
+        }
     }
 
     /// Keeps track of an inversion of the drawing with the selected brush.
@@ -1925,11 +2084,14 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn fill_rgn(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_FILLRGN,
     ) -> Result<Self, PlayError> {
-        info!("EMR_FILLRGN: not implemented");
+        if let Some(fill) = self.fill_at(record.ih_brush) {
+            self.fill_region(record_number, &record.rgn_data, &fill);
+        }
+
         Ok(self)
     }
 
@@ -1939,11 +2101,19 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn frame_rgn(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_FRAMERGN,
     ) -> Result<Self, PlayError> {
-        info!("EMR_FRAMERGN: not implemented");
+        if let Some(fill) = self.fill_at(record.ih_brush) {
+            self.frame_region(
+                record_number,
+                &record.rgn_data,
+                (record.width, record.height),
+                &fill,
+            );
+        }
+
         Ok(self)
     }
 
@@ -1991,11 +2161,13 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn paint_rgn(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_PAINTRGN,
     ) -> Result<Self, PlayError> {
-        info!("EMR_PAINTRGN: not implemented");
+        let fill = self.current_fill();
+        self.fill_region(record_number, &record.rgn_data, &fill);
+
         Ok(self)
     }
 
@@ -3157,25 +3329,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SELECTOBJECT,
     ) -> Result<Self, PlayError> {
-        let emf_object =
-            match self.emf_object_table.get(record.in_object as usize) {
-                GraphicsObject::Null => {
-                    if let Some(stock_object) =
-                        StockObject::from_repr(record.in_object)
-                    {
-                        GraphicsObject::from(
-                            &self.selected_emf_object,
-                            stock_object,
-                        )
-                    } else {
-                        return Err(PlayError::invalid_record(format!(
-                            "stock object is not found: index={}",
-                            record.in_object,
-                        )));
-                    }
-                }
-                v => v.clone(),
-            };
+        let emf_object = self.graphics_object(record.in_object)?;
 
         match emf_object {
             GraphicsObject::Brush(v) => {
@@ -3433,11 +3587,24 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn invert_rgn(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_INVERTRGN,
     ) -> Result<Self, PlayError> {
-        info!("EMR_INVERTRGN: not implemented");
+        let Some(outline) = self.region_outline(&record.rgn_data) else {
+            return Ok(self);
+        };
+        let region = Node::new("path").set("d", outline.to_string());
+        let clip = self.clip.reference(&self.window, &mut self.document);
+
+        self.document.lay_paper(region.clone(), clip);
+        // The difference to white is the inverted color.
+        self.push_blended_element(
+            record_number,
+            region.set("fill", "#FFFFFF").set("stroke", "none"),
+            "difference",
+        );
+
         Ok(self)
     }
 
