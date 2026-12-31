@@ -50,18 +50,15 @@ impl EmfPlusCustomLineCap {
     pub fn parse<R: crate::Read>(
         buf: &mut R,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
-        use crate::parser::records::read_with;
+        use crate::parser::{
+            emf_plus::CustomLineCapDataType, records::read_with,
+        };
 
         let mut consumed_bytes: usize = 0;
         let version =
             read_with(buf, &mut consumed_bytes, EmfPlusGraphicsVersion::parse)?;
-        let cap_type = read_with(
-            buf,
-            &mut consumed_bytes,
-            crate::parser::emf_plus::CustomLineCapDataType::parse,
-        )?;
-
-        use crate::parser::emf_plus::CustomLineCapDataType;
+        let cap_type =
+            read_with(buf, &mut consumed_bytes, CustomLineCapDataType::parse)?;
 
         let cap_data = match cap_type {
             CustomLineCapDataType::CustomLineCapDataTypeDefault => {

@@ -50,6 +50,12 @@
     non_camel_case_types,
     non_snake_case
 )]
+// Without tracing, the logging macros drop their arguments, and match arms
+// that only differ in what they log are the same.
+#![cfg_attr(
+    not(feature = "tracing"),
+    allow(unused_variables, clippy::match_same_arms)
+)]
 #![no_std]
 
 #[macro_use]

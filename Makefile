@@ -4,6 +4,10 @@ endif
 
 docker_compose := docker compose -f docker/compose.yaml --progress plain
 
+# The minimal WASM build uses emf-core without the default features.
+lint_core_without_tracing := cargo clippy --package emf-core --all-targets \
+	--no-default-features --features svg -- --no-deps -D warnings
+
 .PHONY: ci-suite
 ci-suite: spell-check fix fmt-check lint doc-check udeps wasm wasm-minimal \
 	test test-scripts
@@ -72,6 +76,7 @@ install-tools:
 lint:
 	cargo clippy --workspace --all-targets --all-features \
 		-- --no-deps -D warnings
+	$(lint_core_without_tracing)
 
 .PHONY: lint-cli
 lint-cli:
@@ -82,6 +87,7 @@ lint-cli:
 lint-core:
 	cargo clippy --package emf-core --all-targets --all-features \
 		-- --no-deps -D warnings
+	$(lint_core_without_tracing)
 
 .PHONY: lint-wasm
 lint-wasm:
