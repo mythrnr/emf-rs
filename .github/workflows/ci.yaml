@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - run: "rustup component add --toolchain nightly rustfmt"
-      - run: "make fmt"
+      - run: "make fmt-check"
 
   clippy:
     name: "Run cargo clippy"

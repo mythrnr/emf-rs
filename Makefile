@@ -5,8 +5,8 @@ endif
 docker_compose := docker compose -f docker/compose.yaml --progress plain
 
 .PHONY: ci-suite
-ci-suite: spell-check fix fmt lint doc-check udeps wasm wasm-minimal test \
-	test-scripts
+ci-suite: spell-check fix fmt-check lint doc-check udeps wasm wasm-minimal \
+	test test-scripts
 
 .PHONY: check
 check:
@@ -52,6 +52,10 @@ fix:
 .PHONY: fmt
 fmt:
 	cargo +nightly fmt --all
+
+.PHONY: fmt-check
+fmt-check:
+	cargo +nightly fmt --all -- --check
 
 .PHONY: install-tools
 install-tools:
