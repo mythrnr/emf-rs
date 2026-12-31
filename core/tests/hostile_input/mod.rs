@@ -358,6 +358,20 @@ fn malformed_records_are_rejected_without_a_panic() {
 }
 
 #[test]
+fn records_smaller_than_their_fields_are_rejected() {
+    const EMR_MOVETOEX: u32 = 0x0000_001B;
+
+    // The record behind it would fill the missing field.
+    let short = record(EMR_MOVETOEX, &[1]);
+    let result = convert(vec![short, record(EMR_MOVETOEX, &[1, 2])]);
+
+    assert!(
+        matches!(result, Err(ConvertError::ParseError { .. })),
+        "{result:?}",
+    );
+}
+
+#[test]
 fn files_that_end_inside_a_record_are_rejected() {
     let cases = [
         ("EMR_SETICMPROFILEA without cbName", record(EMR_SETICMPROFILEA, &[0])),

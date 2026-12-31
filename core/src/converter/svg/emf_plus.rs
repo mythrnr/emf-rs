@@ -37,14 +37,20 @@ pub(crate) struct State {
     // EMF records, which the EMF playback path renders; drawing the EMF+
     // records too would double-draw, so EMF+ drawing is suppressed and
     // the EMF path is trusted. An EMF+ Only metafile has no EMF fallback,
-    // so its EMF+ records must be rendered.
-    dual: bool,
+    // so its EMF+ records must be rendered. `None` stands for a metafile
+    // without EMF+ records.
+    dual: Option<bool>,
 }
 
 impl State {
     /// Records whether the metafile is EMF+ Dual, from the EmfPlusHeader.
     pub fn set_dual(&mut self, dual: bool) {
-        self.dual = dual;
+        self.dual = Some(dual);
+    }
+
+    /// Whether the EMF+ records alone describe the graphics.
+    pub fn is_emf_plus_only(&self) -> bool {
+        self.dual == Some(false)
     }
 
     /// Stores an EMF+ object for later drawing, keeping only the image
@@ -61,7 +67,7 @@ impl State {
         object_id: u8,
         object: EmfPlusObjectData,
     ) -> Result<(), PlayError> {
-        if self.dual {
+        if self.dual == Some(true) {
             return Ok(());
         }
 
@@ -86,7 +92,7 @@ impl State {
         record: &EmfPlusDrawImage,
         document: &mut Document,
     ) -> Option<DrawImage> {
-        if self.dual {
+        if self.dual == Some(true) {
             return None;
         }
 

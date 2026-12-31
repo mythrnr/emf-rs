@@ -178,6 +178,14 @@ where
                 continue;
             }
 
+            // A record cannot read past its own size: its missing fields
+            // would come from the record behind it, which then starts in
+            // the wrong place.
+            let (record, rest) =
+                buf.split_at(size.remaining_bytes().min(buf.len()));
+            *buf = rest;
+            let buf = &mut &record[..];
+
             match record_type {
                 // bitmap record
                 RecordType::EMR_ALPHABLEND => {

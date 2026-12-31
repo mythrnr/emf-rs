@@ -13,6 +13,7 @@ import type { PageResult, Pair, RenderResult } from "./types.mts";
 
 const WORK_DIR = "/work";
 const BROWSERS_DIR = "/ms-playwright";
+const IMAGE_NAMES = ["base", "head", "diff"] as const;
 const STALL_TIMEOUT_MS = 60_000;
 const SVG_PATH = /^\/work\/(base|head)\/[0-9a-f]+\.svg$/;
 
@@ -50,7 +51,8 @@ function record(key: string, result: PageResult): void {
 
   const { images, ...rendered } = result;
   if (images) {
-    for (const [name, url] of Object.entries(images)) {
+    for (const name of IMAGE_NAMES) {
+      const url = images[name];
       writeFileSync(
         join(WORK_DIR, "images", `${key}-${name}.png`),
         Buffer.from(url.slice(url.indexOf(",") + 1), "base64"),
@@ -90,11 +92,15 @@ const server = createServer(async (request, response) => {
       stopBrowser();
     }
   } else if (url.startsWith("/result/")) {
-    record(
-      url.slice("/result/".length),
-      JSON.parse(await readBody(request)) as PageResult,
-    );
-    response.end();
+    const result = JSON.parse(await readBody(request)) as PageResult;
+    // The key becomes a part of file names, so only the pair that was handed
+    // out is accepted.
+    if (current && url === `/result/${current.key}`) {
+      record(current.key, result);
+      response.end();
+    } else {
+      response.writeHead(409).end();
+    }
   } else if (SVG_PATH.test(url)) {
     response.setHeader("content-type", "image/svg+xml");
     response.end(readFileSync(url));

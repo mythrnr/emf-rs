@@ -149,6 +149,10 @@ impl SVGPlayer {
 
     /// Adds an element, of which only the part in the clipping region shows.
     fn push_element(&mut self, record_number: usize, element: Node) {
+        if self.is_emf_drawing_ignored() {
+            return;
+        }
+
         let clip = self.clip.reference(&self.window, &mut self.document);
 
         self.document.clip_to(clip);
@@ -163,9 +167,32 @@ impl SVGPlayer {
         element: Node,
         mode: &str,
     ) {
+        if self.is_emf_drawing_ignored() {
+            return;
+        }
+
         let clip = self.clip.reference(&self.window, &mut self.document);
 
         self.document.push_blended_element(record_number, element, mode, clip);
+    }
+
+    /// Makes the page white within `area`, of which only the part in the
+    /// clipping region shows.
+    fn lay_paper(&mut self, area: Node) {
+        if self.is_emf_drawing_ignored() {
+            return;
+        }
+
+        let clip = self.clip.reference(&self.window, &mut self.document);
+
+        self.document.lay_paper(area, clip);
+    }
+
+    /// Whether the EMF records do not belong to the drawing. In a metafile
+    /// that is EMF+ Only, just those behind an EmfPlusGetDC record do.
+    fn is_emf_drawing_ignored(&self) -> bool {
+        self.emf_plus.is_emf_plus_only()
+            && !self.emf_plus_dispatcher.is_emf_announced()
     }
 
     /// Combines the clipping region with `shape`.
@@ -521,6 +548,20 @@ impl SVGPlayer {
 
         self.path = core::mem::take(&mut self.path).append(figures);
         self.path_end = None;
+    }
+
+    /// Takes the path for a record that uses it up, or returns `None` when
+    /// there is none. A path that is still under construction cannot be
+    /// used, and stays as it is.
+    fn take_path(&mut self) -> Option<Data> {
+        if self.context.graphics_environment.drawing.path_bracket {
+            info!("the path is not finished yet");
+            return None;
+        }
+
+        let path = core::mem::take(&mut self.path);
+
+        (!path.is_empty()).then_some(path)
     }
 
     /// Returns the start of the figure of a record that draws from the
@@ -992,11 +1033,7 @@ impl SVGPlayer {
         if let Some(mode) = blend_mode {
             // Multiplying with white paper is the same as without any.
             if mode != "multiply" {
-                let clip =
-                    self.clip.reference(&self.window, &mut self.document);
-                let area = self.rectangle_node(&destination);
-
-                self.document.lay_paper(area, clip);
+                self.lay_paper(self.rectangle_node(&destination));
             }
 
             self.push_blended_element(
@@ -1674,9 +1711,12 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SELECTCLIPPATH,
     ) -> Result<Self, PlayError> {
-        self.context.graphics_environment.drawing.path_bracket = false;
+        if self.context.graphics_environment.drawing.path_bracket {
+            info!("EMR_SELECTCLIPPATH is skipped in a path bracket.");
+            return Ok(self);
+        }
 
-        if self.path.is_empty() {
+        let Some(path) = self.take_path() else {
             // Not every record extends a path yet. Clipping with one that is
             // empty for that reason would hide everything that follows.
             info!("EMR_SELECTCLIPPATH is skipped because the path is empty.");
@@ -1686,10 +1726,10 @@ impl crate::converter::Player for SVGPlayer {
             }
 
             return Ok(self);
-        }
+        };
 
         let shape = Shape::Path {
-            data: core::mem::take(&mut self.path),
+            data: path,
             fill_rule: polygon_fill_rule(
                 self.context.graphics_environment.drawing.polyfill_mode,
             ),
@@ -2099,10 +2139,9 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_FILLPATH,
     ) -> Result<Self, PlayError> {
-        self.context.graphics_environment.drawing.path_bracket = false;
-        if self.path.is_empty() {
+        let Some(data) = self.take_path() else {
             return Ok(self);
-        }
+        };
 
         let fill = self.current_fill();
         let fill_rule = polygon_fill_rule(
@@ -2112,10 +2151,9 @@ impl crate::converter::Player for SVGPlayer {
         let path = Node::new("path")
             .set("fill", fill.as_str())
             .set("fill-rule", fill_rule.as_str())
-            .set("d", self.path.to_string());
+            .set("d", data.to_string());
 
         self.push_element(record_number, path);
-        self.path = Data::new();
 
         Ok(self)
     }
@@ -3055,9 +3093,9 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_STROKEANDFILLPATH,
     ) -> Result<Self, PlayError> {
-        if self.path.is_empty() {
+        let Some(data) = self.take_path() else {
             return Ok(self);
-        }
+        };
 
         let stroke = self.current_stroke();
         let fill = self.current_fill();
@@ -3068,11 +3106,10 @@ impl crate::converter::Player for SVGPlayer {
         let path = Node::new("path")
             .set("fill", fill.as_str())
             .set("fill-rule", fill_rule.as_str())
-            .set("d", self.path.close_open_figures().to_string());
+            .set("d", data.close_open_figures().to_string());
         let path = stroke.set_props(&self.context, path);
 
         self.push_element(record_number, path);
-        self.path = Data::new();
 
         Ok(self)
     }
@@ -3087,18 +3124,16 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_STROKEPATH,
     ) -> Result<Self, PlayError> {
-        if self.path.is_empty() {
+        let Some(data) = self.take_path() else {
             return Ok(self);
-        }
+        };
 
         let stroke = self.current_stroke();
-        let path = Node::new("path")
-            .set("fill", "none")
-            .set("d", self.path.to_string());
+        let path =
+            Node::new("path").set("fill", "none").set("d", data.to_string());
         let path = stroke.set_props(&self.context, path);
 
         self.push_element(record_number, path);
-        self.path = Data::new();
 
         Ok(self)
     }
@@ -3554,6 +3589,11 @@ impl crate::converter::Player for SVGPlayer {
         // and does not end the path bracket; the bracket continues
         // until EndPath or AbortPath. Subsequent MoveToEx/LineTo
         // records must keep accumulating into the same path.
+        if !self.context.graphics_environment.drawing.path_bracket {
+            info!("EMR_CLOSEFIGURE is skipped outside of a path bracket.");
+            return Ok(self);
+        }
+
         self.path = self.path.close();
         self.path_end = None;
 
@@ -3653,9 +3693,8 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         };
         let region = Node::new("path").set("d", outline.to_string());
-        let clip = self.clip.reference(&self.window, &mut self.document);
 
-        self.document.lay_paper(region.clone(), clip);
+        self.lay_paper(region.clone());
         // The difference to white is the inverted color.
         self.push_blended_element(
             record_number,

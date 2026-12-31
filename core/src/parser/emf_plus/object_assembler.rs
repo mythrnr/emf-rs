@@ -39,6 +39,19 @@ impl EmfPlusObjectAssembler {
         Self::default()
     }
 
+    /// Drops the fragments of an incomplete object. Call it for every
+    /// other EMF+ record, because the records of a continued object have
+    /// to be contiguous.
+    pub fn discard_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            warn!(
+                object_type = ?pending.object_type,
+                object_id = pending.object_id,
+                "incomplete continued EMF+ object is discarded",
+            );
+        }
+    }
+
     /// Whether a continued object is still waiting for its final
     /// fragment. If the stream ends in this state, the object is
     /// incomplete and its table slot keeps its previous content.
