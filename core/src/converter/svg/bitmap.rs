@@ -9,8 +9,12 @@ use crate::{
     converter::{
         PlayError,
         emf_plus::bitmap::encode_premultiplied_bgra,
-        playback_device_context::{Area, PatternBrush},
-        svg::{node::Node, util::url_string},
+        playback_device_context::{Area, PatternBrush, PlaybackDeviceContext},
+        svg::{
+            block::{Block, flip_rows, round_half_up},
+            node::Node,
+            util::url_string,
+        },
     },
     imports::*,
     parser::{DIBColors, XForm},
@@ -40,40 +44,37 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    /// Turns a source rectangle in pixels from the origin of the DIB into one
-    /// that starts at the top left corner: rows that are stored from the bottom
-    /// to the top are also counted that way.
-    fn area_from_origin(dib: &DeviceIndependentBitmap, source: &RectL) -> Area {
-        if signed_height(&dib.dib_header_info) < 0 {
-            return Area::from(source);
-        }
-
-        area_from_bottom(dib, source)
-    }
-
-    /// Returns the DIB with the part to transfer in pixels, or `None` when
-    /// the record has left out the bitmap.
-    pub fn into_dib(
+    /// Returns the DIB and how it is stretched over `destination`, which is in
+    /// logical coordinates, or `None` when the record has left out the bitmap.
+    ///
+    /// `is_copy` tells the raster operation SRCCOPY apart from all others.
+    pub fn stretch_over(
         self,
-    ) -> Result<Option<(DeviceIndependentBitmap, Area)>, PlayError> {
+        destination: RectL,
+        is_copy: bool,
+        context: &PlaybackDeviceContext,
+    ) -> Result<Option<(DeviceIndependentBitmap, Block)>, PlayError> {
         if self.bmi_src.is_empty() {
             return Ok(None);
         }
 
         let dib = parse_dib(&self.bmi_src, self.bits_src, self.usage_src)?;
-        let area = match &self.x_form_src {
-            Some(xform) => area_from_transform(xform, &self.rect),
-            None => Self::area_from_origin(&dib, &self.rect),
+        let block = match &self.x_form_src {
+            Some(xform) => Block::stretched(
+                transform_source(xform, &self.rect),
+                destination,
+                context,
+            ),
+            None => Block::of_dib(
+                self.rect,
+                signed_height(&dib.dib_header_info),
+                destination,
+                is_copy,
+                context,
+            ),
         };
 
-        Ok(Some((dib, area)))
-    }
-
-    /// Returns the recorded size with the signs that it has in pixels.
-    pub fn signed_size(&self) -> (i32, i32) {
-        self.x_form_src
-            .as_ref()
-            .map_or(self.size, |xform| signed_size(xform, self.size))
+        Ok(Some((dib, block)))
     }
 }
 
@@ -100,20 +101,6 @@ pub(crate) fn parse_dib(
     })
 }
 
-/// Turns a source rectangle in pixels, whose rows count from the bottom of
-/// the DIB, into one that starts at the top left corner.
-fn area_from_bottom(dib: &DeviceIndependentBitmap, source: &RectL) -> Area {
-    let area = Area::from(source);
-    let height =
-        i32::try_from(dib.dib_header_info.height()).unwrap_or(i32::MAX);
-
-    Area {
-        top: height.saturating_sub(area.bottom),
-        bottom: height.saturating_sub(area.top),
-        ..area
-    }
-}
-
 /// Whether a transform of the source scales, moves or mirrors it without
 /// turning it. The other ones are ignored.
 fn is_supported(xform: &XForm) -> bool {
@@ -123,42 +110,29 @@ fn is_supported(xform: &XForm) -> bool {
         && xform.m22.abs() > 0.0
 }
 
-/// Returns the size of a source with the signs that it has after `xform`,
-/// which can mirror it.
-pub(crate) fn signed_size(xform: &XForm, (cx, cy): (i32, i32)) -> (i32, i32) {
-    if !is_supported(xform) {
-        return (cx, cy);
-    }
-
-    let sign = |v: i32, scale: f32| {
-        if scale < 0.0 { v.saturating_neg() } else { v }
-    };
-
-    (sign(cx, xform.m11), sign(cy, xform.m22))
-}
-
 /// Maps a source rectangle in logical coordinates, whose rows count from
-/// the top, to pixels.
-pub(crate) fn area_from_transform(xform: &XForm, source: &RectL) -> Area {
+/// the top, to pixels. The order of its corners stays, so that a transform
+/// can mirror it.
+pub(crate) fn transform_source(xform: &XForm, source: &RectL) -> RectL {
     if !is_supported(xform) {
-        return Area::from(source);
+        return source.clone();
     }
 
     // A scale such as 1/41 has no exact value, so cutting off the fraction
-    // could lose a pixel. Like GDI, this rounds halves up, even negative ones.
+    // could lose a pixel.
     let round = |v: i32, scale: f32, offset: f32| {
-        (f64::from(v) * f64::from(scale) + f64::from(offset) + 0.5).floor()
+        round_half_up(f64::from(v) * f64::from(scale) + f64::from(offset))
             as i32
     };
     let x = |v: i32| round(v, xform.m11, xform.dx);
     let y = |v: i32| round(v, xform.m22, xform.dy);
 
-    Area::from(&RectL {
+    RectL {
         left: x(source.left),
         top: y(source.top),
         right: x(source.right),
         bottom: y(source.bottom),
-    })
+    }
 }
 
 fn whole_area(dib: &DeviceIndependentBitmap) -> Area {
@@ -240,8 +214,8 @@ pub(crate) fn scans_picture(
     first: u32,
     count: u32,
 ) -> Option<Node> {
-    let area = area_from_bottom(&dib, source);
     let signed = signed_height(&dib.dib_header_info);
+    let area = Area::from(&flip_rows(source, signed.saturating_abs()));
     let height = signed.unsigned_abs();
     let available = height.saturating_sub(first);
 

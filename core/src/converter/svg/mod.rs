@@ -1,5 +1,6 @@
 mod arc;
 mod bitmap;
+mod block;
 mod clip;
 mod document;
 mod emf_plus;
@@ -22,6 +23,7 @@ use crate::{
         },
         svg::{
             arc::{Ellipse, Position, sweep_between},
+            block::Block,
             clip::{Clip, Shape, everything},
             node::{Data, Node},
             util::{
@@ -909,24 +911,52 @@ impl SVGPlayer {
         }
     }
 
-    /// Draws `picture` over `destination`.
+    /// Draws `picture`, which shows the source of `block`, over the
+    /// destination.
     fn draw_picture(
         &mut self,
         record_number: usize,
         picture: Node,
-        destination: &RectL,
+        block: &Block,
     ) {
-        let picture = self.stretch_picture(picture, destination);
+        let picture = self.stretch_picture(picture, block);
 
         self.push_element(record_number, picture);
     }
 
+    /// Returns the area of the device that the destination of `block` covers.
+    /// The transform has to be axis-aligned.
+    fn block_area(&self, block: &Block) -> Area {
+        self.context
+            .transform_rect(block.destination())
+            .moved_by(block.offset())
+    }
+
+    /// Returns the element that outlines the destination of `block`.
+    fn block_node(&self, block: &Block) -> Node {
+        if self.context.xform.is_axis_aligned() {
+            return Self::place(Node::new("rect"), &self.block_area(block));
+        }
+
+        let (x, y) = block.offset();
+        let corners =
+            self.context.transform_corners(block.destination()).map(|corner| {
+                PointL {
+                    x: corner.x.saturating_add(x),
+                    y: corner.y.saturating_add(y),
+                }
+            });
+
+        Self::polygon_node(&corners)
+    }
+
     /// Stretches `picture`, which is an `image` or a part of one in an `svg`
-    /// element, over `destination`.
-    fn stretch_picture(&self, picture: Node, destination: &RectL) -> Node {
-        // The bitmap runs from the first corner of `destination` to the
+    /// element and shows the source of `block`, over the destination.
+    fn stretch_picture(&self, picture: Node, block: &Block) -> Node {
+        // The bitmap runs from the first corner of the destination to the
         // opposite one, which mirrors it for a negative size, and then
         // through the transform.
+        let destination = block.oriented_destination();
         let origin = XForm {
             m11: if destination.right < destination.left { -1.0 } else { 1.0 },
             m22: if destination.bottom < destination.top { -1.0 } else { 1.0 },
@@ -937,10 +967,12 @@ impl SVGPlayer {
         let xform = origin.then(&self.context.xform);
 
         if xform.is_upright() {
-            Self::place(picture, &self.context.transform_rect(destination))
+            Self::place(picture, &self.block_area(block))
         } else {
             let XForm { m11, m12, m21, m22, dx, dy } = xform;
-            let area = Area::from(destination);
+            let (offset_x, offset_y) = block.offset();
+            let (dx, dy) = (dx + offset_x as f32, dy + offset_y as f32);
+            let area = Area::from(&destination);
 
             let picture = picture
                 .set("width", area.width().to_string())
@@ -1015,11 +1047,17 @@ impl SVGPlayer {
             }
         };
 
-        let source_size = source.signed_size();
-        let Some((mut dib, area)) = source.into_dib()? else {
+        let source_size = source.size;
+        let Some((mut dib, block)) = source.stretch_over(
+            destination,
+            operation == TernaryRasterOperation::SRCCOPY,
+            &self.context,
+        )?
+        else {
             info!(?operation, "a block transfer lacks its source bitmap");
             return Ok(());
         };
+        let area = block.source();
 
         if Self::has_no_pixel(source_size, &area) {
             info!(?operation, "a block transfer without a pixel is skipped");
@@ -1044,23 +1082,21 @@ impl SVGPlayer {
             dib.colors = bitmap::dark_color_mask(&dib);
         }
 
-        let picture = self.stretch_picture(
-            bitmap::picture(dib, &area, false),
-            &Self::mirror_with_source(&destination, source_size),
-        );
+        let picture =
+            self.stretch_picture(bitmap::picture(dib, &area, false), &block);
 
         if let Some(color) = mask_color {
             let mask = self.document.define(
                 Node::new("mask")
                     .add(picture.set("style", bitmap::CRISP_RENDERING)),
             );
-            let block = self
-                .rectangle_node(&destination)
+            let rect = self
+                .block_node(&block)
                 .set("fill", color)
                 .set("stroke", "none")
                 .set("mask", url_string(&format!("#{mask}")));
 
-            self.push_element(record_number, block);
+            self.push_element(record_number, rect);
 
             return Ok(());
         }
@@ -1078,7 +1114,7 @@ impl SVGPlayer {
         if let Some(mode) = blend_mode {
             // Multiplying with white paper is the same as without any.
             if operation != TernaryRasterOperation::SRCAND {
-                self.lay_paper(self.rectangle_node(&destination));
+                self.lay_paper(self.block_node(&block));
             }
 
             self.push_blended_element(
@@ -1330,26 +1366,6 @@ impl SVGPlayer {
             || (cy_src != 0 && area.height() == 0)
     }
 
-    /// Turns the corners of `destination` for a source rectangle of a
-    /// negative size: an axis is mirrored when only one of the two sizes
-    /// is negative.
-    fn mirror_with_source(
-        destination: &RectL,
-        (cx_src, cy_src): (i32, i32),
-    ) -> RectL {
-        let RectL { mut left, mut top, mut right, mut bottom } = *destination;
-
-        if cx_src < 0 {
-            core::mem::swap(&mut left, &mut right);
-        }
-
-        if cy_src < 0 {
-            core::mem::swap(&mut top, &mut bottom);
-        }
-
-        RectL { left, top, right, bottom }
-    }
-
     /// The extent of the window and the viewport until a record sets them.
     /// The bounds can be wider than i32, but a mapping reads an extent past
     /// that as a negative one.
@@ -1438,15 +1454,25 @@ impl crate::converter::Player for SVGPlayer {
             record.bits_src,
             record.usage_src,
         )?;
-        let source = bitmap::area_from_transform(
-            &record.x_form_src,
-            &Self::rect_of_size(
-                (record.x_src, record.y_src),
-                (record.cx_src, record.cy_src),
+        // A transform that mirrors the source does not mirror the bitmap.
+        let Area { left, top, right, bottom } =
+            Area::from(&bitmap::transform_source(
+                &record.x_form_src,
+                &Self::rect_of_size(
+                    (record.x_src, record.y_src),
+                    (record.cx_src, record.cy_src),
+                ),
+            ));
+        let block = Block::blended(
+            RectL { left, top, right, bottom },
+            Self::rect_of_size(
+                (record.x_dest, record.y_dest),
+                (record.cx_dest, record.cy_dest),
             ),
+            &self.context,
         );
         let picture =
-            bitmap::picture(dib, &source, alpha_format == AC_SRC_ALPHA);
+            bitmap::picture(dib, &block.source(), alpha_format == AC_SRC_ALPHA);
         let picture = if src_constant_alpha == u8::MAX {
             picture
         } else {
@@ -1455,14 +1481,7 @@ impl crate::converter::Player for SVGPlayer {
             picture.set("opacity", format!("{opacity:.3}"))
         };
 
-        self.draw_picture(
-            record_number,
-            picture,
-            &Self::rect_of_size(
-                (record.x_dest, record.y_dest),
-                (record.cx_dest, record.cy_dest),
-            ),
-        );
+        self.draw_picture(record_number, picture, &block);
 
         Ok(self)
     }
@@ -1665,7 +1684,15 @@ impl crate::converter::Player for SVGPlayer {
             record.usage_src,
         )?;
         let rect = Self::rect_of_size((record.x_src, record.y_src), size);
-        let source = bitmap::area_from_transform(&record.x_form_src, &rect);
+        let block = Block::stretched(
+            bitmap::transform_source(&record.x_form_src, &rect),
+            Self::rect_of_size(
+                (record.x_dest, record.y_dest),
+                (record.cx_dest, record.cy_dest),
+            ),
+            &self.context,
+        );
+        let source = block.source();
 
         if Self::has_no_pixel(size, &source) {
             info!("EMR_TRANSPARENTBLT is skipped because it has no pixel.");
@@ -1687,17 +1714,7 @@ impl crate::converter::Player for SVGPlayer {
             bitmap::picture(dib, &source, false)
         };
 
-        self.draw_picture(
-            record_number,
-            picture,
-            &Self::mirror_with_source(
-                &Self::rect_of_size(
-                    (record.x_dest, record.y_dest),
-                    (record.cx_dest, record.cy_dest),
-                ),
-                bitmap::signed_size(&record.x_form_src, size),
-            ),
-        );
+        self.draw_picture(record_number, picture, &block);
 
         Ok(self)
     }

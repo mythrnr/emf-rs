@@ -271,12 +271,9 @@ impl Clip {
         document: &mut Document,
     ) {
         self.region = match self.region.take() {
-            Some(Region::Area(area)) => Some(Region::Area(Area {
-                left: area.left.saturating_add(dx),
-                top: area.top.saturating_add(dy),
-                right: area.right.saturating_add(dx),
-                bottom: area.bottom.saturating_add(dy),
-            })),
+            Some(Region::Area(area)) => {
+                Some(Region::Area(area.moved_by((dx, dy))))
+            }
             Some(region) if !region.is_too_deep() => {
                 let (reference, depth) = region.reference(document);
 
