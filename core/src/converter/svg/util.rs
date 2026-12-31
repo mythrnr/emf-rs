@@ -196,14 +196,14 @@ pub struct Stroke {
     /// sets the color of the line around an element
     color: wmf_core::parser::ColorRef,
     /// sets the width of the line around an element
-    width: i16,
+    width: u32,
     /// sets the opacity of the line around an element
     opacity: f32,
     /// sets the shape of the end-lines for a line or open path
     line_cap: String,
     /// sets the line to show as a dashed line: the lengths of the dashes
     /// and gaps as multiples of the width, or empty for a solid line
-    dash_pattern: &'static [i32],
+    dash_pattern: &'static [u32],
     /// sets the shape of the corners where two lines meet
     line_join: String,
 }
@@ -238,7 +238,7 @@ impl From<&LogPenEx> for Stroke {
             }
         };
 
-        stroke.width = v.width as i16;
+        stroke.width = v.width;
 
         // The line style is a number in the low bits, while the caps and
         // the joins are flags.
@@ -283,7 +283,7 @@ impl Stroke {
     }
 
     /// The dashes and gaps of a line that is `width` wide.
-    fn dash_array(&self, width: i32) -> String {
+    fn dash_array(&self, width: u32) -> String {
         if self.dash_pattern.is_empty() {
             return "none".to_owned();
         }
@@ -307,7 +307,7 @@ impl Stroke {
         format!("{:.02}", self.opacity)
     }
 
-    pub fn width(&self) -> i16 {
+    pub fn width(&self) -> u32 {
         self.width
     }
 
@@ -316,8 +316,13 @@ impl Stroke {
             return elem.set("stroke", "none");
         }
 
-        let scale = ctx.xform.calc_scale();
-        let width = core::cmp::max((f32::from(self.width()) * scale) as i32, 1);
+        let scale = f64::from(ctx.xform.calc_scale());
+        let scaled = if scale.is_finite() && scale > 0.0 {
+            (f64::from(self.width()) * scale).round()
+        } else {
+            0.0
+        };
+        let width = (scaled as u32).max(1);
         let mut elem = elem
             .set("stroke", self.color())
             .set("stroke-dasharray", self.dash_array(width))
@@ -389,4 +394,91 @@ pub fn polygon_fill_rule(polyfill_mode: PolygonFillMode) -> String {
         PolygonFillMode::WINDING => "nonzero",
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pen_with_width(width: u32, style: PenStyle) -> LogPenEx {
+        LogPenEx {
+            pen_style: PenStyleFlags::single(style),
+            width,
+            brush: LogPenExBrush::Solid {
+                color_ref: wmf_core::parser::ColorRef::black(),
+            },
+            num_style_entries: 0,
+            style_entry: vec![],
+        }
+    }
+
+    fn context_with_scale(scale: f32) -> PlaybackDeviceContext {
+        PlaybackDeviceContext {
+            xform: XForm { m11: scale, m22: scale, ..XForm::default() },
+            ..PlaybackDeviceContext::default()
+        }
+    }
+
+    #[test]
+    fn stroke_preserves_32bit_pen_widths_and_handles_boundaries() {
+        // (logical width, scale, expected stroke-width)
+        let cases = [
+            (0_u32, 1.0_f32, "1"),
+            (0, 0.01, "1"),
+            (40_000, 1.0, "40000"),
+            (40_000, 0.01, "400"),
+            (65_536, 1.0, "65536"),
+            (70_000, 1.0, "70000"),
+            (70_000, 0.01, "700"),
+            (u32::MAX, 1.0, "4294967295"),
+            (u32::MAX, 0.01, "42949672"),
+            (u32::MAX, 2.0, "4294967295"),
+            (40_000, 0.0, "1"),
+            (40_000, f32::NAN, "1"),
+            (40_000, f32::INFINITY, "1"),
+        ];
+
+        for (width, scale, expected) in cases {
+            let pen = pen_with_width(width, PenStyle::PS_SOLID);
+            let stroke = Stroke::from(&pen);
+            assert_eq!(stroke.width(), width);
+            let ctx = context_with_scale(scale);
+            let svg = stroke.set_props(&ctx, Node::new("path")).to_string();
+
+            assert!(
+                svg.contains(&format!(r#"stroke-width="{expected}""#)),
+                "width={width}, scale={scale}: {svg}",
+            );
+        }
+    }
+
+    #[test]
+    fn stroke_dashes_saturate_for_large_widths() {
+        let pen = pen_with_width(u32::MAX, PenStyle::PS_DASH);
+        let stroke = Stroke::from(&pen);
+        let ctx = context_with_scale(1.0);
+        let svg = stroke.set_props(&ctx, Node::new("path")).to_string();
+
+        assert!(
+            svg.contains(r#"stroke-width="4294967295""#),
+            "unexpected stroke-width: {svg}",
+        );
+        assert!(
+            svg.contains(r#"stroke-dasharray="4294967295 4294967295""#),
+            "unexpected stroke-dasharray: {svg}",
+        );
+    }
+
+    #[test]
+    fn stroke_preserves_width_under_mirrored_transform() {
+        let pen = pen_with_width(40_000, PenStyle::PS_SOLID);
+        let stroke = Stroke::from(&pen);
+        let ctx = PlaybackDeviceContext {
+            xform: XForm { m11: -0.01, m22: 0.01, ..XForm::default() },
+            ..PlaybackDeviceContext::default()
+        };
+        let svg = stroke.set_props(&ctx, Node::new("path")).to_string();
+
+        assert!(svg.contains(r#"stroke-width="400""#), "{svg}");
+    }
 }
