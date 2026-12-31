@@ -51,10 +51,7 @@ impl EMR_POLYTEXTOUTW {
         record_type: crate::parser::RecordType,
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
-        use crate::parser::records::{
-            bounded_vec, check_total_points, consume_remaining_bytes,
-            read_field, read_with,
-        };
+        use crate::parser::records::{read_bytes_field, read_field, read_with};
 
         crate::parser::ParseError::expect_eq(
             "record_type",
@@ -69,24 +66,12 @@ impl EMR_POLYTEXTOUTW {
         let ey_scale: f32 = read_field(buf, &mut size)?;
         let c_strings: u32 = read_field(buf, &mut size)?;
 
-        // `c_strings` is unbounded in the spec; cap it before driving
-        // the read loop.
-        check_total_points(c_strings)?;
-
-        let w_emr_text = {
-            let mut entries = bounded_vec(c_strings as usize);
-
-            for _ in 0..c_strings {
-                let offset = size.consumed_bytes();
-                entries.push(read_with(buf, &mut size, |b| {
-                    crate::parser::EmrText::parse(b, &record_type, offset)
-                })?);
-            }
-
-            entries
-        };
-
-        consume_remaining_bytes(buf, size.remaining_bytes())?;
+        let offset = size.consumed_bytes();
+        let remaining_bytes = size.remaining_bytes();
+        let data = read_bytes_field(buf, &mut size, remaining_bytes)?;
+        let w_emr_text = crate::parser::EmrText::parse_array(
+            &data, offset, c_strings, true,
+        )?;
 
         Ok(Self {
             record_type,

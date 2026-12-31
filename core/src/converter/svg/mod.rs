@@ -796,6 +796,75 @@ impl SVGPlayer {
             .close()
     }
 
+    /// Draws `string` with the selected font at `reference`, whose meaning
+    /// depends on the text alignment.
+    fn draw_text(
+        &mut self,
+        record_number: usize,
+        graphics_mode: GraphicsMode,
+        reference: &PointL,
+        string: &str,
+    ) {
+        let font = &self.selected_emf_object.font;
+        let color = color_from_color_ref(
+            &self.context.graphics_environment.drawing.text_color,
+        );
+        let alignment = self.context.graphics_environment.text.text_alignment;
+        let point = self.context.transform_point_l(reference);
+        // The transform of turned text moves it to its reference point, so
+        // that the text itself starts at the origin.
+        let (point, placement) = match self
+            .context
+            .text_orientation(graphics_mode)
+        {
+            Some([m11, m12, m21, m22]) => {
+                let PointL { x, y } = point;
+
+                (
+                    PointL { x: 0, y: 0 },
+                    Some(format!("matrix({m11} {m12} {m21} {m22} {x} {y})")),
+                )
+            }
+            None => (point, None),
+        };
+
+        let text = Node::new("text")
+            .set("x", point.x.to_string())
+            .set("y", point.y.to_string())
+            .set("text-anchor", text_align(alignment))
+            .set("dominant-baseline", text_baseline(alignment))
+            .set("fill", color)
+            .add(Node::new_text(string));
+        let (text, styles) =
+            font.set_props(&self.context, text, &point, placement);
+        let text = text.set("style", styles.join(""));
+
+        self.push_element(record_number, text);
+    }
+
+    /// Draws the strings of a record in which they share all attributes.
+    fn draw_texts(
+        &mut self,
+        record_number: usize,
+        graphics_mode: GraphicsMode,
+        texts: &[EmrText],
+    ) {
+        let charset = self.selected_emf_object.font.charset;
+
+        for text in texts {
+            let string = text.decode(charset);
+
+            if !string.is_empty() {
+                self.draw_text(
+                    record_number,
+                    graphics_mode,
+                    &text.reference,
+                    &string,
+                );
+            }
+        }
+    }
+
     /// Draws `picture` over `destination`.
     fn draw_picture(
         &mut self,
@@ -1989,11 +2058,14 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn ext_text_out_a(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_EXTTEXTOUTA,
     ) -> Result<Self, PlayError> {
-        info!("EMR_EXTTEXTOUTA: not implemented");
+        self.draw_texts(record_number, record.i_graphics_mode, &[
+            record.a_emr_text
+        ]);
+
         Ok(self)
     }
 
@@ -2007,42 +2079,12 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_EXTTEXTOUTW,
     ) -> Result<Self, PlayError> {
-        let font = &self.selected_emf_object.font;
-        let color = color_from_color_ref(
-            &self.context.graphics_environment.drawing.text_color,
+        self.draw_text(
+            record_number,
+            record.i_graphics_mode,
+            &record.w_emr_text.reference,
+            &record.w_emr_text.string_buffer,
         );
-        let alignment = self.context.graphics_environment.text.text_alignment;
-        let point =
-            self.context.transform_point_l(&record.w_emr_text.reference);
-        // The transform of turned text moves it to its reference point, so
-        // that the text itself starts at the origin.
-        let (point, placement) = match self
-            .context
-            .text_orientation(record.i_graphics_mode)
-        {
-            Some([m11, m12, m21, m22]) => {
-                let PointL { x, y } = point;
-
-                (
-                    PointL { x: 0, y: 0 },
-                    Some(format!("matrix({m11} {m12} {m21} {m22} {x} {y})")),
-                )
-            }
-            None => (point, None),
-        };
-
-        let text = Node::new("text")
-            .set("x", point.x.to_string())
-            .set("y", point.y.to_string())
-            .set("text-anchor", text_align(alignment))
-            .set("dominant-baseline", text_baseline(alignment))
-            .set("fill", color)
-            .add(Node::new_text(record.w_emr_text.string_buffer));
-        let (text, styles) =
-            font.set_props(&self.context, text, &point, placement);
-        let text = text.set("style", styles.join(""));
-
-        self.push_element(record_number, text);
 
         Ok(self)
     }
@@ -2649,11 +2691,16 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn poly_text_out_a(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_POLYTEXTOUTA,
     ) -> Result<Self, PlayError> {
-        info!("EMR_POLYTEXTOUTA: not implemented");
+        self.draw_texts(
+            record_number,
+            record.i_graphics_mode,
+            &record.a_emr_text,
+        );
+
         Ok(self)
     }
 
@@ -2663,11 +2710,16 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn poly_text_out_w(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_POLYTEXTOUTW,
     ) -> Result<Self, PlayError> {
-        info!("EMR_POLYTEXTOUTW: not implemented");
+        self.draw_texts(
+            record_number,
+            record.i_graphics_mode,
+            &record.w_emr_text,
+        );
+
         Ok(self)
     }
 
@@ -2979,11 +3031,17 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn small_text_out(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_SMALLTEXTOUT,
     ) -> Result<Self, PlayError> {
-        info!("EMR_SMALLTEXTOUT: not implemented");
+        self.draw_text(
+            record_number,
+            record.i_graphics_mode,
+            &PointL { x: record.x, y: record.y },
+            &record.text_string,
+        );
+
         Ok(self)
     }
 

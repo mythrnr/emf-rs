@@ -263,6 +263,41 @@ fn malformed_records_are_rejected_without_a_panic() {
             expected: Expected::ParseError,
         },
         TestCase {
+            desc: "EMR_POLYTEXTOUTA with offString before the strings",
+            records: vec![record(
+                EMR_POLYTEXTOUTA,
+                &[&poly_text_params(1)[..], &[0, 0, 4, 40, 0], &[0; 4], &[
+                    84, 0, 0, 0, 0, 0,
+                ]]
+                .concat(),
+            )],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "EMR_POLYTEXTOUTA with offString past the record",
+            records: vec![record(
+                EMR_POLYTEXTOUTA,
+                &[&poly_text_params(1)[..], &[0, 0, 4, -1, 0], &[0; 4], &[
+                    84, 0, 0, 0, 0, 0,
+                ]]
+                .concat(),
+            )],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            // Each string alone would fit.
+            desc: "EMR_POLYTEXTOUTA with strings that share their bytes",
+            records: vec![{
+                let mut params = poly_text_params(3);
+                for _ in 0..3 {
+                    params.extend([0, 0, 4, 160, 0, 0, 0, 0, 0, 164]);
+                }
+                params.extend([0; 5]);
+                record(EMR_POLYTEXTOUTA, &params)
+            }],
+            expected: Expected::ParseError,
+        },
+        TestCase {
             desc: "EMR_COMMENT with DataSize past the end of the file",
             records: vec![record(EMR_COMMENT, &[-1])],
             expected: Expected::ParseError,
