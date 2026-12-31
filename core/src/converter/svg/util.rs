@@ -453,24 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn stroke_dashes_saturate_for_large_widths() {
-        let pen = pen_with_width(u32::MAX, PenStyle::PS_DASH);
-        let stroke = Stroke::from(&pen);
-        let ctx = context_with_scale(1.0);
-        let svg = stroke.set_props(&ctx, Node::new("path")).to_string();
-
-        assert!(
-            svg.contains(r#"stroke-width="4294967295""#),
-            "unexpected stroke-width: {svg}",
-        );
-        assert!(
-            svg.contains(r#"stroke-dasharray="4294967295 4294967295""#),
-            "unexpected stroke-dasharray: {svg}",
-        );
-    }
-
-    #[test]
-    fn stroke_widths_of_thin_pens_are_rounded() {
+    fn stroke_widths_and_dashes_are_rounded_and_saturate() {
         // (logical width, scale, expected stroke-width, expected
         // stroke-dasharray)
         let cases = [
@@ -481,6 +464,7 @@ mod tests {
             (3, 0.5, "2", "20 20"),
             (5, 0.25, "1", "10 10"),
             (1, 0.25, "1", "10 10"),
+            (u32::MAX, 1.0, "4294967295", "4294967295 4294967295"),
         ];
 
         for (width, scale, expected_width, expected_dashes) in cases {

@@ -1,8 +1,8 @@
 //! Turns the DIBs of EMF records into SVG nodes.
 
 use wmf_core::parser::{
-    BitCount, BitmapBuffer, BitmapInfoHeader, BitmapInfoHeaderInfo, ColorRef,
-    Colors, Compression, DeviceIndependentBitmap, RGBQuad, RGBTriple, RectL,
+    BitCount, BitmapBuffer, BitmapInfoHeader, BitmapInfoHeaderInfo, Colors,
+    Compression, DeviceIndependentBitmap, RGBQuad, RGBTriple, RectL,
 };
 
 use crate::{
@@ -35,9 +35,22 @@ pub(crate) struct Source {
     pub x_form_src: Option<XForm>,
     /// The part of the bitmap to transfer.
     pub rect: RectL,
+    /// The size of `rect` as the record gives it.
+    pub size: (i32, i32),
 }
 
 impl Source {
+    /// Turns a source rectangle in pixels from the origin of the DIB into one
+    /// that starts at the top left corner: rows that are stored from the bottom
+    /// to the top are also counted that way.
+    fn area_from_origin(dib: &DeviceIndependentBitmap, source: &RectL) -> Area {
+        if signed_height(&dib.dib_header_info) < 0 {
+            return Area::from(source);
+        }
+
+        area_from_bottom(dib, source)
+    }
+
     /// Returns the DIB with the part to transfer in pixels, or `None` when
     /// the record has left out the bitmap.
     pub fn into_dib(
@@ -50,10 +63,17 @@ impl Source {
         let dib = parse_dib(&self.bmi_src, self.bits_src, self.usage_src)?;
         let area = match &self.x_form_src {
             Some(xform) => area_from_transform(xform, &self.rect),
-            None => area_from_origin(&dib, &self.rect),
+            None => Self::area_from_origin(&dib, &self.rect),
         };
 
         Ok(Some((dib, area)))
+    }
+
+    /// Returns the recorded size with the signs that it has in pixels.
+    pub fn signed_size(&self) -> (i32, i32) {
+        self.x_form_src
+            .as_ref()
+            .map_or(self.size, |xform| signed_size(xform, self.size))
     }
 }
 
@@ -80,19 +100,10 @@ pub(crate) fn parse_dib(
     })
 }
 
-/// Turns a source rectangle in pixels from the origin of the DIB into one
-/// that starts at the top left corner: rows that are stored from the bottom
-/// to the top are also counted that way.
-pub(crate) fn area_from_origin(
-    dib: &DeviceIndependentBitmap,
-    source: &RectL,
-) -> Area {
+/// Turns a source rectangle in pixels, whose rows count from the bottom of
+/// the DIB, into one that starts at the top left corner.
+fn area_from_bottom(dib: &DeviceIndependentBitmap, source: &RectL) -> Area {
     let area = Area::from(source);
-
-    if signed_height(&dib.dib_header_info) < 0 {
-        return area;
-    }
-
     let height =
         i32::try_from(dib.dib_header_info.height()).unwrap_or(i32::MAX);
 
@@ -103,15 +114,44 @@ pub(crate) fn area_from_origin(
     }
 }
 
+/// Whether a transform of the source scales, moves or mirrors it without
+/// turning it. The other ones are ignored.
+fn is_supported(xform: &XForm) -> bool {
+    xform.m11.abs() > 0.0
+        && xform.m12 == 0.0
+        && xform.m21 == 0.0
+        && xform.m22.abs() > 0.0
+}
+
+/// Returns the size of a source with the signs that it has after `xform`,
+/// which can mirror it.
+pub(crate) fn signed_size(xform: &XForm, (cx, cy): (i32, i32)) -> (i32, i32) {
+    if !is_supported(xform) {
+        return (cx, cy);
+    }
+
+    let sign = |v: i32, scale: f32| {
+        if scale < 0.0 { v.saturating_neg() } else { v }
+    };
+
+    (sign(cx, xform.m11), sign(cy, xform.m22))
+}
+
 /// Maps a source rectangle in logical coordinates, whose rows count from
-/// the top, to pixels. A transform that turns or mirrors the source is ignored.
+/// the top, to pixels.
 pub(crate) fn area_from_transform(xform: &XForm, source: &RectL) -> Area {
-    if !xform.is_upright() {
+    if !is_supported(xform) {
         return Area::from(source);
     }
 
-    let x = |v: i32| (v as f32 * xform.m11 + xform.dx) as i32;
-    let y = |v: i32| (v as f32 * xform.m22 + xform.dy) as i32;
+    // A scale such as 1/41 has no exact value, so cutting off the fraction
+    // could lose a pixel. Like GDI, this rounds halves up, even negative ones.
+    let round = |v: i32, scale: f32, offset: f32| {
+        (f64::from(v) * f64::from(scale) + f64::from(offset) + 0.5).floor()
+            as i32
+    };
+    let x = |v: i32| round(v, xform.m11, xform.dx);
+    let y = |v: i32| round(v, xform.m22, xform.dy);
 
     Area::from(&RectL {
         left: x(source.left),
@@ -119,6 +159,27 @@ pub(crate) fn area_from_transform(xform: &XForm, source: &RectL) -> Area {
         right: x(source.right),
         bottom: y(source.bottom),
     })
+}
+
+fn whole_area(dib: &DeviceIndependentBitmap) -> Area {
+    let clamp = |size: usize| i32::try_from(size).unwrap_or(i32::MAX);
+
+    Area {
+        left: 0,
+        top: 0,
+        right: clamp(dib.dib_header_info.width()),
+        bottom: clamp(dib.dib_header_info.height()),
+    }
+}
+
+/// Returns the part of `dib` that `source` stands for: an empty one stands
+/// for the whole bitmap.
+fn shown_area(dib: &DeviceIndependentBitmap, source: &Area) -> Area {
+    if source.width() == 0 || source.height() == 0 {
+        return whole_area(dib);
+    }
+
+    source.clone()
 }
 
 /// Returns the node that draws the part of `dib` within `source`, which is
@@ -132,21 +193,18 @@ pub(crate) fn picture(
 ) -> Node {
     let width = dib.dib_header_info.width();
     let height = dib.dib_header_info.height();
+    let whole = whole_area(&dib);
+    let shown = shown_area(&dib, source);
     // Without preserveAspectRatio, SVG would fit the bitmap into the area
     // instead of stretching it.
-    let image = image(dib, has_alpha).set("preserveAspectRatio", "none");
+    let image = if has_alpha { image(dib, true) } else { opaque_image(dib) }
+        .set("preserveAspectRatio", "none");
 
-    let is_whole = source.left == 0
-        && source.top == 0
-        && source.width() as usize == width
-        && source.height() as usize == height;
-    let is_empty = source.width() == 0 || source.height() == 0;
-
-    if is_whole || is_empty {
+    if shown == whole {
         return image;
     }
 
-    cut_out(image.set("width", width).set("height", height), source)
+    cut_out(image.set("width", width).set("height", height), &shown)
 }
 
 /// Returns the node that draws the part of `dib` within `source` where
@@ -158,57 +216,67 @@ pub(crate) fn masked_picture(
 ) -> Node {
     let width = dib.dib_header_info.width();
     let height = dib.dib_header_info.height();
-    let image = image(dib, false)
+    let shown = shown_area(&dib, source);
+    let image = opaque_image(dib)
         .set("preserveAspectRatio", "none")
         .set("width", width)
         .set("height", height)
         .set("style", CRISP_RENDERING)
         .set("mask", url_string(&format!("#{mask}")));
 
-    if source.width() == 0 || source.height() == 0 {
-        let whole = Area {
-            left: 0,
-            top: 0,
-            right: i32::try_from(width).unwrap_or(i32::MAX),
-            bottom: i32::try_from(height).unwrap_or(i32::MAX),
-        };
-
-        return cut_out(image, &whole);
-    }
-
     // The mask has the size of the bitmap, so the image has to keep it and
     // is stretched by the element around it.
-    cut_out(image, source)
+    cut_out(image, &shown)
 }
 
 /// Returns the node that draws the part of a DIB within `source`, when the
 /// record contains only the `count` scan lines from `first` on.
 ///
-/// Scan lines count in the order in which they are stored.
+/// Scan lines and the rows of `source` count from the bottom of the DIB,
+/// even when its rows are stored from the top to the bottom.
 pub(crate) fn scans_picture(
     mut dib: DeviceIndependentBitmap,
     source: &RectL,
     first: u32,
     count: u32,
 ) -> Option<Node> {
-    let area = area_from_origin(&dib, source);
+    let area = area_from_bottom(&dib, source);
     let signed = signed_height(&dib.dib_header_info);
     let height = signed.unsigned_abs();
-    let count = count.min(height.saturating_sub(first));
+    let available = height.saturating_sub(first);
 
-    if count == 0 {
+    // An area at the end of the coordinates can lose its size. An empty one
+    // would stand for the whole bitmap.
+    if count == 0 || area.width() == 0 || area.height() == 0 {
         return None;
     }
 
-    if count == height {
+    // Scan lines of different lengths cannot be told apart, so GDI ignores
+    // which of them the record claims to contain.
+    if matches!(
+        compression(&dib.dib_header_info),
+        Compression::BI_RLE4 | Compression::BI_RLE8
+    ) {
         return Some(picture(dib, &area, false));
     }
 
-    let top = if signed < 0 { first } else { height - first - count };
+    if available == 0 {
+        return None;
+    }
+
+    // The scan lines past the top are the first ones that a DIB stores from
+    // the top to the bottom. They have to stay, as the others follow them.
+    let count = count.min(if signed < 0 { height } else { available });
+
+    if first == 0 && count == height {
+        return Some(picture(dib, &area, false));
+    }
+
+    let top = i64::from(height) - i64::from(first) - i64::from(count);
     let width = dib.dib_header_info.width();
     set_height(&mut dib.dib_header_info, count);
 
-    let image = image(dib, false)
+    let image = opaque_image(dib)
         .set("preserveAspectRatio", "none")
         .set("y", top)
         .set("width", width)
@@ -242,7 +310,7 @@ fn cut_out(image: Node, area: &Area) -> Node {
 /// colors. Expanding the pixels instead would make it up to 32 times larger.
 pub(crate) fn transparency_mask(
     dib: &DeviceIndependentBitmap,
-    transparent: &ColorRef,
+    transparent: &wmf_core::parser::ColorRef,
 ) -> Option<Node> {
     let shade = |red: u8, green: u8, blue: u8| {
         let is_transparent = (red, green, blue)
@@ -295,7 +363,7 @@ pub(crate) fn transparency_mask(
 /// pixels contain their colors, has the color `transparent`.
 fn mask_of_pixels(
     dib: &DeviceIndependentBitmap,
-    transparent: &ColorRef,
+    transparent: &wmf_core::parser::ColorRef,
 ) -> Option<DeviceIndependentBitmap> {
     /// Rows are padded to a multiple of this many bits.
     const ROW_ALIGNMENT: usize = 32;
@@ -405,7 +473,7 @@ pub(crate) fn brush_tile(brush: &PatternBrush, is_mask: bool) -> Node {
     let height = dib.dib_header_info.height();
 
     if is_mask {
-        dib.colors = text_color_mask(&dib);
+        dib.colors = dark_color_mask(&dib);
     }
 
     let image = image(dib, false).set("width", width).set("height", height);
@@ -442,10 +510,23 @@ fn image(dib: DeviceIndependentBitmap, has_alpha: bool) -> Node {
     Node::new("image").set("href", bitmap.as_data_url())
 }
 
-/// Returns the colors that turn the DIB of a monochrome brush into a mask:
-/// white where the text color shows, and black where the background color
-/// does. The dark one of the two colors stands for the text color.
-fn text_color_mask(dib: &DeviceIndependentBitmap) -> Colors {
+/// Returns an `image` whose pixels hide what is below them. GDI transfers
+/// the alpha channel of a DIB like any other bits, but a renderer would blend
+/// the pixels by the one that the header declares.
+fn opaque_image(mut dib: DeviceIndependentBitmap) -> Node {
+    match &mut dib.dib_header_info {
+        BitmapInfoHeader::Core(_) | BitmapInfoHeader::Info(_) => {}
+        BitmapInfoHeader::V4(v) => v.alpha_mask = 0,
+        BitmapInfoHeader::V5(v) => v.alpha_mask = 0,
+    }
+
+    image(dib, false)
+}
+
+/// Returns the colors that turn a DIB of two colors into a mask: white for
+/// the dark one, and black for the other one. In the DIB of a monochrome
+/// brush, the dark one stands for the text color.
+pub(crate) fn dark_color_mask(dib: &DeviceIndependentBitmap) -> Colors {
     let is_dark = |red: u8, green: u8, blue: u8| {
         u16::from(red) + u16::from(green) + u16::from(blue) < 3 * 128
     };
@@ -481,6 +562,15 @@ fn signed_height(header: &BitmapInfoHeader) -> i32 {
     }
 }
 
+fn compression(header: &BitmapInfoHeader) -> Compression {
+    match header {
+        BitmapInfoHeader::Core(_) => Compression::BI_RGB,
+        BitmapInfoHeader::Info(v) => v.compression,
+        BitmapInfoHeader::V4(v) => v.compression,
+        BitmapInfoHeader::V5(v) => v.compression,
+    }
+}
+
 /// Changes the height of a DIB, but not the order of its rows.
 fn set_height(header: &mut BitmapInfoHeader, height: u32) {
     let signed = i32::try_from(height).unwrap_or(i32::MAX);
@@ -506,32 +596,28 @@ fn is_bgra(dib: &DeviceIndependentBitmap) -> bool {
 /// when the pixels are compressed or refer to a color table.
 fn channel_masks(dib: &DeviceIndependentBitmap) -> Option<[u32; 3]> {
     let header = &dib.dib_header_info;
-    let (compression, masks) = match header {
-        BitmapInfoHeader::Core(_) => (Compression::BI_RGB, None),
-        BitmapInfoHeader::Info(v) => {
-            let masks = match &dib.colors {
-                Colors::RGBQuad(masks) => masks
-                    .iter()
-                    .map(|v| {
-                        u32::from_le_bytes([v.blue, v.green, v.red, v.reserved])
-                    })
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .ok(),
-                _ => None,
-            };
-
-            (v.compression, masks)
-        }
+    let masks = match header {
+        BitmapInfoHeader::Core(_) => None,
+        BitmapInfoHeader::Info(_) => match &dib.colors {
+            Colors::RGBQuad(masks) => masks
+                .iter()
+                .map(|v| {
+                    u32::from_le_bytes([v.blue, v.green, v.red, v.reserved])
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .ok(),
+            _ => None,
+        },
         BitmapInfoHeader::V4(v) => {
-            (v.compression, Some([v.red_mask, v.green_mask, v.blue_mask]))
+            Some([v.red_mask, v.green_mask, v.blue_mask])
         }
         BitmapInfoHeader::V5(v) => {
-            (v.compression, Some([v.red_mask, v.green_mask, v.blue_mask]))
+            Some([v.red_mask, v.green_mask, v.blue_mask])
         }
     };
 
-    match (compression, header.bit_count()) {
+    match (compression(header), header.bit_count()) {
         (Compression::BI_RGB, BitCount::BI_BITCOUNT_4) => {
             Some([0x7C00, 0x03E0, 0x001F])
         }

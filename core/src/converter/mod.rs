@@ -87,9 +87,7 @@ where
         err(level = tracing::Level::ERROR, Display),
     ))]
     pub fn run(self) -> Result<Vec<u8>, ConvertError> {
-        use crate::parser::records::{
-            consume_remaining_bytes, read_field, read_with,
-        };
+        use crate::parser::records::{read_field, read_with};
 
         let Self { mut buffer, mut player, wmf_player } = self;
 
@@ -149,8 +147,13 @@ where
             }
         }
 
-        let buf = &mut buffer.as_slice();
-        let header = EMR_HEADER::parse(buf)?;
+        // Like every other record, the header cannot read past its own size,
+        // which `b` has reached.
+        let size = Size::parse(read_field(&mut b, &mut 0_usize)?)?;
+        let (mut header, mut rest) =
+            buffer.split_at(size.byte_count().min(buffer.len()));
+        let buf = &mut rest;
+        let header = EMR_HEADER::parse(&mut header)?;
         let mut record_number = 0;
 
         debug!(%record_number, ?header);
@@ -302,7 +305,6 @@ where
                 RecordType::EMR_HEADER => {
                     // The first record is the header of the metafile. A
                     // further one is skipped along with its content.
-                    consume_remaining_bytes(buf, size.remaining_bytes())?;
                 }
                 // drawing record
                 RecordType::EMR_ANGLEARC => {

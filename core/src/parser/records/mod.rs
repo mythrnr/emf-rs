@@ -411,9 +411,9 @@ mod tests {
 
     #[test]
     fn region_records_read_the_region_by_its_size_in_bytes() {
-        use crate::parser::{ParseError, RecordType, RegionData};
+        use crate::parser::{ParseError, RecordType};
 
-        type Regions = crate::imports::Vec<RegionData>;
+        type Regions = crate::imports::Vec<crate::parser::RegionData>;
         type Parser =
             fn(&mut &[u8], crate::parser::Size) -> Result<Regions, ParseError>;
         type Record<'a> = (&'a str, &'a [u32], &'a [u32], Parser);
@@ -495,6 +495,8 @@ mod tests {
     fn dib_records_skip_the_undefined_space_before_each_part() {
         use crate::parser::ParseError;
 
+        const SRCCOPY: u32 = 0x00CC_0020;
+
         type Dib = Option<(usize, crate::imports::Vec<u8>)>;
         type Parser = fn([u32; 3]) -> Result<Dib, ParseError>;
 
@@ -556,9 +558,70 @@ mod tests {
             Ok(record.bmi_src.map(|v| v.width()).zip(record.bits_src))
         }
 
+        /// The width in a header that is not parsed yet.
+        fn width(bmi: &[u8]) -> usize {
+            usize::from(bmi[4])
+        }
+
+        fn bit_blt(offsets: [u32; 3]) -> Result<Dib, ParseError> {
+            let [off_bmi, cb_bmi, off_bits] = offsets;
+            let mut body = payload(&[
+                0, 0, 9, 9, 0, 0, 7, 1, SRCCOPY, 0, 0, // up to ySrc
+                0, 0, 0, 0, 0, 0, 0, 0, // XformSrc to UsageSrc
+                off_bmi, cb_bmi, off_bits, 3,
+            ]);
+            append_dib(&mut body);
+            let mut reader = body.as_slice();
+            let record = EMR_BITBLT::parse(
+                &mut reader,
+                crate::parser::RecordType::EMR_BITBLT,
+                record_size(&body),
+            )?;
+            assert!(reader.is_empty());
+
+            Ok(Some((width(&record.bmi_src), record.bits_src)))
+        }
+
+        fn stretch_blt(offsets: [u32; 3]) -> Result<Dib, ParseError> {
+            let [off_bmi, cb_bmi, off_bits] = offsets;
+            let mut body = payload(&[
+                0, 0, 9, 9, 0, 0, 7, 1, SRCCOPY, 0, 0, // up to ySrc
+                0, 0, 0, 0, 0, 0, 0, 0, // XformSrc to UsageSrc
+                off_bmi, cb_bmi, off_bits, 3, 7, 1,
+            ]);
+            append_dib(&mut body);
+            let mut reader = body.as_slice();
+            let record = EMR_STRETCHBLT::parse(
+                &mut reader,
+                crate::parser::RecordType::EMR_STRETCHBLT,
+                record_size(&body),
+            )?;
+            assert!(reader.is_empty());
+
+            Ok(Some((width(&record.bmi_src), record.bits_src)))
+        }
+
+        fn stretch_dibits(offsets: [u32; 3]) -> Result<Dib, ParseError> {
+            let [off_bmi, cb_bmi, off_bits] = offsets;
+            let mut body = payload(&[
+                0, 0, 9, 9, 0, 0, 0, 0, 7, 1, // up to cySrc
+                off_bmi, cb_bmi, off_bits, 3, 0, SRCCOPY, 7, 1,
+            ]);
+            append_dib(&mut body);
+            let mut reader = body.as_slice();
+            let record = EMR_STRETCHDIBITS::parse(
+                &mut reader,
+                crate::parser::RecordType::EMR_STRETCHDIBITS,
+                record_size(&body),
+            )?;
+            assert!(reader.is_empty());
+
+            Ok(Some((width(&record.bmi_src), record.bits_src)))
+        }
+
         let dib = || Some((7, vec![1, 2, 3]));
         // (parser, [offBmi, cbBmi, offBits], expected or None for an error)
-        let cases: [(&str, Parser, [u32; 3], Option<Dib>); 11] = [
+        let cases: [(&str, Parser, [u32; 3], Option<Dib>); 20] = [
             ("mono brush", mono_brush, [36, 40, 80], Some(dib())),
             ("mono brush, early BmiSrc", mono_brush, [31, 40, 80], None),
             ("mono brush, early BitsSrc", mono_brush, [36, 40, 75], None),
@@ -570,6 +633,35 @@ mod tests {
             ("pen, early BitsSrc", pen, [56, 40, 95], None),
             ("pen without offBmi", pen, [0, 40, 100], Some(None)),
             ("pen without cbBmi", pen, [56, 0, 100], Some(None)),
+            ("block transfer", bit_blt, [104, 40, 148], Some(dib())),
+            ("block transfer, early BmiSrc", bit_blt, [99, 40, 148], None),
+            ("block transfer, early BitsSrc", bit_blt, [104, 40, 143], None),
+            ("stretched block", stretch_blt, [112, 40, 156], Some(dib())),
+            (
+                "stretched block, early BmiSrc",
+                stretch_blt,
+                [107, 40, 156],
+                None,
+            ),
+            (
+                "stretched block, early BitsSrc",
+                stretch_blt,
+                [112, 40, 151],
+                None,
+            ),
+            ("stretched DIB", stretch_dibits, [84, 40, 128], Some(dib())),
+            (
+                "stretched DIB, early BmiSrc",
+                stretch_dibits,
+                [79, 40, 128],
+                None,
+            ),
+            (
+                "stretched DIB, early BitsSrc",
+                stretch_dibits,
+                [84, 40, 123],
+                None,
+            ),
         ];
 
         for (desc, parse, offsets, expected) in cases {

@@ -11,6 +11,24 @@ use crate::{
     },
 };
 
+/// Which records describe the graphics of the metafile.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Content {
+    /// There are no EMF+ records.
+    #[default]
+    Emf,
+    /// The same graphics are described by EMF records, which the EMF
+    /// playback path renders; drawing the EMF+ records too would
+    /// double-draw, so EMF+ drawing is suppressed and the EMF path is
+    /// trusted.
+    EmfPlusDual,
+    /// There is no EMF fallback, so the EMF+ records must be rendered.
+    EmfPlusOnly,
+    /// An EMF+ Only metafile was played into an EMF one, so the records of
+    /// both kinds must be rendered.
+    Mixed,
+}
+
 /// The data needed to place an image for one DrawImage record.
 #[derive(Clone, Debug)]
 pub(crate) struct DrawImage {
@@ -33,55 +51,13 @@ pub(crate) struct DrawImage {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct State {
     images: BTreeMap<u8, StoredBitmap>,
-    // In an EMF+ Dual metafile the same graphics are also described by
-    // EMF records, which the EMF playback path renders; drawing the EMF+
-    // records too would double-draw, so EMF+ drawing is suppressed and
-    // the EMF path is trusted. An EMF+ Only metafile has no EMF fallback,
-    // so its EMF+ records must be rendered. `None` stands for a metafile
-    // without EMF+ records.
-    dual: Option<bool>,
+    content: Content,
 }
 
 impl State {
-    /// Records whether the metafile is EMF+ Dual, from the EmfPlusHeader.
-    pub fn set_dual(&mut self, dual: bool) {
-        self.dual = Some(dual);
-    }
-
     /// Whether the EMF+ records alone describe the graphics.
     pub fn is_emf_plus_only(&self) -> bool {
-        self.dual == Some(false)
-    }
-
-    /// Stores an EMF+ object for later drawing, keeping only the image
-    /// objects this layer can render.
-    ///
-    /// The EMF+ object table is shared by every object type, so an id
-    /// reused by an object this layer cannot render must evict the
-    /// image stored under it; otherwise a later DrawImage would render
-    /// the replaced bitmap. For a Dual metafile nothing is stored at
-    /// all: [`State::resolve_draw_image`] discards every draw there, so
-    /// encoding the bitmaps would only waste time and memory.
-    pub fn store_object(
-        &mut self,
-        object_id: u8,
-        object: EmfPlusObjectData,
-    ) -> Result<(), PlayError> {
-        if self.dual == Some(true) {
-            return Ok(());
-        }
-
-        if let Some(decoded) = DecodedBitmap::from_object(object)? {
-            self.images.insert(object_id, StoredBitmap {
-                width: decoded.width,
-                height: decoded.height,
-                image: StoredImage::Pending { href: decoded.bmp.as_data_url() },
-            });
-        } else {
-            self.images.remove(&object_id);
-        }
-
-        Ok(())
+        self.content == Content::EmfPlusOnly
     }
 
     /// Resolves a DrawImage record against the tracked objects, or `None`
@@ -92,7 +68,7 @@ impl State {
         record: &EmfPlusDrawImage,
         document: &mut Document,
     ) -> Option<DrawImage> {
-        if self.dual == Some(true) {
+        if self.content == Content::EmfPlusDual {
             return None;
         }
 
@@ -112,6 +88,48 @@ impl State {
             source: record.src_rect,
             destination: record.rect_data.as_rect_f(),
         })
+    }
+
+    /// Records what the metafile contains, from the EmfPlusHeader: whether
+    /// it is EMF+ Dual, and whether the header is where the one of the
+    /// whole file has to be.
+    pub fn set_header(&mut self, dual: bool, is_of_file: bool) {
+        self.content = match (dual, is_of_file) {
+            (true, _) => Content::EmfPlusDual,
+            (false, true) => Content::EmfPlusOnly,
+            (false, false) => Content::Mixed,
+        };
+    }
+
+    /// Stores an EMF+ object for later drawing, keeping only the image
+    /// objects this layer can render.
+    ///
+    /// The EMF+ object table is shared by every object type, so an id
+    /// reused by an object this layer cannot render must evict the
+    /// image stored under it; otherwise a later DrawImage would render
+    /// the replaced bitmap. For a Dual metafile nothing is stored at
+    /// all: [`State::resolve_draw_image`] discards every draw there, so
+    /// encoding the bitmaps would only waste time and memory.
+    pub fn store_object(
+        &mut self,
+        object_id: u8,
+        object: EmfPlusObjectData,
+    ) -> Result<(), PlayError> {
+        if self.content == Content::EmfPlusDual {
+            return Ok(());
+        }
+
+        if let Some(decoded) = DecodedBitmap::from_object(object)? {
+            self.images.insert(object_id, StoredBitmap {
+                width: decoded.width,
+                height: decoded.height,
+                image: StoredImage::Pending { href: decoded.bmp.as_data_url() },
+            });
+        } else {
+            self.images.remove(&object_id);
+        }
+
+        Ok(())
     }
 }
 
@@ -217,7 +235,7 @@ mod tests {
     #[test]
     fn skips_storing_for_dual_metafiles() {
         let mut state = State::default();
-        state.set_dual(true);
+        state.set_header(true, true);
         state
             .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
             .unwrap();
@@ -333,9 +351,9 @@ mod tests {
         assert!(
             state.resolve_draw_image(&unsupported, &mut document).is_none()
         );
-        state.set_dual(true);
+        state.set_header(true, true);
         assert!(state.resolve_draw_image(&supported, &mut document).is_none());
-        state.set_dual(false);
+        state.set_header(false, true);
 
         // A reference would point to an image that was never inserted.
         let draw = state.resolve_draw_image(&supported, &mut document).unwrap();
@@ -344,21 +362,40 @@ mod tests {
     }
 
     #[test]
-    fn suppresses_draws_for_dual_metafiles() {
-        let mut state = State::default();
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
-            .unwrap();
-        state.set_dual(true);
+    fn the_header_decides_which_records_are_drawn() {
+        // (whether the metafile is dual, whether the header is the one of
+        // the whole file, whether there are only EMF+ records, whether they
+        // are drawn)
+        let cases = [
+            (true, true, false, false),
+            (true, false, false, false),
+            (false, true, true, true),
+            (false, false, false, true),
+        ];
 
-        assert!(
+        for (dual, is_of_file, is_emf_plus_only, is_drawn) in cases {
+            let mut state = State::default();
             state
-                .resolve_draw_image(
-                    &draw_image_record(3, UnitType::UnitTypePixel),
-                    &mut Document::default(),
+                .store_object(
+                    3,
+                    bitmap_object(PixelFormat::PixelFormat32bppARGB),
                 )
-                .is_none()
-        );
+                .unwrap();
+            state.set_header(dual, is_of_file);
+            let desc = format!("dual: {dual}, of the file: {is_of_file}");
+
+            assert_eq!(state.is_emf_plus_only(), is_emf_plus_only, "{desc}");
+            assert_eq!(
+                state
+                    .resolve_draw_image(
+                        &draw_image_record(3, UnitType::UnitTypePixel),
+                        &mut Document::default(),
+                    )
+                    .is_some(),
+                is_drawn,
+                "{desc}",
+            );
+        }
     }
 
     #[test]

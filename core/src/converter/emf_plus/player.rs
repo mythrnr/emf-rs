@@ -139,13 +139,6 @@ impl EmfPlusDispatcher {
         Self::default()
     }
 
-    /// Whether the EMF records from here on belong to the drawing of a
-    /// metafile that is EMF+ Only: an EmfPlusGetDC record announces them,
-    /// and the next EMF+ record ends them.
-    pub fn is_emf_announced(&self) -> bool {
-        self.is_emf_announced
-    }
-
     /// Updates the state for a record of the type `record_type`, and
     /// returns whether to play the record: it has to lie between
     /// EmfPlusHeader and EmfPlusEndOfFile. Those of a nested metafile are
@@ -179,11 +172,22 @@ impl EmfPlusDispatcher {
         }
     }
 
+    /// Whether the EMF records from here on belong to the drawing of a
+    /// metafile that is EMF+ Only: an EmfPlusGetDC record announces them,
+    /// and the next EMF+ record ends them.
+    pub fn is_emf_announced(&self) -> bool {
+        self.is_emf_announced
+    }
+
     /// Parses the EMF+ records of one EMR_COMMENT payload and folds the
     /// player through the matching [`EmfPlusPlayer`] methods. `data` is
     /// the raw comment payload including the leading `"EMF+"` identifier;
     /// a payload that does not carry that identifier leaves the player
     /// unchanged.
+    ///
+    /// Only the records between the first EmfPlusHeader and its
+    /// EmfPlusEndOfFile are played. The header and the end of a metafile
+    /// nested in between are skipped.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -224,14 +228,17 @@ impl EmfPlusDispatcher {
                 continue;
             }
 
+            // Missing fields would otherwise come from the record behind.
+            let mut record_data = advance(&mut buf, header.data_size as usize)?;
+
             // Parses the matched record, logs it the way the EMF
             // converter logs each record, and folds the player through
             // the matching method. Defined here so it can reach the
-            // per-iteration locals (`buf`, `header`, `data_size`, ...).
+            // per-iteration locals (`record_data`, `header`, ...).
             macro_rules! deliver {
                 ($record:ty, $method:ident) => {{
                     let record = <$record>::parse(
-                        &mut buf,
+                        &mut record_data,
                         record_type,
                         flags,
                         header.size,
@@ -243,13 +250,11 @@ impl EmfPlusDispatcher {
                 }};
             }
 
-            let mut end_of_file = false;
-
             match record_type {
                 // Object records are delivered pre-assembled.
                 RecordType::EmfPlusObject => {
                     let record = EmfPlusObject::parse(
-                        &mut buf,
+                        &mut record_data,
                         record_type,
                         flags,
                         header.size,
@@ -269,7 +274,6 @@ impl EmfPlusDispatcher {
                 }
                 RecordType::EmfPlusEndOfFile => {
                     deliver!(EmfPlusEndOfFile, emf_plus_end_of_file);
-                    end_of_file = true;
                 }
                 RecordType::EmfPlusHeader => {
                     deliver!(EmfPlusHeader, emf_plus_header);
@@ -507,7 +511,7 @@ impl EmfPlusDispatcher {
 
             advance(&mut buf, header.padding_bytes())?;
 
-            if end_of_file {
+            if self.has_ended {
                 break;
             }
         }
@@ -516,23 +520,26 @@ impl EmfPlusDispatcher {
     }
 }
 
-/// Skips a record whose type is not dispatched, consuming its data and
-/// alignment padding in one step.
+/// Skips a record that is not played, consuming its data and alignment
+/// padding in one step.
 fn skip_record(
     buf: &mut &[u8],
     header: &EmfPlusRecordHeader,
 ) -> Result<(), PlayError> {
-    advance(buf, header.size as usize - EmfPlusRecordHeader::BYTE_SIZE)
-}
-
-/// Advances a byte cursor by `len`, failing when the record claims more
-/// bytes than the comment payload holds.
-fn advance(buf: &mut &[u8], len: usize) -> Result<(), PlayError> {
-    *buf = buf
-        .get(len..)
-        .ok_or_else(|| PlayError::invalid_record("truncated EMF+ record"))?;
+    advance(buf, header.size as usize - EmfPlusRecordHeader::BYTE_SIZE)?;
 
     Ok(())
+}
+
+/// Advances a byte cursor by `len` and returns the bytes that it passes,
+/// failing when the record claims more bytes than the comment payload holds.
+fn advance<'a>(buf: &mut &'a [u8], len: usize) -> Result<&'a [u8], PlayError> {
+    let (passed, rest) = buf
+        .split_at_checked(len)
+        .ok_or_else(|| PlayError::invalid_record("truncated EMF+ record"))?;
+    *buf = rest;
+
+    Ok(passed)
 }
 
 #[cfg(test)]
@@ -672,25 +679,35 @@ mod tests {
     fn delivers_continued_objects_once_assembled() {
         let whole = image_object(b"0123456789");
         let total = u32::try_from(whole.len()).unwrap();
-        let (first, second) = whole.split_at(whole.len() / 2);
 
-        let mut fragment_1 = total.to_le_bytes().to_vec();
-        fragment_1.extend_from_slice(first);
-        let mut fragment_2 = total.to_le_bytes().to_vec();
-        fragment_2.extend_from_slice(second);
+        // The second half could be taken for an object of its own, but not
+        // the 10 bytes behind the fields.
+        for split in [whole.len() / 2, 28] {
+            let (first, second) = whole.split_at(split);
 
-        let mut data = b"EMF+".to_vec();
-        data.extend(record(0x4001, 0, &header_data()));
-        // ObjectType image (5) in bits 8-14, ObjectId 4 in the low byte;
-        // the C flag (0x8000) marks the non-final fragment.
-        data.extend(record(0x4008, 0x8000 | (5 << 8) | 4, &fragment_1));
-        data.extend(record(0x4008, (5 << 8) | 4, &fragment_2));
+            let mut fragment_1 = total.to_le_bytes().to_vec();
+            fragment_1.extend_from_slice(first);
+            let mut fragment_2 = total.to_le_bytes().to_vec();
+            fragment_2.extend_from_slice(second);
 
-        let mut dispatcher = EmfPlusDispatcher::new();
-        let player =
-            dispatcher.play_comment(Recorder::default(), 1, &data).unwrap();
+            let mut data = b"EMF+".to_vec();
+            data.extend(record(0x4001, 0, &header_data()));
+            // ObjectType image (5) in bits 8-14, ObjectId 4 in the low byte;
+            // the C flag (0x8000) marks the non-final fragment.
+            data.extend(record(0x4008, 0x8000 | (5 << 8) | 4, &fragment_1));
+            data.extend(record(0x4008, (5 << 8) | 4, &fragment_2));
 
-        assert_eq!(player.events, ["header:dual=false", "object:4"]);
+            let mut dispatcher = EmfPlusDispatcher::new();
+            let player = dispatcher
+                .play_comment(Recorder::default(), 1, &data)
+                .unwrap_or_else(|err| panic!("split at {split}: {err}"));
+
+            assert_eq!(
+                player.events,
+                ["header:dual=false", "object:4"],
+                "split at {split}",
+            );
+        }
     }
 
     #[test]
@@ -714,6 +731,11 @@ mod tests {
                     dual_header(),
                     clear(),
                 ]],
+                &["header:dual=false", "end_of_file"],
+            ),
+            (
+                "Bytes after the end that are too few for a record",
+                vec![vec![header(), end(), vec![0; 4]]],
                 &["header:dual=false", "end_of_file"],
             ),
             (
@@ -749,6 +771,57 @@ mod tests {
     }
 
     #[test]
+    fn records_that_are_cut_off_are_rejected() {
+        let header = || record(0x4001, 0, &header_data());
+        let clear = || record(0x4009, 0, &0_u32.to_le_bytes());
+        let unknown = || record(0x40FF, 0, &[0; 4]);
+        let padded = || record(0x4009, 0, &[0; 5]);
+
+        // (description, records, number of bytes missing at the end)
+        let cases = [
+            ("An unknown record", [header(), unknown()].concat(), 4),
+            ("A record before the header", clear(), 4),
+            ("The padding of a record", [header(), padded()].concat(), 3),
+        ];
+
+        for (desc, records, missing) in cases {
+            let play = |records: &[u8]| {
+                EmfPlusDispatcher::new().play_comment(
+                    Recorder::default(),
+                    1,
+                    &[b"EMF+", records].concat(),
+                )
+            };
+
+            assert!(play(&records).is_ok(), "{desc}");
+            assert!(
+                play(&records[..records.len() - missing]).is_err(),
+                "{desc}, cut off",
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_does_not_read_the_data_behind_it() {
+        let data = [
+            b"EMF+".to_vec(),
+            record(0x4001, 0, &header_data()),
+            // EmfPlusSetClipRect without its rectangle, for which the next
+            // record could pass.
+            record(0x4032, 0, &[]),
+            record(0x4009, 0, &0_u32.to_le_bytes()),
+        ]
+        .concat();
+        let result = EmfPlusDispatcher::new().play_comment(
+            Recorder::default(),
+            1,
+            &data,
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn drops_a_continued_object_that_other_records_interrupt() {
         let whole = image_object(b"0123456789");
         let total = u32::try_from(whole.len()).unwrap().to_le_bytes();
@@ -756,9 +829,13 @@ mod tests {
         // Complete on its own. As the end of the interrupted object, it
         // would be rejected.
         let last = record(0x4008, (5 << 8) | 4, &whole);
+        let rest =
+            record(0x4008, (5 << 8) | 4, &[&total[..], &whole[20..]].concat());
+        let clear = record(0x4009, 0, &0_u32.to_le_bytes());
         let interruptions = [
-            ("a known record", record(0x4009, 0, &0_u32.to_le_bytes())),
+            ("a known record", clear.clone()),
             ("an unknown record", record(0x40FF, 0, &[])),
+            ("the rest behind another record", [clear, rest].concat()),
         ];
 
         for (desc, interruption) in interruptions {
@@ -777,6 +854,11 @@ mod tests {
             assert_eq!(
                 player.events.last().map(String::as_str),
                 Some("object:4"),
+                "{desc}",
+            );
+            assert_eq!(
+                player.events.iter().filter(|v| *v == "object:4").count(),
+                1,
                 "{desc}",
             );
         }
