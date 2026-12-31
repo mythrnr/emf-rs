@@ -151,10 +151,6 @@ impl SVGPlayer {
 
     /// Adds an element, of which only the part in the clipping region shows.
     fn push_element(&mut self, record_number: usize, element: Node) {
-        if self.is_emf_drawing_ignored() {
-            return;
-        }
-
         let clip = self.clip.reference(&self.window, &mut self.document);
 
         self.document.clip_to(clip);
@@ -169,10 +165,6 @@ impl SVGPlayer {
         element: Node,
         mode: &str,
     ) {
-        if self.is_emf_drawing_ignored() {
-            return;
-        }
-
         let clip = self.clip.reference(&self.window, &mut self.document);
 
         self.document.push_blended_element(record_number, element, mode, clip);
@@ -181,23 +173,9 @@ impl SVGPlayer {
     /// Makes the page white within `area`, of which only the part in the
     /// clipping region shows.
     fn lay_paper(&mut self, area: Node) {
-        if self.is_emf_drawing_ignored() {
-            return;
-        }
-
         let clip = self.clip.reference(&self.window, &mut self.document);
 
         self.document.lay_paper(area, clip);
-    }
-
-    /// Whether the EMF records do not belong to the drawing. In a metafile
-    /// that is EMF+ Only, just those behind an EmfPlusGetDC record do.
-    ///
-    /// Elements are not added then. What they refer to, like a mask, has to
-    /// be left out by the method that defines it, or it stays without a use.
-    fn is_emf_drawing_ignored(&self) -> bool {
-        self.emf_plus.is_emf_plus_only()
-            && !self.emf_plus_dispatcher.is_emf_announced()
     }
 
     /// Combines the clipping region with `shape`.
@@ -1064,10 +1042,6 @@ impl SVGPlayer {
             return Ok(());
         }
 
-        if self.is_emf_drawing_ignored() {
-            return Ok(());
-        }
-
         // What is black when an inversion is reverted takes on its color.
         let mask_color = self
             .inversion
@@ -1195,10 +1169,6 @@ impl SVGPlayer {
         (width, height): (i32, i32),
         fill: &str,
     ) {
-        if self.is_emf_drawing_ignored() {
-            return;
-        }
-
         let Some(outline) = self.region_outline(region) else {
             return;
         };
@@ -1314,10 +1284,6 @@ impl SVGPlayer {
     /// need the color for the masks that are drawn before the inversion is
     /// reverted.
     fn track_inversion(&mut self) {
-        if self.is_emf_drawing_ignored() {
-            return;
-        }
-
         self.inversion =
             match (self.inversion.take(), &self.selected_emf_object.brush) {
                 (None, Brush::LogBrushEx(LogBrushEx::Solid { color })) => {
@@ -1428,6 +1394,13 @@ impl crate::converter::Player for SVGPlayer {
         );
 
         Ok(document.render(&view_box).into_bytes())
+    }
+
+    /// The EMF records of a metafile that is EMF+ Only belong to the drawing
+    /// just behind an EmfPlusGetDC record.
+    fn skips_emf_records(&self) -> bool {
+        self.emf_plus.is_emf_plus_only()
+            && !self.emf_plus_dispatcher.is_emf_announced()
     }
 
     // .
@@ -1696,10 +1669,6 @@ impl crate::converter::Player for SVGPlayer {
 
         if Self::has_no_pixel(size, &source) {
             info!("EMR_TRANSPARENTBLT is skipped because it has no pixel.");
-            return Ok(self);
-        }
-
-        if self.is_emf_drawing_ignored() {
             return Ok(self);
         }
 
@@ -3648,7 +3617,11 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_BEGINPATH,
     ) -> Result<Self, PlayError> {
-        if self.context.graphics_environment.drawing.path_bracket {
+        // The record that ends the bracket can be one of those that are
+        // skipped.
+        if self.context.graphics_environment.drawing.path_bracket
+            && !self.emf_plus.is_emf_plus_only()
+        {
             return Err(PlayError::invalid_record(
                 "Path bracket construction MUST be closed by an EMR_ABORTPATH \
                  or EMR_ENDPATH record.",
@@ -3859,6 +3832,16 @@ impl crate::converter::Player for SVGPlayer {
         record: EMR_RESTOREDC,
     ) -> Result<Self, PlayError> {
         let mut current = record.saved_dc;
+
+        // The record that saves the context can be one of those that are
+        // skipped. GDI restores nothing then.
+        if current < 0
+            && current.unsigned_abs() as usize > self.context_stack.len()
+            && self.emf_plus.is_emf_plus_only()
+        {
+            info!("EMR_RESTOREDC is skipped because no context is saved.");
+            return Ok(self);
+        }
 
         while current < 0 {
             let Some(saved) = self.context_stack.pop() else {

@@ -264,6 +264,93 @@ fn convert_drives_player_default_handlers() {
     );
 }
 
+/// Generates a handler that fails for each `(method, record type)` pair.
+macro_rules! refuse_records {
+    ($($method:ident : $record:ident),+ $(,)?) => {
+        $(
+            fn $method(
+                self,
+                _record_number: usize,
+                _record: emf_core::parser::$record,
+            ) -> Result<Self, emf_core::converter::PlayError> {
+                Err(emf_core::converter::PlayError::InvalidRecord {
+                    cause: stringify!($record).to_owned(),
+                })
+            }
+        )+
+    };
+}
+
+/// A player for which none of the EMF records belong to the drawing.
+struct SkippingPlayer;
+
+impl emf_core::converter::Player for SkippingPlayer {
+    // The records that have no fields.
+    refuse_records! {
+        abort_path: EMR_ABORTPATH,
+        begin_path: EMR_BEGINPATH,
+        close_figure: EMR_CLOSEFIGURE,
+        end_path: EMR_ENDPATH,
+        flatten_path: EMR_FLATTENPATH,
+        realize_palette: EMR_REALIZEPALETTE,
+        save_dc: EMR_SAVEDC,
+        set_meta_rgn: EMR_SETMETARGN,
+        widen_path: EMR_WIDENPATH,
+    }
+
+    fn generate(self) -> Result<Vec<u8>, emf_core::converter::PlayError> {
+        Ok(vec![])
+    }
+
+    fn skips_emf_records(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_player_that_skips_emf_records_receives_objects_comments_and_the_end() {
+    use strum::IntoEnumIterator;
+
+    let mut played = vec![];
+
+    for record_type in emf_core::parser::RecordType::iter() {
+        // The conversion fails for every record that is not skipped: it
+        // lacks its fields, or the player refuses it when it has none.
+        let data = emf_binary(100, 100, &[
+            crate::support::record(record_type as u32, &[]),
+            crate::support::record(crate::support::EMR_EOF, &[0, 0]),
+        ]);
+        let result = emf_core::converter::convert(
+            data.as_slice(),
+            SkippingPlayer,
+            emf_core::wmf_core::converter::SVGPlayer::new(),
+        );
+
+        if result.is_err() {
+            played.push(record_type);
+        }
+    }
+
+    assert_eq!(played, [
+        emf_core::parser::RecordType::EMR_EOF,
+        emf_core::parser::RecordType::EMR_CREATEPEN,
+        emf_core::parser::RecordType::EMR_CREATEBRUSHINDIRECT,
+        emf_core::parser::RecordType::EMR_DELETEOBJECT,
+        emf_core::parser::RecordType::EMR_CREATEPALETTE,
+        emf_core::parser::RecordType::EMR_SETPALETTEENTRIES,
+        emf_core::parser::RecordType::EMR_RESIZEPALETTE,
+        emf_core::parser::RecordType::EMR_COMMENT,
+        emf_core::parser::RecordType::EMR_EXTCREATEFONTINDIRECTW,
+        emf_core::parser::RecordType::EMR_CREATEMONOBRUSH,
+        emf_core::parser::RecordType::EMR_CREATEDIBPATTERNBRUSHPT,
+        emf_core::parser::RecordType::EMR_EXTCREATEPEN,
+        emf_core::parser::RecordType::EMR_CREATECOLORSPACE,
+        emf_core::parser::RecordType::EMR_DELETECOLORSPACE,
+        emf_core::parser::RecordType::EMR_COLORCORRECTPALETTE,
+        emf_core::parser::RecordType::EMR_CREATECOLORSPACEW,
+    ]);
+}
+
 /// Hands out at most `chunk` bytes per call, as pipes and sockets do.
 struct ChunkedReader<'a> {
     data: &'a [u8],

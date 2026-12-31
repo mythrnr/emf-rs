@@ -81,6 +81,34 @@ where
     P: crate::converter::Player,
     WP: wmf_core::converter::Player,
 {
+    /// Whether a player receives the records of the type `record_type` even
+    /// while it skips the EMF records.
+    ///
+    /// The object table has to stay complete, as an object is not bound to the
+    /// part of the metafile that creates it: selecting an object that is
+    /// missing would make the conversion fail.
+    const fn is_always_played(record_type: RecordType) -> bool {
+        matches!(
+            record_type,
+            RecordType::EMR_COMMENT
+                | RecordType::EMR_EOF
+                | RecordType::EMR_CREATEBRUSHINDIRECT
+                | RecordType::EMR_CREATECOLORSPACE
+                | RecordType::EMR_CREATECOLORSPACEW
+                | RecordType::EMR_CREATEDIBPATTERNBRUSHPT
+                | RecordType::EMR_CREATEMONOBRUSH
+                | RecordType::EMR_CREATEPALETTE
+                | RecordType::EMR_CREATEPEN
+                | RecordType::EMR_EXTCREATEFONTINDIRECTW
+                | RecordType::EMR_EXTCREATEPEN
+                | RecordType::EMR_COLORCORRECTPALETTE
+                | RecordType::EMR_DELETECOLORSPACE
+                | RecordType::EMR_DELETEOBJECT
+                | RecordType::EMR_RESIZEPALETTE
+                | RecordType::EMR_SETPALETTEENTRIES
+        )
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -188,6 +216,14 @@ where
                 buf.split_at(size.remaining_bytes().min(buf.len()));
             *buf = rest;
             let buf = &mut &record[..];
+
+            if player.skips_emf_records()
+                && !Self::is_always_played(record_type)
+            {
+                debug!(%record_number, ?record_type, "skip an EMF record");
+
+                continue;
+            }
 
             match record_type {
                 // bitmap record

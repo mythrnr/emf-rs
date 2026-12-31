@@ -26,6 +26,7 @@ const EMR_SETWORLDTRANSFORM: u32 = 0x0000_0023;
 const EMR_MODIFYWORLDTRANSFORM: u32 = 0x0000_0024;
 const EMR_SELECTOBJECT: u32 = 0x0000_0025;
 const EMR_CREATEPEN: u32 = 0x0000_0026;
+const EMR_DELETEOBJECT: u32 = 0x0000_0028;
 const EMR_SETTEXTCOLOR: u32 = 0x0000_0018;
 const EMR_SETBKCOLOR: u32 = 0x0000_0019;
 const EMR_SETROP2: u32 = 0x0000_0014;
@@ -728,6 +729,150 @@ fn emf_records_that_are_not_drawn_define_nothing() {
         let svg = draw(vec![header, drawing]);
         assert!(attributes(&svg, "id").is_empty(), "{desc}: {svg}");
     }
+}
+
+#[test]
+fn emf_records_that_are_not_announced_do_not_change_the_state() {
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+
+    let header = || emf_plus_comment(0x4001, 0, &[0xDBC0_1002, 0, 96, 96]);
+    let get_dc = || emf_plus_comment(0x4004, 0, &[]);
+    let clear = || emf_plus_comment(0x4009, 0, &[0]);
+    let rectangle = || record(EMR_RECTANGLE, &[10, 20, 40, 60]);
+    // Draws with `ignored` in front of the first announced record, and between
+    // two announced ones.
+    let draw_with = |ignored: &[Vec<u8>]| {
+        let announced = [get_dc(), rectangle()];
+        let svg = draw(
+            [&[header()], ignored, &announced, &[clear()], ignored, &announced]
+                .concat(),
+        );
+
+        // The id of an element is the number of its record.
+        svg.split(r#" id="elem"#)
+            .map(|part| part.trim_start_matches(|c: char| c.is_ascii_digit()))
+            .collect::<String>()
+    };
+    let expected = draw_with(&[]);
+    assert_eq!(expected.matches("<rect").count(), 2, "{expected}");
+
+    for (desc, ignored) in [
+        ("A brush", vec![record(EMR_SELECTOBJECT, &[GRAY_BRUSH])]),
+        ("An object that is missing", vec![record(EMR_SELECTOBJECT, &[1])]),
+        ("A transform", vec![set_world([2.0, 0.0, 0.0, 2.0, 0.0, 0.0])]),
+        ("An origin", vec![record(EMR_SETWINDOWORGEX, &[5, 5])]),
+        ("A clipping region", vec![record(EMR_INTERSECTCLIPRECT, &[
+            0, 0, 20, 30,
+        ])]),
+        ("A path", vec![record(EMR_BEGINPATH, &[])]),
+        ("A record without its fields", vec![record(EMR_SETWINDOWORGEX, &[])]),
+    ] {
+        assert_eq!(draw_with(&ignored), expected, "{desc}");
+    }
+}
+
+#[test]
+fn a_context_that_is_saved_by_a_skipped_record_is_not_restored() {
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+
+    let save = || record(EMR_SAVEDC, &[]);
+
+    // (description, skipped records, announced records, restored context,
+    // color of the brush)
+    let cases = [
+        ("Skipped", vec![save()], vec![], -1, "#808080"),
+        ("One of two", vec![save()], vec![save()], -2, "#808080"),
+        ("Announced", vec![], vec![save()], -1, "#FFFFFF"),
+    ];
+
+    for (desc, skipped, announced, saved_dc, expected) in cases {
+        let svg = draw(
+            [
+                vec![emf_plus_comment(0x4001, 0, &[0xDBC0_1002, 0, 96, 96])],
+                skipped,
+                vec![emf_plus_comment(0x4004, 0, &[])],
+                announced,
+                vec![
+                    record(EMR_SELECTOBJECT, &[GRAY_BRUSH]),
+                    record(EMR_RESTOREDC, &[saved_dc]),
+                    record(EMR_RECTANGLE, &[10, 20, 40, 60]),
+                ],
+            ]
+            .concat(),
+        );
+
+        assert_eq!(attributes(&svg, "fill"), [expected], "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn a_path_whose_end_is_skipped_starts_over() {
+    let get_dc = || emf_plus_comment(0x4004, 0, &[]);
+    let path = |x| {
+        vec![
+            record(EMR_BEGINPATH, &[]),
+            record(EMR_MOVETOEX, &[x, 0]),
+            record(EMR_LINETO, &[x, 9]),
+        ]
+    };
+
+    for (desc, skipped) in [
+        ("EMR_ENDPATH", record(EMR_ENDPATH, &[])),
+        ("EMR_ABORTPATH", record(EMR_ABORTPATH, &[])),
+        ("EMR_RESTOREDC", record(EMR_RESTOREDC, &[-1])),
+    ] {
+        let svg = draw(
+            [
+                vec![
+                    emf_plus_comment(0x4001, 0, &[0xDBC0_1002, 0, 96, 96]),
+                    get_dc(),
+                    record(EMR_SAVEDC, &[]),
+                ],
+                path(1),
+                vec![emf_plus_comment(0x4009, 0, &[0]), skipped, get_dc()],
+                path(2),
+                vec![
+                    record(EMR_ENDPATH, &[]),
+                    record(EMR_STROKEPATH, &[0, 0, 9, 9]),
+                ],
+            ]
+            .concat(),
+        );
+
+        assert_eq!(attributes(&svg, "d"), ["M 2 0 L 2 9"], "{desc}: {svg}");
+    }
+
+    // No record of an EMF file is skipped.
+    let result = convert([path(1), path(2)].concat());
+    assert!(matches!(result, Err(ConvertError::PlayError { .. })));
+}
+
+#[test]
+fn objects_do_not_depend_on_where_an_emf_plus_only_file_creates_them() {
+    let header = || emf_plus_comment(0x4001, 0, &[0xDBC0_1002, 0, 96, 96]);
+    let get_dc = || emf_plus_comment(0x4004, 0, &[]);
+    let clear = || emf_plus_comment(0x4009, 0, &[0]);
+    let brush = |color| record(EMR_CREATEBRUSHINDIRECT, &[1, 0, color, 0]);
+    let fill = || {
+        [
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_RECTANGLE, &[10, 20, 40, 60]),
+        ]
+        .concat()
+    };
+    let svg = draw(vec![
+        header(),
+        brush(0x0000_00FF),
+        get_dc(),
+        fill(),
+        clear(),
+        record(EMR_DELETEOBJECT, &[1]),
+        brush(0x0000_FF00),
+        get_dc(),
+        fill(),
+    ]);
+
+    assert_eq!(attributes(&svg, "fill"), ["#FF0000", "#00FF00"], "{svg}");
 }
 
 #[test]
@@ -2920,9 +3065,9 @@ fn an_inversion_that_is_not_drawn_has_no_effect() {
     let svg = draw(vec![
         // Only what is behind an EmfPlusGetDC record is drawn.
         emf_plus_comment(0x4001, 0, &[0xDBC0_1002, 0, 96, 96]),
-        record(EMR_SELECTOBJECT, &[GRAY_BRUSH]),
         pattern_blt(PATINVERT),
         emf_plus_comment(0x4004, 0, &[]),
+        record(EMR_SELECTOBJECT, &[GRAY_BRUSH]),
         pattern_blt(PATINVERT),
         record(EMR_SETROP2, &[R2_MASKPEN]),
         create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, 0, &[0, 0x00FF_FFFF]),
