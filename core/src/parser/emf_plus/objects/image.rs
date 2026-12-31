@@ -211,20 +211,18 @@ impl EmfPlusBitmap {
         buf: &mut R,
         available: usize,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
-        use crate::parser::records::{read_bytes_field, read_field, read_with};
+        use crate::parser::{
+            emf_plus::BitmapDataType,
+            records::{read_bytes_field, read_field, read_with},
+        };
 
         let mut consumed_bytes: usize = 0;
         let width: i32 = read_field(buf, &mut consumed_bytes)?;
         let height: i32 = read_field(buf, &mut consumed_bytes)?;
         let stride: i32 = read_field(buf, &mut consumed_bytes)?;
         let pixel_format_raw: u32 = read_field(buf, &mut consumed_bytes)?;
-        let bitmap_data_type = read_with(
-            buf,
-            &mut consumed_bytes,
-            crate::parser::emf_plus::BitmapDataType::parse,
-        )?;
-
-        use crate::parser::emf_plus::BitmapDataType;
+        let bitmap_data_type =
+            read_with(buf, &mut consumed_bytes, BitmapDataType::parse)?;
 
         let bitmap_data = match bitmap_data_type {
             BitmapDataType::BitmapDataTypePixel => {
