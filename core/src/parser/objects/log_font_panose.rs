@@ -72,8 +72,9 @@ impl LogFontPanose {
         let padding: [u8; 2] = read_array_field(buf, &mut consumed_bytes)?;
 
         let full_name =
-            crate::parser::utf16le_bytes_to_string(&full_name_bytes)?;
-        let style = crate::parser::utf16le_bytes_to_string(&style_bytes)?;
+            crate::parser::null_terminated_utf16le_string(&full_name_bytes)?;
+        let style =
+            crate::parser::null_terminated_utf16le_string(&style_bytes)?;
 
         Ok((
             Self {
@@ -91,5 +92,42 @@ impl LogFontPanose {
             },
             consumed_bytes,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_is_no_text_is_rejected() {
+        for (desc, offset) in [("FullName", 92), ("Style", 220)] {
+            let mut data = [0; 320];
+            // The first half of a surrogate pair.
+            data[offset..][..2].copy_from_slice(&0xD800_u16.to_le_bytes());
+
+            let result = LogFontPanose::parse(&mut &data[..]);
+
+            assert!(result.is_err(), "{desc}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn what_follows_the_end_of_a_name_is_ignored() {
+        // The first half of a surrogate pair, which is no text.
+        const REST: [u8; 2] = 0xD800_u16.to_le_bytes();
+
+        let mut data = [0; 320];
+        data[92..94].copy_from_slice(&[b'A', 0]);
+        data[96..98].copy_from_slice(&REST);
+        data[220..222].copy_from_slice(&[b'B', 0]);
+        data[224..226].copy_from_slice(&REST);
+
+        let (font, consumed_bytes) =
+            LogFontPanose::parse(&mut &data[..]).unwrap();
+
+        assert_eq!(font.full_name, "A");
+        assert_eq!(font.style, "B");
+        assert_eq!(consumed_bytes, 320);
     }
 }
