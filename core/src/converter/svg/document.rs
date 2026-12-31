@@ -13,6 +13,8 @@ pub(crate) struct Document {
     elements: String,
     // The `clip-path` attribute of the group that is open in `elements`.
     clip: Option<String>,
+    // The markup of the areas that `lay_paper` has put below all elements.
+    paper: BTreeSet<String>,
     // Tracks how many SVG elements have already been emitted under each
     // EMF record number. Records like POLYPOLYGON / POLYPOLYLINE expand
     // into multiple sub-shapes; without per-record counters they would
@@ -105,6 +107,21 @@ impl Document {
         self.clip = clip;
     }
 
+    /// Makes the page white within `area`, below all elements.
+    ///
+    /// GDI combines colors with those of the page. A blend mode has nothing
+    /// to combine with where the document is transparent, and shows the
+    /// blended colors as they are.
+    pub fn lay_paper(&mut self, area: Node, clip: Option<String>) {
+        let area = area.set("fill", "#FFFFFF").set("stroke", "none");
+        let area = match clip {
+            Some(clip) => area.set("clip-path", clip),
+            None => area,
+        };
+
+        self.paper.insert(area.to_string());
+    }
+
     // The first emission for a record keeps `id="elem{N}"`; subsequent
     // emissions get `id="elem{N}-1"`, `id="elem{N}-2"`, ... The suffix
     // form lets call sites address individual sub-shapes (e.g. one
@@ -158,6 +175,10 @@ impl Document {
         if !self.definitions.is_empty() {
             root = root
                 .add(Node::new("defs").add(Node::new_raw(self.definitions)));
+        }
+
+        for area in self.paper {
+            root = root.add(Node::new_raw(area));
         }
 
         root.add(Node::new_raw(self.elements)).to_string()
@@ -282,6 +303,25 @@ mod tests {
             r#"style="mix-blend-mode: screen;"><image></image></g>"#,
             r#"<g id="elem3" style="mix-blend-mode: screen;">"#,
             r#"<image></image></g></svg>"#,
+        )),);
+    }
+
+    #[test]
+    fn paper_is_below_all_elements() {
+        let mut document = Document::default();
+        document.define(pattern(10));
+        document.push_element(1, Node::new("path"));
+
+        // Laying the same paper twice makes no difference.
+        for _ in 0..2 {
+            document.lay_paper(Node::new("rect"), None);
+            document.lay_paper(Node::new("rect"), Some("url(#a)".to_owned()));
+        }
+
+        assert!(document.render("0 0 1 2").ends_with(concat!(
+            r##"</defs><rect clip-path="url(#a)" fill="#FFFFFF" "##,
+            r##"stroke="none"></rect><rect fill="#FFFFFF" stroke="none">"##,
+            r#"</rect><path id="elem1"></path></svg>"#,
         )),);
     }
 
