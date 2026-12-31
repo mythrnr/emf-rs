@@ -470,6 +470,39 @@ mod tests {
     }
 
     #[test]
+    fn stroke_widths_of_thin_pens_are_rounded() {
+        // (logical width, scale, expected stroke-width, expected
+        // stroke-dasharray)
+        let cases = [
+            (1_u32, 1.0_f32, "1", "10 10"),
+            (1, 1.25, "1", "10 10"),
+            (1, 1.5, "2", "20 20"),
+            (2, 1.75, "4", "40 40"),
+            (3, 0.5, "2", "20 20"),
+            (5, 0.25, "1", "10 10"),
+            (1, 0.25, "1", "10 10"),
+        ];
+
+        for (width, scale, expected_width, expected_dashes) in cases {
+            let pen = pen_with_width(width, PenStyle::PS_DASH);
+            let ctx = context_with_scale(scale);
+            let svg = Stroke::from(&pen)
+                .set_props(&ctx, Node::new("path"))
+                .to_string();
+
+            for attribute in [
+                format!(r#"stroke-width="{expected_width}""#),
+                format!(r#"stroke-dasharray="{expected_dashes}""#),
+            ] {
+                assert!(
+                    svg.contains(&attribute),
+                    "width={width}, scale={scale}, {attribute}: {svg}",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stroke_preserves_width_under_mirrored_transform() {
         let pen = pen_with_width(40_000, PenStyle::PS_SOLID);
         let stroke = Stroke::from(&pen);
