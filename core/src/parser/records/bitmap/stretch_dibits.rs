@@ -149,13 +149,21 @@ impl EMR_STRETCHDIBITS {
             crate::parser::MAX_RECORD_BYTES,
         )?;
 
-        let undef_offset = size.checked_offset(off_bmi_src)?;
-        discard_bytes_field(buf, &mut size, undef_offset)?;
-        let bmi_src = read_bytes_field(buf, &mut size, cb_bmi_src as usize)?;
+        let bmi_src = if off_bmi_src > 0 && cb_bmi_src > 0 {
+            let undef_offset = size.checked_offset(off_bmi_src)?;
+            discard_bytes_field(buf, &mut size, undef_offset)?;
+            read_bytes_field(buf, &mut size, cb_bmi_src as usize)?
+        } else {
+            vec![]
+        };
 
-        let undef_offset = size.checked_offset(off_bits_src)?;
-        discard_bytes_field(buf, &mut size, undef_offset)?;
-        let bits_src = read_bytes_field(buf, &mut size, cb_bits_src as usize)?;
+        let bits_src = if off_bits_src > 0 && cb_bits_src > 0 {
+            let undef_offset = size.checked_offset(off_bits_src)?;
+            discard_bytes_field(buf, &mut size, undef_offset)?;
+            read_bytes_field(buf, &mut size, cb_bits_src as usize)?
+        } else {
+            vec![]
+        };
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 

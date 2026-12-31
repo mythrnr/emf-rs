@@ -30,8 +30,10 @@ pub(crate) struct Source {
     pub bmi_src: Vec<u8>,
     pub bits_src: Vec<u8>,
     pub usage_src: DIBColors,
-    pub x_form_src: XForm,
-    /// The part of the bitmap to transfer, in logical coordinates.
+    /// The transform of the source, or `None` for a record without one,
+    /// whose source is in pixels from the origin of the DIB.
+    pub x_form_src: Option<XForm>,
+    /// The part of the bitmap to transfer.
     pub rect: RectL,
 }
 
@@ -45,8 +47,11 @@ impl Source {
             return Ok(None);
         }
 
-        let area = area_from_transform(&self.x_form_src, &self.rect);
         let dib = parse_dib(&self.bmi_src, self.bits_src, self.usage_src)?;
+        let area = match &self.x_form_src {
+            Some(xform) => area_from_transform(xform, &self.rect),
+            None => area_from_origin(&dib, &self.rect),
+        };
 
         Ok(Some((dib, area)))
     }
@@ -75,9 +80,9 @@ pub(crate) fn parse_dib(
     })
 }
 
-/// Turns the source rectangle of EMR_STRETCHDIBITS into one that starts at
-/// the top left corner of the DIB: rows that are stored from the bottom to
-/// the top are also counted that way.
+/// Turns a source rectangle in pixels from the origin of the DIB into one
+/// that starts at the top left corner: rows that are stored from the bottom
+/// to the top are also counted that way.
 pub(crate) fn area_from_origin(
     dib: &DeviceIndependentBitmap,
     source: &RectL,

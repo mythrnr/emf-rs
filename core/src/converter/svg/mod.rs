@@ -918,6 +918,15 @@ impl SVGPlayer {
         };
 
         if let Some(mode) = blend_mode {
+            // Multiplying with white paper is the same as without any.
+            if mode != "multiply" {
+                let clip =
+                    self.clip.reference(&self.window, &mut self.document);
+                let area = self.rectangle_node(&destination);
+
+                self.document.lay_paper(area, clip);
+            }
+
             self.push_blended_element(
                 record_number,
                 picture.set("style", bitmap::CRISP_RENDERING),
@@ -1146,7 +1155,7 @@ impl crate::converter::Player for SVGPlayer {
                 bmi_src: record.bmi_src,
                 bits_src: record.bits_src,
                 usage_src: record.usage_src,
-                x_form_src: record.x_form_src,
+                x_form_src: Some(record.x_form_src),
                 rect: Self::rect_of_size((record.x_src, record.y_src), size),
             },
         )?;
@@ -1247,7 +1256,7 @@ impl crate::converter::Player for SVGPlayer {
                 bmi_src: record.bmi_src,
                 bits_src: record.bits_src,
                 usage_src: record.usage_src,
-                x_form_src: record.x_form_src,
+                x_form_src: Some(record.x_form_src),
                 rect: Self::rect_of_size(
                     (record.x_src, record.y_src),
                     (record.cx_src, record.cy_src),
@@ -1268,40 +1277,21 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_STRETCHDIBITS,
     ) -> Result<Self, PlayError> {
-        if record.cx_dest == 0 || record.cy_dest == 0 {
-            info!(
-                cx_dest = %record.cx_dest,
-                cy_dest = %record.cy_dest,
-                "EMR_STRETCHDIBITS is skipped because cx_dest or cy_dest is \
-                 zero.",
-            );
-            return Ok(self);
-        }
-
-        let dib = bitmap::parse_dib(
-            &record.bmi_src,
-            record.bits_src,
-            record.usage_src,
-        )?;
-        let source = bitmap::area_from_origin(
-            &dib,
-            &Self::rect_of_size(
-                (record.x_src, record.y_src),
-                (record.cx_src, record.cy_src),
-            ),
-        );
-
-        self.draw_picture(
+        self.transfer_block(
             record_number,
-            bitmap::picture(dib, &source, false),
-            &Self::mirror_with_source(
-                &Self::rect_of_size(
-                    (record.x_dest, record.y_dest),
-                    (record.cx_dest, record.cy_dest),
+            record.bit_bt_raster_operation,
+            ((record.x_dest, record.y_dest), (record.cx_dest, record.cy_dest)),
+            bitmap::Source {
+                bmi_src: record.bmi_src,
+                bits_src: record.bits_src,
+                usage_src: record.usage_src,
+                x_form_src: None,
+                rect: Self::rect_of_size(
+                    (record.x_src, record.y_src),
+                    (record.cx_src, record.cy_src),
                 ),
-                (record.cx_src, record.cy_src),
-            ),
-        );
+            },
+        )?;
 
         Ok(self)
     }

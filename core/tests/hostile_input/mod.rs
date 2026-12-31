@@ -853,7 +853,9 @@ fn block_transfers_with_a_broken_bitmap_do_not_panic() {
     const EMR_BITBLT: u32 = 0x0000_004C;
     const EMR_STRETCHBLT: u32 = 0x0000_004D;
     const EMR_SETDIBITSTODEVICE: u32 = 0x0000_0050;
+    const EMR_STRETCHDIBITS: u32 = 0x0000_0051;
     const EMR_TRANSPARENTBLT: u32 = 0x0000_0074;
+    const SRCAND: i32 = 0x0088_00C6;
     const SRCCOPY: i32 = 0x00CC_0020;
 
     let bitmaps: [&[i32]; 6] = [
@@ -888,12 +890,17 @@ fn block_transfers_with_a_broken_bitmap_do_not_panic() {
             scans.extend([76, size, 76 + size, 4, 0, 1, -1]);
             scans.extend(bitmap);
             scans.push(0);
+            let mut stretch = vec![0, 0, 9, 9, x, y, x, y, cx, cy];
+            stretch.extend([80, size, 80 + size, 4, 0, SRCAND, cx, cy]);
+            stretch.extend(bitmap);
+            stretch.push(0);
 
             for transfer in [
                 block(EMR_BITBLT, 100, &[]),
                 block(EMR_STRETCHBLT, 108, &[cx, cy]),
                 block(EMR_TRANSPARENTBLT, 108, &[cx, cy]),
                 record(EMR_SETDIBITSTODEVICE, &scans),
+                record(EMR_STRETCHDIBITS, &stretch),
             ] {
                 let output = convert(vec![transfer]);
 

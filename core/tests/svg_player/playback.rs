@@ -1772,11 +1772,15 @@ fn dib_of_4_by_3(height: i32) -> Vec<i32> {
 
 /// Stretches the part (x, y, width, height) of a DIB over 40 x 30 at (5, 6).
 fn stretch_part(source: [i32; 4], height: i32) -> Vec<u8> {
-    const SRCCOPY: i32 = 0x00CC_0020;
+    stretch_with(SRCCOPY, source, height)
+}
 
+/// Combines the part (x, y, width, height) of a DIB, stretched over 40 x 30
+/// at (5, 6), with the drawing.
+fn stretch_with(operation: i32, source: [i32; 4], height: i32) -> Vec<u8> {
     let mut params = vec![0, 0, 100, 100, 5, 6];
     params.extend(source);
-    params.extend([80, 40, 120, 48, 0, SRCCOPY, 40, 30]);
+    params.extend([80, 40, 120, 48, 0, operation, 40, 30]);
     params.extend(dib_of_4_by_3(height));
     record(EMR_STRETCHDIBITS, &params)
 }
@@ -2614,8 +2618,14 @@ fn raster_operations_blend_the_source_with_the_drawing() {
         (0x00BB_0226, Some("screen"), true), // MERGEPAINT
     ];
 
+    let blocks = |operation: i32| {
+        [
+            ("EMR_BITBLT", transfer(operation, None)),
+            ("EMR_STRETCHDIBITS", stretch_with(operation, [0, 0, 4, 3], 3)),
+        ]
+    };
+
     for (operation, mode, is_inverted) in cases {
-        let svg = draw(vec![transfer(operation, None)]);
         let styles = mode.map(|v| {
             [
                 format!("mix-blend-mode: {v};"),
@@ -2624,27 +2634,102 @@ fn raster_operations_blend_the_source_with_the_drawing() {
             ]
         });
 
-        assert_eq!(svg.matches("<image").count(), 1, "{operation:#X}: {svg}");
+        for (name, block) in blocks(operation) {
+            let svg = draw(vec![block]);
+            let desc = format!("{name}, {operation:#X}: {svg}");
+
+            assert_eq!(svg.matches("<image").count(), 1, "{desc}");
+            assert_eq!(
+                attributes(&svg, "style"),
+                styles.iter().flatten().collect::<Vec<_>>(),
+                "{desc}",
+            );
+            assert_eq!(
+                attributes(&svg, "filter").len(),
+                usize::from(is_inverted),
+                "{desc}",
+            );
+            assert_eq!(
+                attributes(&svg, "color-interpolation-filters"),
+                vec!["sRGB"; usize::from(is_inverted)],
+                "{desc}",
+            );
+        }
+    }
+
+    // SRCERASE has no counterpart in SVG.
+    for (name, block) in blocks(0x0044_0328) {
+        let svg = draw(vec![block]);
+        assert!(!svg.contains("<image"), "{name}: {svg}");
+    }
+}
+
+#[test]
+fn blended_colors_are_combined_with_white_paper() {
+    // (operation, whether the result depends on what is below)
+    let cases = [
+        (SRCCOPY, false),
+        (0x0088_00C6, false), // SRCAND
+        (0x00EE_0086, true),  // SRCPAINT
+        (0x0066_0046, true),  // SRCINVERT
+        (0x00BB_0226, true),  // MERGEPAINT
+    ];
+
+    for (operation, has_paper) in cases {
+        let svg = draw(vec![
+            record(EMR_RECTANGLE, &[0, 0, 9, 9]),
+            stretch_with(operation, [0, 0, 4, 3], 3),
+        ]);
+        let first = svg.split("<rect").nth(1).unwrap();
+
         assert_eq!(
-            attributes(&svg, "style"),
-            styles.iter().flatten().collect::<Vec<_>>(),
+            svg.matches("<rect").count(),
+            1 + usize::from(has_paper),
             "{operation:#X}: {svg}",
         );
+        // The paper is below what was drawn before.
         assert_eq!(
-            attributes(&svg, "filter").len(),
-            usize::from(is_inverted),
-            "{operation:#X}: {svg}",
-        );
-        assert_eq!(
-            attributes(&svg, "color-interpolation-filters"),
-            vec!["sRGB"; usize::from(is_inverted)],
+            first.starts_with(
+                r##" fill="#FFFFFF" height="30" stroke="none" width="40" x="5" y="6">"##
+            ),
+            has_paper,
             "{operation:#X}: {svg}",
         );
     }
 
-    // SRCERASE has no counterpart in SVG.
-    let svg = draw(vec![transfer(0x0044_0328, None)]);
-    assert!(!svg.contains("<image"), "{svg}");
+    let svg = draw(vec![
+        record(EMR_INTERSECTCLIPRECT, &[10, 10, 20, 20]),
+        stretch_with(0x00EE_0086, [0, 0, 4, 3], 3),
+    ]);
+    let clips = attributes(&svg, "clip-path");
+    assert_eq!(clips.len(), 2, "{svg}");
+    assert_eq!(clips[0], clips[1], "{svg}");
+}
+
+#[test]
+fn a_blended_part_of_a_dib_counts_its_rows_from_the_bottom() {
+    const SRCAND: i32 = 0x0088_00C6;
+
+    // (description, record, viewBox of the part)
+    let cases = [
+        ("Bottom up", stretch_with(SRCAND, [1, 0, 2, 1], 3), "1 2 2 1"),
+        ("Top down", stretch_with(SRCAND, [1, 0, 2, 1], -3), "1 0 2 1"),
+        ("EMR_STRETCHBLT", transfer(SRCAND, Some([1, 0, 2, 1])), "1 0 2 1"),
+    ];
+
+    for (desc, block, expected) in cases {
+        let svg = draw(vec![block]);
+
+        assert_eq!(attributes(&svg, "viewBox")[1], expected, "{desc}: {svg}");
+        assert!(svg.contains("mix-blend-mode: multiply;"), "{desc}: {svg}");
+    }
+
+    let svg = draw(vec![stretch_with(SRCAND, [4, 0, -4, 3], 3)]);
+    assert_eq!(
+        attributes(&svg, "transform"),
+        ["matrix(-1 0 0 1 45 6)"],
+        "{svg}",
+    );
 }
 
 #[test]
@@ -2657,9 +2742,20 @@ fn a_block_transfer_does_not_need_a_source() {
         (BLACKNESS, Some("#000000")),
         (SRCCOPY, None),
     ] {
-        for (record_type, length) in [(EMR_BITBLT, 23), (EMR_STRETCHBLT, 25)] {
+        let block = |length: usize| {
             let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, operation];
             params.resize(length, 0);
+            params
+        };
+        let mut stretch = vec![0, 0, 100, 100, 5, 6];
+        stretch.extend([0; 9]); // xSrc to UsageSrc
+        stretch.extend([operation, 40, 30]);
+
+        for (record_type, params) in [
+            (EMR_BITBLT, block(23)),
+            (EMR_STRETCHBLT, block(25)),
+            (EMR_STRETCHDIBITS, stretch),
+        ] {
             let svg = draw(vec![record(record_type, &params)]);
 
             assert_eq!(
