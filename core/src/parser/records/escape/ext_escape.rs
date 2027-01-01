@@ -35,7 +35,8 @@ impl EMR_EXTESCAPE {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            consume_remaining_bytes, read_bytes_field, read_field, read_with,
+            consume_remaining_bytes, read_bytes_field, read_field,
+            read_wide_enum,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -44,10 +45,11 @@ impl EMR_EXTESCAPE {
             crate::parser::RecordType::EMR_EXTESCAPE as u32,
         )?;
 
-        let i_escape = read_with(
+        let i_escape = read_wide_enum(
             buf,
             &mut size,
-            wmf_core::parser::MetafileEscapes::parse,
+            "MetafileEscapes",
+            wmf_core::parser::MetafileEscapes::from_repr,
         )?;
         let cj_in: u32 = read_field(buf, &mut size)?;
 

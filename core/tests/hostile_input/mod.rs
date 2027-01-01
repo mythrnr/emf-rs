@@ -34,6 +34,9 @@ const EMR_POLYTEXTOUTA: u32 = 0x0000_0060;
 const EMR_POLYTEXTOUTW: u32 = 0x0000_0061;
 const EMR_SETICMPROFILEA: u32 = 0x0000_0070;
 const EMR_SETLINKEDUFIS: u32 = 0x0000_0077;
+const EMR_DRAWESCAPE: u32 = 0x0000_0069;
+const EMR_EXTESCAPE: u32 = 0x0000_006A;
+const EMR_NAMEDESCAPE: u32 = 0x0000_006E;
 const EMR_SETICMPROFILEW: u32 = 0x0000_0071;
 const EMR_COLORMATCHTOTARGETW: u32 = 0x0000_0079;
 
@@ -188,6 +191,21 @@ fn malformed_records_are_rejected_without_a_panic() {
                 record(EMR_CREATEDIBPATTERNBRUSHPT, &params)
             }],
             expected: Expected::PlayError,
+        },
+        TestCase {
+            desc: "EMR_DRAWESCAPE with cjIn past the record",
+            records: vec![record(EMR_DRAWESCAPE, &[1, 5, 0])],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "EMR_EXTESCAPE with cjIn past the record",
+            records: vec![record(EMR_EXTESCAPE, &[1, 5, 0])],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "EMR_NAMEDESCAPE with cjIn past the record",
+            records: vec![record(EMR_NAMEDESCAPE, &[1, 2, 5, 0])],
+            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTCREATEFONTINDIRECTW past the object table",

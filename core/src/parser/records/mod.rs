@@ -121,6 +121,28 @@ where
     Ok(v)
 }
 
+/// Read a field of 4 bytes whose enumeration takes up 2 bytes in [MS-WMF],
+/// and advance the `tracker`. `name` is the one of the enumeration, and
+/// `from_repr` looks up the value.
+pub(crate) fn read_wide_enum<R, T>(
+    buf: &mut R,
+    tracker: &mut impl crate::parser::ConsumeTracker,
+    name: &str,
+    from_repr: fn(u16) -> Option<T>,
+) -> Result<T, crate::parser::ParseError>
+where
+    R: crate::Read,
+{
+    let value: u32 = read_field(buf, tracker)?;
+
+    u16::try_from(value).ok().and_then(from_repr).ok_or_else(|| {
+        crate::parser::ParseError::UnexpectedEnumValue {
+            cause: alloc::format!("unexpected value as {name}: {value:#010X}")
+                .into(),
+        }
+    })
+}
+
 /// Read a fixed-size byte array `[u8; N]` directly and advance the
 /// `tracker`. The compile-time `N` removes the runtime length check
 /// that `Vec::try_into::<[u8; N]>()` would otherwise need, eliminating
