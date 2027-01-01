@@ -1526,6 +1526,12 @@ fn the_font_that_was_selected_last_draws_the_text() {
         params.extend([0x0800_7664, 0]); // Signature, NumAxes
         record(EMR_EXTCREATEFONTINDIRECTW, &params)
     };
+    // A LogFont object alone, like in the metafiles of Windows NT.
+    let short_font = {
+        let mut params = vec![1, -40, 0, 0, 0, 400, 0, 0, i32::from(b'C')];
+        params.resize(24, 0);
+        record(EMR_EXTCREATEFONTINDIRECTW, &params)
+    };
 
     // A stock font has no height of its own, which selects the default.
     let cases = [
@@ -1537,6 +1543,12 @@ fn the_font_that_was_selected_last_draws_the_text() {
             vec![font_with_design_vector, record(EMR_SELECTOBJECT, &[1])],
             "B",
             "30",
+        ),
+        (
+            "Font without the extended attributes",
+            vec![short_font, record(EMR_SELECTOBJECT, &[1])],
+            "C",
+            "40",
         ),
         (
             "Restored font",
