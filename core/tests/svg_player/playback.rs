@@ -2282,6 +2282,32 @@ fn the_font_that_was_selected_last_draws_the_text() {
 }
 
 #[test]
+fn stock_fonts_are_drawn_with_their_pitch() {
+    // (index of the stock object, font-family)
+    let cases = [
+        (0x0A, "monospace"),
+        (0x0B, "Courier, monospace"),
+        (0x0C, "MS Sans Serif, sans-serif"),
+        (0x0D, "Tahoma"),
+        (0x0E, "Tahoma"),
+        (0x10, "monospace"),
+        (0x11, "Tahoma"),
+    ];
+
+    for (index, family) in cases {
+        let svg = draw(vec![
+            create_font(-20, 0, 0),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_SELECTOBJECT, &[i32::MIN + index]),
+            text(1, 2),
+        ]);
+
+        assert_eq!(attributes(&svg, "font-family"), [family], "{index:#X}");
+        assert_eq!(attributes(&svg, "font-size"), ["16"], "{index:#X}");
+    }
+}
+
+#[test]
 fn a_dib_is_stretched_over_its_destination() {
     const SRCCOPY: i32 = 0x00CC_0020;
     // A 2 x 1 DIB with 32 bits per pixel.

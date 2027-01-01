@@ -482,7 +482,7 @@ impl GraphicsObject {
                         family: wmf_core::parser::FamilyFont::FF_DONTCARE,
                         pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
                     },
-                    facename: "none".to_owned(),
+                    facename: "monospace".to_owned(),
                 }))
             }
             StockObject::ANSI_FIXED_FONT => {
@@ -504,7 +504,10 @@ impl GraphicsObject {
                         family: wmf_core::parser::FamilyFont::FF_DONTCARE,
                         pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
                     },
-                    facename: "none".to_owned(),
+                    // The names of stock fonts are written to `font-family`
+                    // as they are. A generic one keeps the pitch where the
+                    // font itself is missing.
+                    facename: "Courier, monospace".to_owned(),
                 }))
             }
             StockObject::ANSI_VAR_FONT => {
@@ -526,7 +529,7 @@ impl GraphicsObject {
                         family: wmf_core::parser::FamilyFont::FF_DONTCARE,
                         pitch: wmf_core::parser::PitchFont::VARIABLE_PITCH,
                     },
-                    facename: "none".to_owned(),
+                    facename: "MS Sans Serif, sans-serif".to_owned(),
                 }))
             }
             StockObject::DEFAULT_GUI_FONT
@@ -560,7 +563,7 @@ impl GraphicsObject {
                         family: wmf_core::parser::FamilyFont::FF_DONTCARE,
                         pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
                     },
-                    facename: "serif".to_owned(),
+                    facename: "monospace".to_owned(),
                 }))
             }
             StockObject::DC_BRUSH => Self::Brush(selected_object.brush.clone()),
@@ -588,7 +591,7 @@ fn system_font() -> crate::parser::LogFont {
         quality: wmf_core::parser::FontQuality::DEFAULT_QUALITY,
         pitch_and_family: wmf_core::parser::PitchAndFamily {
             family: wmf_core::parser::FamilyFont::FF_DONTCARE,
-            pitch: wmf_core::parser::PitchFont::FIXED_PITCH,
+            pitch: wmf_core::parser::PitchFont::VARIABLE_PITCH,
         },
         facename: "Tahoma".to_owned(),
     }
@@ -692,7 +695,7 @@ impl Default for PlaybackStateColors {
             // color_profile_embedded: false,
             // color_proofing: 0,
             // color_transform: vec![],
-            icm_mode: crate::parser::ICMMode::ICM_DONE_OUTSIDEDC,
+            icm_mode: crate::parser::ICMMode::ICM_OFF,
             pixel_format: None,
         }
     }
@@ -752,7 +755,7 @@ impl Default for PlaybackStateDrawing {
         Self {
             arc_direction: crate::parser::ArcDirection::AD_COUNTERCLOCKWISE,
             background_color: wmf_core::parser::ColorRef::white(),
-            background_mode: crate::parser::BackgroundMode::TRANSPARENT,
+            background_mode: crate::parser::BackgroundMode::OPAQUE,
             brush_origin: wmf_core::parser::PointL { x: 0, y: 0 },
             current_position: wmf_core::parser::PointL { x: 0, y: 0 },
             layout_mode: crate::parser::LayoutMode::LAYOUT_LTR,
@@ -762,7 +765,7 @@ impl Default for PlaybackStateDrawing {
             miter_limit: 10,
             path_bracket: false,
             polyfill_mode: crate::parser::PolygonFillMode::ALTERNATE,
-            rop2: wmf_core::parser::BinaryRasterOperation::R2_BLACK,
+            rop2: wmf_core::parser::BinaryRasterOperation::R2_COPYPEN,
             stretch_blt_mode: crate::parser::StretchMode::STRETCH_ANDSCANS,
             text_color: wmf_core::parser::ColorRef::black(),
         }
