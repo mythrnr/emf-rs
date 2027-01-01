@@ -3652,7 +3652,8 @@ fn a_brush_without_a_usable_bitmap_is_not_created() {
 }
 
 #[test]
-fn an_object_that_is_not_created_replaces_the_one_with_its_index() {
+fn a_record_that_leaves_no_object_empties_its_index() {
+    const EMR_CREATEPALETTE: u32 = 0x0000_0031;
     const EMR_CREATECOLORSPACE: u32 = 0x0000_0063;
     const EMR_CREATECOLORSPACEW: u32 = 0x0000_007A;
     const GRAY_BRUSH: i32 = i32::MIN + 2;
@@ -3693,6 +3694,10 @@ fn an_object_that_is_not_created_replaces_the_one_with_its_index() {
             "Half of a surrogate pair in the file of a color space",
             color_space_with_file(0xD800),
         ),
+        // These are valid, but have no effect on the drawing.
+        ("Palette", record(EMR_CREATEPALETTE, &[1, 0x0001_0300, 0])),
+        ("Color space", color_space([SIGNATURE, 0, 1])),
+        ("Color space with a file", color_space_with_file(0)),
     ];
 
     for (desc, create) in cases {

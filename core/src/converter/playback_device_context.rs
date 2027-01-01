@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 
-use crate::{converter::PlayError, imports::*};
+use crate::imports::*;
 
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackDeviceContext {
@@ -296,32 +296,28 @@ impl EmfObjectTable {
         Self(objects, GraphicsObject::Null)
     }
 
-    pub fn delete(&mut self, i: usize) -> Result<(), PlayError> {
-        self.set(i, GraphicsObject::Null)
+    pub fn delete(&mut self, i: usize) {
+        self.set(i, GraphicsObject::Null);
     }
 
     pub fn get(&self, i: usize) -> &GraphicsObject {
         self.0.get(i).unwrap_or(&self.1)
     }
 
-    /// Stores `g` at `idx`, which comes from the file and can lie
-    /// outside the table that the header declared.
-    pub fn set(
-        &mut self,
-        idx: usize,
-        g: GraphicsObject,
-    ) -> Result<(), PlayError> {
+    /// Stores `g` at `idx`. GDI ignores an index outside the table that the
+    /// header declared.
+    pub fn set(&mut self, idx: usize, g: GraphicsObject) {
         let len = self.0.len();
-        let Some(slot) = self.0.get_mut(idx) else {
-            return Err(PlayError::invalid_record(format!(
-                "object index {idx:#010X} is outside the object table \
-                 (length: {len})",
-            )));
-        };
 
-        *slot = g;
-
-        Ok(())
+        if let Some(slot) = self.0.get_mut(idx) {
+            *slot = g;
+        } else {
+            info!(
+                index = %format_args!("{idx:#010X}"),
+                %len,
+                "an object outside the object table is ignored",
+            );
+        }
     }
 }
 
@@ -755,8 +751,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn object_table_rejects_indexes_outside_the_table() {
-        // (handles, index, accepted)
+    fn object_table_ignores_indexes_outside_the_table() {
+        // (handles, index, whether the table has the index)
         let cases = [
             (0, 0, true),
             (0, 1, false),
@@ -766,19 +762,25 @@ mod tests {
             (3, usize::MAX, false),
         ];
 
-        for (handles, index, accepted) in cases {
+        for (handles, index, is_inside) in cases {
             let mut table = EmfObjectTable::new(handles);
+            let font = GraphicsObject::LogFont(Arc::new(system_font()));
+
+            table.set(index, font);
 
             assert_eq!(
-                table.set(index, GraphicsObject::Null).is_ok(),
-                accepted,
+                matches!(table.get(index), GraphicsObject::LogFont(_)),
+                is_inside,
                 "set({index}) on a table of {handles} handles",
             );
-            assert_eq!(
-                table.delete(index).is_ok(),
-                accepted,
+
+            table.delete(index);
+
+            assert!(
+                matches!(table.get(index), GraphicsObject::Null),
                 "delete({index}) on a table of {handles} handles",
             );
+            assert_eq!(table.0.len(), handles + 1);
         }
     }
 

@@ -326,7 +326,7 @@ impl SVGPlayer {
         index: u32,
         dib: wmf_core::parser::DeviceIndependentBitmap,
         is_monochrome: bool,
-    ) -> Result<(), PlayError> {
+    ) {
         let brush = PatternBrush {
             id: self.pattern_brush_count,
             is_monochrome: is_monochrome
@@ -339,7 +339,7 @@ impl SVGPlayer {
         self.emf_object_table.set(
             index as usize,
             GraphicsObject::Brush(Brush::Pattern(Arc::new(brush))),
-        )
+        );
     }
 
     /// The stroke of the selected pen.
@@ -3340,7 +3340,7 @@ impl crate::converter::Player for SVGPlayer {
         self.emf_object_table.set(
             record.ih_brush as usize,
             GraphicsObject::Brush(Brush::LogBrushEx(record.log_brush)),
-        )?;
+        );
 
         Ok(self)
     }
@@ -3351,11 +3351,14 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn create_color_space(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_CREATECOLORSPACE,
     ) -> Result<Self, PlayError> {
         info!("EMR_CREATECOLORSPACE: not implemented");
+        // It still takes the place of the object with its index.
+        self.emf_object_table.delete(record.ih_cs as usize);
+
         Ok(self)
     }
 
@@ -3365,11 +3368,14 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn create_color_space_w(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_CREATECOLORSPACEW,
     ) -> Result<Self, PlayError> {
         info!("EMR_CREATECOLORSPACEW: not implemented");
+        // It still takes the place of the object with its index.
+        self.emf_object_table.delete(record.ih_cs as usize);
+
         Ok(self)
     }
 
@@ -3390,7 +3396,7 @@ impl crate::converter::Player for SVGPlayer {
             record.ih_brush,
             record.into(),
             is_monochrome,
-        )?;
+        );
 
         Ok(self)
     }
@@ -3405,7 +3411,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_CREATEMONOBRUSH,
     ) -> Result<Self, PlayError> {
-        self.create_pattern_brush(record.ih_brush, record.into(), true)?;
+        self.create_pattern_brush(record.ih_brush, record.into(), true);
 
         Ok(self)
     }
@@ -3416,11 +3422,14 @@ impl crate::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn create_palette(
-        self,
+        mut self,
         record_number: usize,
         record: EMR_CREATEPALETTE,
     ) -> Result<Self, PlayError> {
         info!("EMR_CREATEPALETTE: not implemented");
+        // It still takes the place of the object with its index.
+        self.emf_object_table.delete(record.ih_pal as usize);
+
         Ok(self)
     }
 
@@ -3437,7 +3446,7 @@ impl crate::converter::Player for SVGPlayer {
         self.emf_object_table.set(
             record.ih_pen as usize,
             GraphicsObject::LogPenEx(Arc::new(record.log_pen.into())),
-        )?;
+        );
 
         Ok(self)
     }
@@ -3468,7 +3477,7 @@ impl crate::converter::Player for SVGPlayer {
         self.emf_object_table.set(
             record.ih_fonts as usize,
             GraphicsObject::LogFont(Arc::new(font)),
-        )?;
+        );
 
         Ok(self)
     }
@@ -3486,7 +3495,7 @@ impl crate::converter::Player for SVGPlayer {
         self.emf_object_table.set(
             record.ih_pen as usize,
             GraphicsObject::LogPenEx(Arc::new(record.elp)),
-        )?;
+        );
 
         Ok(self)
     }
@@ -3534,7 +3543,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_DELETEOBJECT,
     ) -> Result<Self, PlayError> {
-        self.emf_object_table.delete(record.in_object as usize)?;
+        self.emf_object_table.delete(record.in_object as usize);
 
         Ok(self)
     }
