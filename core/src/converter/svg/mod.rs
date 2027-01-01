@@ -2550,7 +2550,7 @@ impl crate::converter::Player for SVGPlayer {
         record: EMR_POLYBEZIER,
     ) -> Result<Self, PlayError> {
         if record.count == 0 {
-            info!(%record.count, "polyline has no points");
+            info!(%record.count, "poly_bezier has no points");
             return Ok(self);
         }
 
@@ -2606,7 +2606,7 @@ impl crate::converter::Player for SVGPlayer {
         record: EMR_POLYBEZIER16,
     ) -> Result<Self, PlayError> {
         if record.count == 0 {
-            info!(%record.count, "polyline has no points");
+            info!(%record.count, "poly_bezier has no points");
             return Ok(self);
         }
 
@@ -2660,7 +2660,7 @@ impl crate::converter::Player for SVGPlayer {
         record: EMR_POLYBEZIERTO,
     ) -> Result<Self, PlayError> {
         if record.count == 0 {
-            info!(%record.count, "polyline has no points");
+            info!(%record.count, "poly_bezier has no points");
             return Ok(self);
         }
 
@@ -2709,7 +2709,7 @@ impl crate::converter::Player for SVGPlayer {
         record: EMR_POLYBEZIERTO16,
     ) -> Result<Self, PlayError> {
         if record.count == 0 {
-            info!(%record.count, "polyline has no points");
+            info!(%record.count, "poly_bezier has no points");
             return Ok(self);
         }
 
