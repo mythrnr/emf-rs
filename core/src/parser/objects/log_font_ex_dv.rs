@@ -33,21 +33,10 @@ impl LogFontExDv {
             crate::parser::LogFontEx::parse,
         )?;
 
-        // The DesignVector sub-record must fit within 72 bytes; track its
-        // contribution separately so that bound can be enforced after
-        // the read.
-        let before_design_vector = consumed_bytes;
         let design_vector = read_with(
             buf,
             &mut consumed_bytes,
             crate::parser::DesignVector::parse,
-        )?;
-        let design_vector_bytes = consumed_bytes - before_design_vector;
-
-        crate::parser::ParseError::expect_le(
-            "design_vector size",
-            design_vector_bytes,
-            72_usize,
         )?;
 
         Ok((Self { log_font_ex, design_vector }, consumed_bytes))
@@ -63,11 +52,48 @@ impl From<crate::parser::LogFontPanose> for LogFontExDv {
                 style: v.style,
                 script: String::new(),
             },
-            design_vector: crate::parser::DesignVector {
-                signature: 0x08007664,
-                num_axes: 0,
-                values: vec![],
-            },
+            design_vector: crate::parser::DesignVector::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::LogFontPanose;
+
+    #[test]
+    fn a_design_vector_follows_the_font() {
+        let mut data = vec![0; 348];
+        data[92] = b'A'; // FullName
+        for value in [0x0800_7664_u32, 1, 7] {
+            data.extend(value.to_le_bytes());
+        }
+
+        let (font, consumed_bytes) =
+            LogFontExDv::parse(&mut data.as_slice()).unwrap();
+
+        assert_eq!(font.log_font_ex.full_name, "A");
+        assert_eq!(font.design_vector.values, [7]);
+        assert_eq!(consumed_bytes, 360);
+    }
+
+    #[test]
+    fn a_log_font_panose_object_becomes_a_font_without_axes() {
+        let mut data = [0; 320];
+        data[28] = b'A'; // Facename
+        data[92] = b'B'; // FullName
+        data[220] = b'C'; // Style
+        let (font, _) = LogFontPanose::parse(&mut &data[..]).unwrap();
+
+        let LogFontExDv { log_font_ex, design_vector } = font.into();
+
+        assert_eq!(log_font_ex.log_font.facename, "A");
+        assert_eq!(log_font_ex.full_name, "B");
+        assert_eq!(log_font_ex.style, "C");
+        assert_eq!(log_font_ex.script, "");
+        assert_eq!(design_vector.signature, 0x0800_7664);
+        assert_eq!(design_vector.num_axes, 0);
+        assert!(design_vector.values.is_empty());
     }
 }
