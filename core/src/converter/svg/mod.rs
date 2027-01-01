@@ -980,23 +980,23 @@ impl SVGPlayer {
         operation: wmf_core::parser::TernaryRasterOperation,
         (position, size): ((i32, i32), (i32, i32)),
         source: bitmap::Source,
-    ) -> Result<(), PlayError> {
+    ) {
         use wmf_core::parser::TernaryRasterOperation;
 
         if size.0 == 0 || size.1 == 0 {
             info!(?size, "a block transfer to an empty area is skipped");
-            return Ok(());
+            return;
         }
 
         let destination = Self::rect_of_size(position, size);
         let (is_inverted, blend_mode) = match operation {
             TernaryRasterOperation::BLACKNESS => {
                 self.fill_block(record_number, &destination, "#000000");
-                return Ok(());
+                return;
             }
             TernaryRasterOperation::WHITENESS => {
                 self.fill_block(record_number, &destination, "#FFFFFF");
-                return Ok(());
+                return;
             }
             TernaryRasterOperation::PATCOPY => {
                 // The binary raster operation applies only to shapes.
@@ -1007,11 +1007,11 @@ impl SVGPlayer {
                 let fill = self.current_fill();
                 self.context.graphics_environment.drawing.rop2 = rop2;
                 self.fill_block(record_number, &destination, &fill);
-                return Ok(());
+                return;
             }
             TernaryRasterOperation::PATINVERT => {
                 self.track_inversion();
-                return Ok(());
+                return;
             }
             TernaryRasterOperation::SRCCOPY => (false, None),
             TernaryRasterOperation::NOTSRCCOPY => (true, None),
@@ -1021,7 +1021,7 @@ impl SVGPlayer {
             TernaryRasterOperation::MERGEPAINT => (true, Some("screen")),
             _ => {
                 info!(?operation, "the raster operation is not implemented");
-                return Ok(());
+                return;
             }
         };
 
@@ -1030,16 +1030,15 @@ impl SVGPlayer {
             destination,
             operation == TernaryRasterOperation::SRCCOPY,
             &self.context,
-        )?
-        else {
+        ) else {
             info!(?operation, "a block transfer lacks its source bitmap");
-            return Ok(());
+            return;
         };
         let area = block.source();
 
         if Self::has_no_pixel(source_size, &area) {
             info!(?operation, "a block transfer without a pixel is skipped");
-            return Ok(());
+            return;
         }
 
         // What is black when an inversion is reverted takes on its color.
@@ -1072,7 +1071,7 @@ impl SVGPlayer {
 
             self.push_element(record_number, rect);
 
-            return Ok(());
+            return;
         }
 
         let picture = if is_inverted {
@@ -1099,8 +1098,6 @@ impl SVGPlayer {
         } else {
             self.push_element(record_number, picture);
         }
-
-        Ok(())
     }
 
     /// Fills `destination` without an outline.
@@ -1438,22 +1435,33 @@ impl crate::converter::Player for SVGPlayer {
 
         let BlendFunction { src_constant_alpha, alpha_format, .. } =
             record.blend_function;
-        let dib = bitmap::parse_dib(
+        let Some(dib) = bitmap::parse_dib(
             &record.bmi_src,
             record.bits_src,
             record.usage_src,
-        )?;
-        // A transform that mirrors the source does not mirror the bitmap.
-        let Area { left, top, right, bottom } =
-            Area::from(&bitmap::transform_source(
-                &record.x_form_src,
-                &Self::rect_of_size(
-                    (record.x_src, record.y_src),
-                    (record.cx_src, record.cy_src),
-                ),
-            ));
+        ) else {
+            return Ok(self);
+        };
+        let source = bitmap::transform_blended_source(
+            &record.x_form_src,
+            &Self::rect_of_size(
+                (record.x_src, record.y_src),
+                (record.cx_src, record.cy_src),
+            ),
+        );
+
+        // GDI fails also for a source that a transform mirrors.
+        if !bitmap::contains(&dib, &source) {
+            info!(
+                ?source,
+                "EMR_ALPHABLEND is skipped because its source does not lie \
+                 within the bitmap.",
+            );
+            return Ok(self);
+        }
+
         let block = Block::blended(
-            RectL { left, top, right, bottom },
+            source,
             Self::rect_of_size(
                 (record.x_dest, record.y_dest),
                 (record.cx_dest, record.cy_dest),
@@ -1499,7 +1507,7 @@ impl crate::converter::Player for SVGPlayer {
                 rect: Self::rect_of_size((record.x_src, record.y_src), size),
                 size,
             },
-        )?;
+        );
 
         Ok(self)
     }
@@ -1553,11 +1561,13 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let dib = bitmap::parse_dib(
+        let Some(dib) = bitmap::parse_dib(
             &record.bmi_src,
             record.bits_src,
             record.usage_src,
-        )?;
+        ) else {
+            return Ok(self);
+        };
         let size = (record.cx_src, record.cy_src);
         let picture = bitmap::scans_picture(
             dib,
@@ -1605,7 +1615,7 @@ impl crate::converter::Player for SVGPlayer {
                 rect: Self::rect_of_size((record.x_src, record.y_src), size),
                 size,
             },
-        )?;
+        );
 
         Ok(self)
     }
@@ -1634,7 +1644,7 @@ impl crate::converter::Player for SVGPlayer {
                 rect: Self::rect_of_size((record.x_src, record.y_src), size),
                 size,
             },
-        )?;
+        );
 
         Ok(self)
     }
@@ -1667,11 +1677,13 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let dib = bitmap::parse_dib(
+        let Some(dib) = bitmap::parse_dib(
             &record.bmi_src,
             record.bits_src,
             record.usage_src,
-        )?;
+        ) else {
+            return Ok(self);
+        };
         let rect = Self::rect_of_size((record.x_src, record.y_src), size);
         let block = Block::stretched(
             bitmap::transform_source(&record.x_form_src, &rect),

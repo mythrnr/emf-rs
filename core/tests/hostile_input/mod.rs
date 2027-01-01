@@ -1024,7 +1024,7 @@ fn block_transfers_with_a_broken_bitmap_do_not_panic() {
 
                 if bitmap == NO_HEADER {
                     assert!(
-                        matches!(output, Err(ConvertError::PlayError { .. })),
+                        output.as_ref().is_ok_and(|v| !v.contains("<image")),
                         "{area:?}: {output:?}",
                     );
                     continue;

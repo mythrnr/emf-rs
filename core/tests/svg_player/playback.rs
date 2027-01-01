@@ -1,7 +1,10 @@
 //! Checks that the state of the playback device context (path bracket,
 //! transforms, selected objects) reaches the elements that are drawn.
 
-use emf_core::converter::{ConvertError, convert_to_svg};
+use emf_core::{
+    converter::{ConvertError, convert_to_svg},
+    parser::RecordType,
+};
 
 use crate::support::{EMR_EOF, EMR_RECTANGLE, emf_binary, record};
 
@@ -2787,9 +2790,22 @@ fn stretch_with(operation: i32, source: [i32; 4], height: i32) -> Vec<u8> {
 /// Blends the part (x, y, width, height) of a DIB, whose coordinates are
 /// scaled by `scale`, over 40 x 30 at (5, 6).
 fn blend_part(source: [i32; 4], scale: f32, blend_function: i32) -> Vec<u8> {
+    blend_transformed(
+        source,
+        [scale, 0.0, 0.0, scale, 0.0, 0.0],
+        blend_function,
+    )
+}
+
+/// Like [`blend_part`], but with any transform of the coordinates.
+fn blend_transformed(
+    source: [i32; 4],
+    x_form_src: [f32; 6],
+    blend_function: i32,
+) -> Vec<u8> {
     let [x, y, cx, cy] = source;
     let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, blend_function, x, y];
-    params.extend(transform([scale, 0.0, 0.0, scale, 0.0, 0.0]));
+    params.extend(transform(x_form_src));
     params.extend([0, 0, 108, 40, 148, 48, cx, cy]);
     params.extend(dib_of_4_by_3(3));
     record(EMR_ALPHABLEND, &params)
@@ -2845,11 +2861,241 @@ fn a_part_of_a_dib_is_cut_out() {
             );
         }
     }
+}
 
-    // A transform that mirrors the source does not mirror a blended bitmap.
-    let svg = draw(vec![blend_part([-3, -1, 2, 1], -1.0, OPAQUE)]);
-    assert_eq!(attributes(&svg, "viewBox")[1..], ["1 0 2 1"], "{svg}");
-    assert!(attributes(&svg, "transform").is_empty(), "{svg}");
+/// Builds each type of record that transfers a bitmap of 4 x 3 pixels, whose
+/// header with the colors is `bmi`. The record leaves out an empty one. The
+/// pixels take up 48 bytes, of which the record claims `cb_bits`.
+fn transfers(
+    usage: i32,
+    bmi: &[i32],
+    cb_bits: i32,
+) -> Vec<(RecordType, Vec<u8>)> {
+    // The offsets and sizes of the header and the pixels.
+    let location = |start: i32| {
+        if bmi.is_empty() {
+            return [0; 4];
+        }
+
+        let size = i32::try_from(bmi.len() * 4).expect("too long");
+        [start, size, start + size, cb_bits]
+    };
+    let build = |record_type: RecordType, parts: &[&[i32]]| {
+        let mut params = parts.concat();
+        params.extend(bmi);
+        params.extend([0x0080_0000; 12]);
+        (record_type, record(record_type as u32, &params))
+    };
+    // Bounds and the destination, then the part of the bitmap.
+    let to = [0, 0, 9, 9, 5, 6, 40, 30];
+    let from = [0, 0, 4, 3];
+    // XformSrc, BkColorSrc and UsageSrc
+    let mut state = transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    state.extend([0, usage]);
+    // xMask, yMask and UsageMask of a mask that is left out.
+    let mask = [0, 0, usage, 0, 0, 0, 0];
+
+    vec![
+        build(RecordType::EMR_ALPHABLEND, &[
+            &to,
+            &[0x00FF_0000, 0, 0],
+            &state,
+            &location(108),
+            &from[2..],
+        ]),
+        build(RecordType::EMR_BITBLT, &[
+            &to,
+            &[SRCCOPY, 0, 0],
+            &state,
+            &location(100),
+        ]),
+        build(RecordType::EMR_MASKBLT, &[
+            &to,
+            &[SRCCOPY, 0, 0],
+            &state,
+            &location(128),
+            &mask,
+        ]),
+        build(RecordType::EMR_PLGBLT, &[
+            &[0, 0, 9, 9, 0, 0, 9, 0, 0, 9],
+            &from,
+            &state,
+            &location(140),
+            &mask,
+        ]),
+        build(RecordType::EMR_SETDIBITSTODEVICE, &[
+            &to[..6],
+            &from,
+            &location(76),
+            &[usage, 0, 3],
+        ]),
+        build(RecordType::EMR_STRETCHBLT, &[
+            &to,
+            &[SRCCOPY, 0, 0],
+            &state,
+            &location(108),
+            &from[2..],
+        ]),
+        build(RecordType::EMR_STRETCHDIBITS, &[
+            &to[..6],
+            &from,
+            &location(80),
+            &[usage, SRCCOPY, 40, 30],
+        ]),
+        build(RecordType::EMR_TRANSPARENTBLT, &[
+            &to,
+            &[0x00FF_FFFF, 0, 0],
+            &state,
+            &location(108),
+            &from[2..],
+        ]),
+    ]
+}
+
+/// GDI draws nothing for them, but continues with the next record.
+#[test]
+fn transfers_without_a_usable_bitmap_are_skipped() {
+    let bmi = [40, 4, 3, 1 | (32 << 16), 0, 0, 0, 0, 0, 0];
+
+    // (description, UsageSrc, header, bytes of pixels, whether the bitmap can
+    // be used)
+    let cases = [
+        ("Usable", 0, &bmi[..], 48, true),
+        ("Left out", 0, &[], 48, false),
+        ("Without its pixels", 0, &bmi, 0, false),
+        ("Unknown usage of the colors", 5, &bmi, 48, false),
+        // No header has this size.
+        ("Unknown header", 0, &[7], 48, false),
+        ("Cut off header", 0, &bmi[..4], 48, false),
+        // The header claims color masks that the record does not hold.
+        (
+            "Cut off colors",
+            0,
+            &[40, 4, 3, 1 | (32 << 16), 3, 0, 0, 0, 0, 0],
+            48,
+            false,
+        ),
+    ];
+
+    for (desc, usage, bmi, cb_bits, is_usable) in cases {
+        for (record_type, transfer) in transfers(usage, bmi, cb_bits) {
+            // They are not implemented.
+            let is_drawn = is_usable
+                && !matches!(
+                    record_type,
+                    RecordType::EMR_MASKBLT | RecordType::EMR_PLGBLT,
+                );
+            let svg =
+                draw(vec![transfer, record(EMR_RECTANGLE, &[1, 2, 3, 4])]);
+
+            assert_eq!(
+                svg.contains("<image"),
+                is_drawn,
+                "{desc}, {record_type:?}: {svg}",
+            );
+            assert!(svg.contains("<rect"), "{desc}, {record_type:?}: {svg}");
+        }
+    }
+}
+
+/// Unlike the other transfers, the one that blends fails in GDI when its
+/// source does not lie within the bitmap.
+#[test]
+fn blended_parts_beyond_the_bitmap_are_skipped() {
+    const OPAQUE: i32 = 0x00FF_0000;
+
+    // (part of the bitmap of 4 x 3, scale of its coordinates, whether it is
+    // drawn)
+    let cases = [
+        ([0, 0, 4, 3], 1.0, true),
+        ([3, 2, 1, 1], 1.0, true),
+        ([-1, 0, 2, 1], 1.0, false),
+        ([0, -1, 2, 1], 1.0, false),
+        ([3, 0, 2, 1], 1.0, false),
+        ([0, 2, 1, 2], 1.0, false),
+        ([i32::MAX, 0, i32::MAX, 1], 1.0, false),
+        ([0, 0, 8, 6], 0.5, true),
+        ([0, 0, 10, 6], 0.5, false),
+        // A transform that mirrors the source.
+        ([-3, -1, 2, 1], -1.0, false),
+        // Less than a pixel.
+        ([0, 0, 1, 3], 0.25, false),
+        ([0, 0, 4, 1], 0.25, false),
+    ];
+
+    for (part, scale, is_drawn) in cases {
+        let svg = draw(vec![
+            blend_part(part, scale, OPAQUE),
+            record(EMR_RECTANGLE, &[1, 2, 3, 4]),
+        ]);
+
+        assert_eq!(svg.contains("<image"), is_drawn, "{part:?}: {svg}");
+        assert!(svg.contains("<rect"), "{part:?}: {svg}");
+    }
+}
+
+/// GDI transforms two corners of the source and blends the area between them,
+/// which is not turned itself.
+#[test]
+fn a_transform_that_turns_a_blended_source_moves_its_corners() {
+    // (description, transform, part of the bitmap of 4 x 3, viewBox of the
+    // part that is drawn)
+    let cases = [
+        (
+            "Swaps the axes",
+            [0.0, 1.0, 1.0, 0.0, 1.0, 0.0],
+            [1, 0, 2, 1],
+            Some("1 1 1 2"),
+        ),
+        (
+            "Shears along y",
+            [0.5, 0.25, 0.0, 0.5, 0.0, 0.0],
+            [0, 0, 4, 2],
+            Some("0 0 2 2"),
+        ),
+        (
+            "Shears along x",
+            [0.5, 0.0, 0.5, 0.5, 0.0, 0.0],
+            [0, 0, 4, 2],
+            Some("0 0 3 1"),
+        ),
+        (
+            "Turns by 90 degrees, which mirrors the area",
+            [0.0, 1.0, -1.0, 0.0, 0.0, 0.0],
+            [2, 0, 2, 1],
+            None,
+        ),
+        (
+            "Mirrors and shears",
+            [-1.0, 0.1, 0.0, -1.0, 4.0, 3.0],
+            [1, 0, 2, 1],
+            None,
+        ),
+        // GDI does not accept them.
+        (
+            "Has no inverse",
+            [1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+            [1, 0, 2, 1],
+            Some("1 0 2 1"),
+        ),
+        (
+            "Has no inverse, and its determinant is not a number",
+            [1e20, 1e20, 1e20, 1e20, 0.0, 0.0],
+            [1, 0, 2, 1],
+            Some("1 0 2 1"),
+        ),
+    ];
+
+    for (desc, x_form_src, part, expected) in cases {
+        let svg = draw(vec![blend_transformed(part, x_form_src, 0x00FF_0000)]);
+
+        assert_eq!(
+            attributes(&svg, "viewBox").get(1).copied(),
+            expected,
+            "{desc}: {svg}",
+        );
+        assert_eq!(svg.contains("<image"), expected.is_some(), "{desc}: {svg}",);
+    }
 }
 
 /// GDI fails to draw them, but continues with the next record.
@@ -2867,11 +3113,20 @@ fn blended_bitmaps_without_a_positive_size_are_skipped() {
         }
     }
 
-    // A broken bitmap does not matter then, because it is not read.
-    let mut blend = blend_part([0, 0, 0, 3], 1.0, 0x00FF_0000);
-    blend[4 * 22..][..4].fill(0); // cbBmiSrc
-    let svg = draw(vec![blend, record(EMR_RECTANGLE, &[1, 2, 3, 4])]);
-    assert!(svg.contains("<rect"), "{svg}");
+    // The transform makes up for the negative size, so that the source lies
+    // within the bitmap and is not mirrored.
+    for (x_form_src, part) in [
+        ([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [-1, 0, -2, 1]),
+        ([1.0, 0.0, 0.0, -1.0, 0.0, 0.0], [1, 0, 2, -1]),
+    ] {
+        let svg = draw(vec![
+            blend_transformed(part, x_form_src, 0x00FF_0000),
+            record(EMR_RECTANGLE, &[1, 2, 3, 4]),
+        ]);
+
+        assert!(!svg.contains("<image"), "{part:?}: {svg}");
+        assert!(svg.contains("<rect"), "{part:?}: {svg}");
+    }
 }
 
 #[test]
