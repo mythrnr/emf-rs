@@ -1,6 +1,6 @@
 //! Works out which pixels of a bitmap GDI transfers, and where to.
 
-use wmf_core::parser::RectL;
+use wmf_core::parser::{PointL, RectL};
 
 use crate::converter::playback_device_context::{Area, PlaybackDeviceContext};
 
@@ -200,21 +200,18 @@ impl Block {
         rect: &RectL,
         context: &PlaybackDeviceContext,
     ) -> Option<(i64, i64)> {
-        let corner = |x: i32, y: i32| {
-            let (x, y) = context.transform(x.into(), y.into());
-
-            (round_half_up(x) as i64, round_half_up(y) as i64)
-        };
-        let (left, top) = corner(rect.left, rect.top);
-        let (right, bottom) = corner(rect.right, rect.bottom);
+        let [left_top, right_top, right_bottom, _] =
+            context.transform_corners(rect);
+        let PointL { x: left, y: top } = left_top;
+        let PointL { x: right, y: bottom } = right_bottom;
 
         // The transform itself does not tell: one that is made of sines and
         // cosines can keep a rest of a rotation that moves no corner.
-        if corner(rect.right, rect.top) != (right, top) {
+        if (right_top.x, right_top.y) != (right, top) {
             return None;
         }
 
-        Some((right.saturating_sub(left), bottom.saturating_sub(top)))
+        Some(Self::size_of(&RectL { left, top, right, bottom }))
     }
 
     /// Returns the part of the bitmap, in pixels from the top left corner.
@@ -231,12 +228,6 @@ pub(crate) fn flip_rows(rect: &RectL, bitmap_height: i32) -> RectL {
         bottom: bitmap_height.saturating_sub(rect.top),
         ..*rect
     }
-}
-
-/// Rounds a coordinate to a pixel like GDI, which rounds halves up, even
-/// negative ones.
-pub(crate) fn round_half_up(v: f64) -> f64 {
-    (v + 0.5).floor()
 }
 
 #[cfg(test)]

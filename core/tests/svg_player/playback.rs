@@ -926,6 +926,145 @@ fn a_saved_device_context_keeps_its_path() {
 }
 
 #[test]
+fn points_are_rounded_to_the_nearest_pixel() {
+    // (scale, logical coordinate, device coordinate)
+    let cases = [
+        // The nearest number of 32 bits is less than 0.7.
+        (0.7, 10, 7),
+        // The product is less than 3.5, but not when it has 32 bits only.
+        (0.7, 5, 3),
+        (0.7, 9, 6),
+        (0.3, 9, 3),
+        // Halves are rounded up, also negative ones.
+        (0.5, 5, 3),
+        (0.5, -5, -2),
+        (0.25, -7, -2),
+        (0.25, -5, -1),
+        (1.0, i16::MIN, -32768),
+        (1.0, i16::MAX, 32767),
+    ];
+
+    for (scale, logical, device) in cases {
+        let wide = (logical.into(), 0);
+        let lines = [
+            points(EMR_POLYLINE, &[(0, 0), wide]),
+            points_16(EMR_POLYLINE16, &[(0, 0), (logical, 0)]),
+        ];
+
+        for line in lines {
+            let data = path_data(vec![
+                set_world([scale, 0.0, 0.0, scale, 0.0, 0.0]),
+                line,
+            ]);
+
+            assert_eq!(
+                data,
+                [format!("M 0 0 L {device} 0")],
+                "{logical} times {scale}",
+            );
+        }
+    }
+}
+
+#[test]
+fn closed_shapes_are_rounded_like_points() {
+    // (scale, left and top, right and bottom, the same on the device)
+    let cases = [
+        (0.7, 10, 30, 7, 21),
+        (0.999, 10, 110, 10, 110),
+        (0.25, -39, 39, -10, 10),
+        (0.5, -45, 45, -22, 23),
+    ];
+
+    for (scale, from, to, left, right) in cases {
+        let bounds = [from, from, to, to];
+        let mut round_rect = bounds.to_vec();
+        round_rect.extend([2, 2]);
+
+        for (shape, points) in [
+            (record(EMR_RECTANGLE, &bounds), 4),
+            (record(EMR_ELLIPSE, &bounds), 13),
+            (record(EMR_ROUNDRECT, &round_rect), 16),
+        ] {
+            let data = path_data(vec![
+                set_world([scale, 0.0, 0.0, scale, 0.0, 0.0]),
+                record(EMR_BEGINPATH, &[]),
+                shape,
+                record(EMR_ENDPATH, &[]),
+                record(EMR_STROKEPATH, &[0, 0, 100, 100]),
+            ]);
+            let coordinates: Vec<i32> =
+                data[0].split(' ').filter_map(|v| v.parse().ok()).collect();
+
+            assert_eq!(coordinates.len(), points * 2, "{data:?}");
+            assert_eq!(coordinates.iter().min(), Some(&left), "{data:?}");
+            assert_eq!(coordinates.iter().max(), Some(&right), "{data:?}");
+        }
+    }
+}
+
+#[test]
+fn an_arc_starts_at_the_point_that_a_line_reaches() {
+    // The start of the arc is at -11, which is -5.5 on the device.
+    let data = path_data(vec![
+        set_world([0.5, 0.0, 0.0, 0.5, 0.0, 0.0]),
+        record(EMR_BEGINPATH, &[]),
+        record(EMR_ARC, &[-11, -11, 11, 11, -11, 0, 11, 0]),
+        record(EMR_MOVETOEX, &[-11, 0]),
+        record(EMR_LINETO, &[11, 0]),
+        record(EMR_ENDPATH, &[]),
+        record(EMR_STROKEPATH, &[0, 0, 100, 100]),
+    ]);
+
+    assert!(data[0].starts_with("M -5 0 C "), "{data:?}");
+    assert!(data[0].ends_with(" 6 0 M -5 0 L 6 0"), "{data:?}");
+}
+
+#[test]
+fn a_line_starts_at_the_rounded_end_of_an_arc() {
+    // The arcs end at (7.66, -6.43) and (6.43, -7.66).
+    for (sweep, end) in [(40.0, "8 -6"), (50.0, "6 -8")] {
+        let data = path_data(vec![
+            angle_arc([0, 0], 10, 0.0, sweep),
+            record(EMR_LINETO, &[50, 50]),
+        ]);
+
+        assert_eq!(data.len(), 2, "{data:?}");
+        assert!(data[0].ends_with(&format!(" {end}")), "{data:?}");
+        assert_eq!(data[1], format!("M {end} L 50 50"));
+    }
+}
+
+#[test]
+fn an_ellipse_fills_its_bounds() {
+    const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    const SCALE: [f32; 6] = [2.0, 0.0, 0.0, 3.0, 5.0, 7.0];
+    // Less than half a pixel is left of the width.
+    const FLATTEN: [f32; 6] = [0.01, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+    // (transform, bounds, cx, cy, rx and ry)
+    let cases = [
+        (IDENTITY, [10, 20, 30, 60], vec!["20", "40", "10", "20"]),
+        (IDENTITY, [10, 20, 31, 61], vec!["20.5", "40.5", "10.5", "20.5"]),
+        (IDENTITY, [-11, -3, 0, 0], vec!["-5.5", "-1.5", "5.5", "1.5"]),
+        (IDENTITY, [4, 4, 5, 5], vec!["4.5", "4.5", "0.5", "0.5"]),
+        (SCALE, [10, 20, 30, 60], vec!["45", "127", "20", "60"]),
+        (FLATTEN, [10, 20, 30, 60], vec![]),
+    ];
+
+    for (transform, bounds, expected) in cases {
+        let svg =
+            draw(vec![set_world(transform), record(EMR_ELLIPSE, &bounds)]);
+        let values: Vec<_> = ["cx", "cy", "rx", "ry"]
+            .iter()
+            .flat_map(|name| attributes(&svg, name))
+            .collect();
+
+        assert_eq!(values, expected, "{svg}");
+    }
+}
+
+#[test]
 fn text_in_a_path_is_painted_along_with_it() {
     const BRUSH: &str = "#0000FF";
     const PEN: &str = "#00FF00";
@@ -1603,16 +1742,16 @@ fn closed_shapes_extend_a_path() {
             "Ellipse",
             vec![ellipse()],
             concat!(
-                "M 200 200 C 200 89 155 0 100 0 C 44 0 0 89 0 200",
-                " C 0 310 44 400 100 400 C 155 400 200 310 200 200 Z",
+                "M 200 200 C 200 90 155 0 100 0 C 45 0 0 90 0 200",
+                " C 0 310 45 400 100 400 C 155 400 200 310 200 200 Z",
             ),
         ),
         (
             "Clockwise ellipse",
             vec![direction(AD_CLOCKWISE), ellipse()],
             concat!(
-                "M 200 200 C 200 310 155 400 100 400 C 44 400 0 310 0 200",
-                " C 0 89 44 0 100 0 C 155 0 200 89 200 200 Z",
+                "M 200 200 C 200 310 155 400 100 400 C 45 400 0 310 0 200",
+                " C 0 90 45 0 100 0 C 155 0 200 90 200 200 Z",
             ),
         ),
         (
@@ -2274,8 +2413,8 @@ fn shapes_follow_a_rotation() {
 
     let circle = record(EMR_ELLIPSE, &[-100, -100, 100, 100]);
     let outline = concat!(
-        "M 60 80 C 15 113 -46 104 -80 60 C -113 15 -104 -46 -60 -80",
-        " C -15 -113 46 -104 80 -60 C 113 -15 104 46 60 80 Z",
+        "M 60 80 C 16 113 -47 104 -80 60 C -113 16 -104 -47 -60 -80",
+        " C -16 -113 47 -104 80 -60 C 113 -16 104 47 60 80 Z",
     );
     assert_eq!(path_data(vec![set_world(ROTATION), circle]), [outline]);
 
@@ -2658,7 +2797,6 @@ fn text_follows_the_transform() {
     };
 
     // Text at (10, 20) in a font of 20 units.
-    // Device coordinates are truncated: 79 stands for 79.99.
     // (description, records, transform in the compatible and in the
     // advanced graphics mode, font size, turn of a font with an escapement
     // of 90 degrees in the compatible mode)
@@ -2715,8 +2853,8 @@ fn text_follows_the_transform() {
         (
             "Rotated on a y axis pointing up",
             with(y_up(), ROTATION),
-            Some("matrix(0.6 -0.8 0.8 0.6 -10 79)"),
-            Some("matrix(0.6 -0.8 -0.8 -0.6 -10 79)"),
+            Some("matrix(0.6 -0.8 0.8 0.6 -10 80)"),
+            Some("matrix(0.6 -0.8 -0.8 -0.6 -10 80)"),
             "20",
             90,
         ),
@@ -2834,10 +2972,10 @@ fn extreme_coordinates_are_clamped() {
     }
 
     let svg = draw(vec![record(EMR_ELLIPSE, &[MIN, MIN, MAX, MAX])]);
-    assert_eq!(attributes(&svg, "cx"), ["0"], "{svg}");
-    assert_eq!(attributes(&svg, "cy"), ["0"], "{svg}");
-    assert_eq!(attributes(&svg, "rx"), [highest], "{svg}");
-    assert_eq!(attributes(&svg, "ry"), [highest], "{svg}");
+    assert_eq!(attributes(&svg, "cx"), ["-0.5"], "{svg}");
+    assert_eq!(attributes(&svg, "cy"), ["-0.5"], "{svg}");
+    assert_eq!(attributes(&svg, "rx"), ["2147483647.5"], "{svg}");
+    assert_eq!(attributes(&svg, "ry"), ["2147483647.5"], "{svg}");
 
     // The angles are subtracted in the advanced graphics mode, and negated in
     // the compatible one when the page is mirrored.
@@ -3068,7 +3206,7 @@ fn regions_are_filled_with_a_brush() {
         (
             "A rotation",
             vec![set_world(ROTATION), paint(&[[0, 0, 50, 50]])],
-            Some(("M 0 0 L 30 40 L -9 70 L -40 30 Z", "#FFFFFF")),
+            Some(("M 0 0 L 30 40 L -10 70 L -40 30 Z", "#FFFFFF")),
         ),
         ("No brush at the index", vec![fill(1, &[RECT])], None),
         (
@@ -3316,7 +3454,7 @@ fn clipping_records_limit_what_is_drawn() {
         (
             "A rotation",
             vec![set_world(ROTATION), intersect([0, 0, 50, 50])],
-            simple("M 0 0 L 30 40 L -9 70 L -40 30 Z nonzero"),
+            simple("M 0 0 L 30 40 L -10 70 L -40 30 Z nonzero"),
         ),
         ("A path", clip_to_triangle(RGN_COPY), simple(TRIANGLE)),
         (
@@ -5113,7 +5251,7 @@ fn mapping_modes_with_a_physical_unit_have_a_fixed_scale() {
             record(EMR_RECTANGLE, &[0, 0, length, length]),
         ]);
 
-        // The y axis points up. Coordinates are cut off to integers, so a
+        // The y axis points up. Coordinates are rounded to integers, so a
         // scale that is not exact can move an edge by one.
         for (value, expected) in area(&svg).iter().zip([0, 50, 50, 50]) {
             let value = value.parse::<i32>().expect("not an integer");
@@ -6461,7 +6599,7 @@ fn what_belongs_to_a_turned_transfer_turns_with_it() {
 
         assert_eq!(
             attributes(&svg, "points"),
-            ["-1,7 22,39 -1,57 -25,25"],
+            ["-2,8 22,40 -2,58 -26,26"],
             "{desc}: {svg}",
         );
         assert_eq!(attributes(&svg, "fill"), [fill], "{desc}: {svg}");
@@ -6511,8 +6649,8 @@ fn a_rest_of_a_rotation_does_not_turn_a_transfer() {
         (
             [-1.0, 1.0e-12, 1.0e-12, -1.0, 0.0, 0.0],
             [i32::MIN; 2],
-            "2147483647,2147483647 2147483608,2147483647 \
-             2147483608,2147483618 2147483647,2147483618",
+            "2147483647,2147483647 2147483609,2147483647 \
+             2147483609,2147483619 2147483647,2147483619",
         ),
     ];
 

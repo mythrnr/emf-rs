@@ -8,9 +8,11 @@ use wmf_core::parser::{
 use crate::{
     converter::{
         emf_plus::bitmap::encode_premultiplied_bgra,
-        playback_device_context::{Area, PatternBrush, PlaybackDeviceContext},
+        playback_device_context::{
+            Area, PatternBrush, PlaybackDeviceContext, round_half_up,
+        },
         svg::{
-            block::{Block, flip_rows, round_half_up},
+            block::{Block, flip_rows},
             node::Node,
             util::url_string,
         },
