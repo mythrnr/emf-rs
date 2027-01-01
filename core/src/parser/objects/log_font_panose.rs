@@ -100,19 +100,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_name_that_is_no_text_is_rejected() {
-        for (desc, offset) in [("FullName", 92), ("Style", 220)] {
-            let mut data = [0; 320];
-            // The first half of a surrogate pair.
-            data[offset..][..2].copy_from_slice(&0xD800_u16.to_le_bytes());
-
-            let result = LogFontPanose::parse(&mut &data[..]);
-
-            assert!(result.is_err(), "{desc}: {result:?}");
-        }
-    }
-
-    #[test]
     fn what_follows_the_end_of_a_name_is_ignored() {
         // The first half of a surrogate pair, which is no text.
         const REST: [u8; 2] = 0xD800_u16.to_le_bytes();

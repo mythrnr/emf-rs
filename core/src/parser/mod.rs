@@ -489,19 +489,9 @@ fn fill<R: crate::Read>(
 /// Convert UTF16-LE bytes to String.
 ///
 /// Streams `u16` code units straight into `char::decode_utf16` so the
-/// output `String` is built in a single pass. The previous version
-/// collected a `Vec<u16>` first and handed it to `String::from_utf16`,
-/// allocating twice as many bytes as the resulting string.
+/// output `String` is built in a single pass.
 fn utf16le_bytes_to_string(bytes: &[u8]) -> Result<String, ParseError> {
-    if bytes.len() % 2 != 0 {
-        return Err(ParseError::UnexpectedPattern {
-            cause: "Byte array length must be even".into(),
-        });
-    }
-
-    let units = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]));
+    let units = utf16le_units(bytes)?;
 
     // Worst-case: every BMP code unit yields a 1-3 byte UTF-8 char,
     // surrogate pairs collapse two units into one 4-byte char. Reserving
@@ -521,20 +511,31 @@ fn utf16le_bytes_to_string(bytes: &[u8]) -> Result<String, ParseError> {
     Ok(out)
 }
 
+/// Converts the UTF-16LE bytes ahead of the first NULL to a String.
+///
+/// The names of a font end like this. GDI only looks for a font that has the
+/// name, so half of a surrogate pair is replaced instead of rejected.
 fn null_terminated_utf16le_string(bytes: &[u8]) -> Result<String, ParseError> {
+    let units = utf16le_units(bytes)?.take_while(|unit| *unit != 0);
+
+    Ok(core::char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect())
+}
+
+/// Splits UTF-16LE bytes into their code units.
+fn utf16le_units(
+    bytes: &[u8],
+) -> Result<impl Iterator<Item = u16>, ParseError> {
     if bytes.len() % 2 != 0 {
         return Err(ParseError::UnexpectedPattern {
             cause: "Byte array length must be even".into(),
         });
     }
 
-    // Find the position of the first null byte (0).
-    let len = bytes
+    Ok(bytes
         .chunks_exact(2)
-        .position(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]) == 0)
-        .unwrap_or(bytes.len() / 2);
-
-    utf16le_bytes_to_string(&bytes[..len * 2])
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]])))
 }
 
 #[cfg(test)]

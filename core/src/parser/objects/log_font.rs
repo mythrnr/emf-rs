@@ -134,18 +134,9 @@ impl LogFont {
         let escapement = read_field(buf, &mut consumed_bytes)?;
         let orientation = read_field(buf, &mut consumed_bytes)?;
         let weight = read_field(buf, &mut consumed_bytes)?;
-        let italic: bool = {
-            let v: u8 = read_field(buf, &mut consumed_bytes)?;
-            v == 0x01
-        };
-        let underline: bool = {
-            let v: u8 = read_field(buf, &mut consumed_bytes)?;
-            v == 0x01
-        };
-        let strike_out: bool = {
-            let v: u8 = read_field(buf, &mut consumed_bytes)?;
-            v == 0x01
-        };
+        // GDI takes every value but zero for a set flag.
+        let flags: [u8; 3] = read_array_field(buf, &mut consumed_bytes)?;
+        let [italic, underline, strike_out] = flags.map(|v| v != 0x00);
         let charset = read_with(
             buf,
             &mut consumed_bytes,
@@ -200,5 +191,50 @@ impl LogFont {
             },
             consumed_bytes,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_value_but_zero_sets_a_flag() {
+        // (Italic, Underline and StrikeOut, whether they are set)
+        let cases = [
+            ([0; 3], [false; 3]),
+            ([1; 3], [true; 3]),
+            ([2; 3], [true; 3]),
+            ([255; 3], [true; 3]),
+            ([1, 0, 0], [true, false, false]),
+            ([0, 1, 0], [false, true, false]),
+            ([0, 0, 1], [false, false, true]),
+        ];
+
+        for (values, expected) in cases {
+            let mut data = [0; 92];
+            data[20..23].copy_from_slice(&values);
+
+            let (font, _) = LogFont::parse(&mut &data[..]).unwrap();
+
+            assert_eq!(
+                [font.italic, font.underline, font.strike_out],
+                expected,
+                "{values:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn half_of_a_surrogate_pair_does_not_make_a_name_unusable() {
+        let mut data = [0; 92];
+        for (i, unit) in [0x41, 0xD83D, 0x42].into_iter().enumerate() {
+            data[28 + 2 * i..][..2].copy_from_slice(&u16::to_le_bytes(unit));
+        }
+
+        let (font, consumed_bytes) = LogFont::parse(&mut &data[..]).unwrap();
+
+        assert_eq!(font.facename, "A\u{FFFD}B");
+        assert_eq!(consumed_bytes, 92);
     }
 }
