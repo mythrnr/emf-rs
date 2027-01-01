@@ -2781,6 +2781,15 @@ fn clipping_records_limit_what_is_drawn() {
         ),
         ("A path", clip_to_triangle(RGN_COPY), simple(TRIANGLE)),
         (
+            "A path of a polygon and text",
+            {
+                let mut records = clip_to_triangle(RGN_COPY);
+                records.insert(1, text(1, 2));
+                records
+            },
+            simple(TRIANGLE),
+        ),
+        (
             "A path replaces a rectangle",
             [vec![intersect([10, 20, 40, 60])], clip_to_triangle(RGN_COPY)]
                 .concat(),
@@ -2925,6 +2934,133 @@ fn clipping_records_limit_what_is_drawn() {
         let elements = svg.split("</defs>").last().unwrap();
 
         assert_eq!(clip_path(&svg, elements), expected, "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn a_clip_is_only_replaced_by_a_path() {
+    let begin = || record(EMR_BEGINPATH, &[]);
+    let end = || record(EMR_ENDPATH, &[]);
+    let select = |mode: i32| record(EMR_SELECTCLIPPATH, &[mode]);
+    let stroke = || record(EMR_STROKEPATH, &[0, 0, 100, 100]);
+
+    // (description, records behind the one that clips, whether the clip is
+    // still in place)
+    let cases = [
+        ("No path", vec![select(RGN_COPY)], true),
+        ("An empty path", vec![begin(), end(), select(RGN_COPY)], true),
+        // A position alone adds no points to the path of GDI.
+        (
+            "A path without lines and curves",
+            vec![
+                begin(),
+                record(EMR_MOVETOEX, &[9, 9]),
+                end(),
+                select(RGN_COPY),
+            ],
+            true,
+        ),
+        (
+            "A path of text behind a position",
+            vec![
+                begin(),
+                record(EMR_MOVETOEX, &[9, 9]),
+                text(1, 2),
+                end(),
+                select(RGN_COPY),
+            ],
+            false,
+        ),
+        (
+            "A path that has been used",
+            vec![
+                begin(),
+                record(EMR_LINETO, &[9, 9]),
+                end(),
+                stroke(),
+                select(RGN_COPY),
+            ],
+            true,
+        ),
+        // The path of GDI holds the outlines of the characters, which are not
+        // known. The clip would hide what shows within them.
+        (
+            "A path of text",
+            vec![begin(), text(1, 2), end(), select(RGN_COPY)],
+            false,
+        ),
+        (
+            "A path of text within the clip",
+            vec![begin(), text(1, 2), end(), select(RGN_AND)],
+            true,
+        ),
+        (
+            "A path of text without characters",
+            vec![
+                begin(),
+                with_param(text(1, 2), 9, 0),
+                end(),
+                select(RGN_COPY),
+            ],
+            true,
+        ),
+        ("Text without a path", vec![text(1, 2), select(RGN_COPY)], true),
+        (
+            "Text ahead of the path",
+            vec![text(1, 2), begin(), end(), select(RGN_COPY)],
+            true,
+        ),
+        (
+            "A path of text that has been used",
+            vec![begin(), text(1, 2), end(), stroke(), select(RGN_COPY)],
+            true,
+        ),
+        (
+            "A path of text that is aborted",
+            vec![
+                begin(),
+                text(1, 2),
+                record(EMR_ABORTPATH, &[]),
+                select(RGN_COPY),
+            ],
+            true,
+        ),
+        (
+            "A path of text that is discarded",
+            vec![begin(), text(1, 2), begin(), end(), select(RGN_COPY)],
+            true,
+        ),
+        (
+            "A path of text that is restored",
+            vec![
+                begin(),
+                text(1, 2),
+                end(),
+                record(EMR_SAVEDC, &[]),
+                stroke(),
+                record(EMR_RESTOREDC, &[-1]),
+                select(RGN_COPY),
+            ],
+            false,
+        ),
+    ];
+
+    for (desc, mut records, is_clipped) in cases {
+        records.insert(0, record(EMR_INTERSECTCLIPRECT, &[10, 20, 40, 60]));
+        records.push(record(EMR_ELLIPSE, &[0, 0, 100, 100]));
+        let svg = draw(records);
+
+        // A clipped element is the last one in a group.
+        assert_eq!(
+            svg.ends_with("</ellipse></g></svg>"),
+            is_clipped,
+            "{desc}: {svg}",
+        );
+        assert_eq!(
+            clip_path(&svg, svg.split("</defs>").last().unwrap()),
+            simple("10 20 30 40"),
+            "{desc}: {svg}",
+        );
     }
 }
 
@@ -3416,6 +3552,12 @@ fn a_brush_replaces_a_selected_pattern() {
     assert_eq!(fills[0], "#FFFFFF", "{svg}");
     assert!(fills[1].starts_with("url(#"), "{svg}");
     assert_eq!(fills[2], "#FFFFFF", "{svg}");
+}
+
+/// Overwrites the parameter `index` of `record`.
+fn with_param(mut record: Vec<u8>, index: usize, value: i32) -> Vec<u8> {
+    record[8 + 4 * index..][..4].copy_from_slice(&value.to_le_bytes());
+    record
 }
 
 /// GDI files imitate translucent brushes with raster operations.

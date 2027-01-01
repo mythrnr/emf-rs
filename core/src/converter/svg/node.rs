@@ -131,8 +131,17 @@ impl core::fmt::Display for Node {
 pub struct Data(String);
 
 impl Data {
+    /// The commands of lines and curves.
+    const SEGMENTS: [char; 3] = ['L', 'C', 'A'];
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether there are lines or curves, and not only the positions at
+    /// which figures start.
+    pub fn has_segments(&self) -> bool {
+        self.0.contains(Self::SEGMENTS)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -186,7 +195,7 @@ impl Data {
             .filter(|figure| !figure.is_empty())
             .fold(Self::new(), |data, figure| {
                 let is_open =
-                    figure.contains(['L', 'C', 'A']) && !figure.ends_with('Z');
+                    figure.contains(Self::SEGMENTS) && !figure.ends_with('Z');
                 let data = data.move_to(figure);
 
                 if is_open { data.close() } else { data }
