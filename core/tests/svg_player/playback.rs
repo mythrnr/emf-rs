@@ -842,9 +842,10 @@ fn a_path_whose_end_is_skipped_starts_over() {
         assert_eq!(attributes(&svg, "d"), ["M 2 0 L 2 9"], "{desc}: {svg}");
     }
 
-    // No record of an EMF file is skipped.
-    let result = convert([path(1), path(2)].concat());
-    assert!(matches!(result, Err(ConvertError::PlayError { .. })));
+    // The end can also be missing.
+    let end = [record(EMR_ENDPATH, &[]), record(EMR_STROKEPATH, &[0, 0, 9, 9])];
+    let svg = draw([&path(1)[..], &path(2), &end].concat());
+    assert_eq!(attributes(&svg, "d"), ["M 2 0 L 2 9"], "{svg}");
 }
 
 #[test]
@@ -1448,16 +1449,22 @@ fn restoring_a_device_context_restores_the_selected_objects() {
         records
     };
 
-    // (SavedDC, color of the pen and the brush)
-    let cases = [
-        (None, ["#0000FF", "#0000FF"]),
-        (Some(-1), ["#FF0000", "#FF0000"]),
-        (Some(-2), ["#000000", "#FFFFFF"]),
+    // (SavedDC of each record, color of the pen and the brush)
+    let cases: [(&[i32], [&str; 2]); 7] = [
+        (&[], ["#0000FF", "#0000FF"]),
+        (&[-1], ["#FF0000", "#FF0000"]),
+        (&[-2], ["#000000", "#FFFFFF"]),
+        // The contexts that were saved before stay available.
+        (&[-1, -1], ["#000000", "#FFFFFF"]),
+        // GDI restores nothing when fewer contexts are saved, and keeps them.
+        (&[-3], ["#0000FF", "#0000FF"]),
+        (&[i32::MIN], ["#0000FF", "#0000FF"]),
+        (&[-3, -1], ["#FF0000", "#FF0000"]),
     ];
 
     for (saved_dc, expected) in cases {
         let mut records = nested();
-        records.extend(saved_dc.map(|v| record(EMR_RESTOREDC, &[v])));
+        records.extend(saved_dc.iter().map(|v| record(EMR_RESTOREDC, &[*v])));
         records.push(record(EMR_RECTANGLE, &[1, 2, 3, 4]));
         let svg = draw(records);
 
@@ -1468,9 +1475,42 @@ fn restoring_a_device_context_restores_the_selected_objects() {
         );
     }
 
+    // Restoring a context discards the ones that were saved after it.
     let mut records = nested();
-    records.push(record(EMR_RESTOREDC, &[-3]));
-    assert!(matches!(convert(records), Err(ConvertError::PlayError { .. })));
+    records.push(record(EMR_RESTOREDC, &[-2]));
+    records.extend(select(BLUE));
+    records.push(record(EMR_RESTOREDC, &[-1]));
+    records.push(record(EMR_RECTANGLE, &[1, 2, 3, 4]));
+    let svg = draw(records);
+    assert_eq!(attributes(&svg, "fill"), ["#0000FF"], "{svg}");
+}
+
+#[test]
+fn restoring_a_device_context_restores_its_transform() {
+    let moved = |x: f32| set_world([1.0, 0.0, 0.0, 1.0, x, 0.0]);
+
+    // (SavedDC of each record, left edge of the rectangle)
+    let cases: [(&[i32], &str); 5] = [
+        (&[], "21"),
+        (&[-1], "11"),
+        (&[-2], "1"),
+        (&[-1, -1], "1"),
+        (&[-3], "21"),
+    ];
+
+    for (saved_dc, expected) in cases {
+        let mut records = vec![
+            record(EMR_SAVEDC, &[]),
+            moved(10.0),
+            record(EMR_SAVEDC, &[]),
+            moved(20.0),
+        ];
+        records.extend(saved_dc.iter().map(|v| record(EMR_RESTOREDC, &[*v])));
+        records.push(record(EMR_RECTANGLE, &[1, 2, 3, 4]));
+        let svg = draw(records);
+
+        assert_eq!(attributes(&svg, "x"), [expected], "{saved_dc:?}: {svg}");
+    }
 }
 
 #[test]
@@ -2758,6 +2798,11 @@ fn a_part_of_a_dib_is_cut_out() {
         ("Whole, blended", blend_part([0, 0, 4, 3], 1.0, OPAQUE), None),
         ("Blended", blend_part([1, 0, 2, 1], 1.0, OPAQUE), Some("1 0 2 1")),
         (
+            "One pixel, blended",
+            blend_part([1, 0, 1, 1], 1.0, OPAQUE),
+            Some("1 0 1 1"),
+        ),
+        (
             "Blended, with a transform of the source",
             blend_part([2, 0, 4, 2], 0.5, OPAQUE),
             Some("1 0 2 1"),
@@ -2793,6 +2838,28 @@ fn a_part_of_a_dib_is_cut_out() {
     let svg = draw(vec![blend_part([-3, -1, 2, 1], -1.0, OPAQUE)]);
     assert_eq!(attributes(&svg, "viewBox")[1..], ["1 0 2 1"], "{svg}");
     assert!(attributes(&svg, "transform").is_empty(), "{svg}");
+}
+
+/// GDI fails to draw them, but continues with the next record.
+#[test]
+fn blended_bitmaps_without_a_positive_size_are_skipped() {
+    // The indices of cxDest, cyDest, cxSrc and cySrc in the record.
+    for field in [8, 9, 25, 26] {
+        for size in [0_i32, -1, i32::MIN] {
+            let mut blend = blend_part([0, 0, 4, 3], 1.0, 0x00FF_0000);
+            blend[4 * field..][..4].copy_from_slice(&size.to_le_bytes());
+            let svg = draw(vec![blend, record(EMR_RECTANGLE, &[1, 2, 3, 4])]);
+
+            assert!(!svg.contains("<image"), "{field}, {size}: {svg}");
+            assert!(svg.contains("<rect"), "{field}, {size}: {svg}");
+        }
+    }
+
+    // A broken bitmap does not matter then, because it is not read.
+    let mut blend = blend_part([0, 0, 0, 3], 1.0, 0x00FF_0000);
+    blend[4 * 22..][..4].fill(0); // cbBmiSrc
+    let svg = draw(vec![blend, record(EMR_RECTANGLE, &[1, 2, 3, 4])]);
+    assert!(svg.contains("<rect"), "{svg}");
 }
 
 #[test]

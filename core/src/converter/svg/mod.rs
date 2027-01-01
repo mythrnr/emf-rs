@@ -1420,6 +1420,22 @@ impl crate::converter::Player for SVGPlayer {
     ) -> Result<Self, PlayError> {
         const AC_SRC_ALPHA: u8 = 0x01;
 
+        // GDI does not mirror the bitmap for a negative size but fails.
+        if record.cx_dest <= 0
+            || record.cy_dest <= 0
+            || record.cx_src <= 0
+            || record.cy_src <= 0
+        {
+            info!(
+                cx_dest = %record.cx_dest,
+                cy_dest = %record.cy_dest,
+                cx_src = %record.cx_src,
+                cy_src = %record.cy_src,
+                "EMR_ALPHABLEND is skipped because of its size.",
+            );
+            return Ok(self);
+        }
+
         let BlendFunction { src_constant_alpha, alpha_format, .. } =
             record.blend_function;
         let dib = bitmap::parse_dib(
@@ -3617,17 +3633,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_BEGINPATH,
     ) -> Result<Self, PlayError> {
-        // The record that ends the bracket can be one of those that are
-        // skipped.
-        if self.context.graphics_environment.drawing.path_bracket
-            && !self.emf_plus.is_emf_plus_only()
-        {
-            return Err(PlayError::invalid_record(
-                "Path bracket construction MUST be closed by an EMR_ABORTPATH \
-                 or EMR_ENDPATH record.",
-            ));
-        }
-
+        // A path that has not been ended is discarded like any other one.
         self.context.graphics_environment.drawing.path_bracket = true;
         self.path = Data::new();
 
@@ -3831,27 +3837,20 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_RESTOREDC,
     ) -> Result<Self, PlayError> {
-        let mut current = record.saved_dc;
-
-        // The record that saves the context can be one of those that are
-        // skipped. GDI restores nothing then.
-        if current < 0
-            && current.unsigned_abs() as usize > self.context_stack.len()
-            && self.emf_plus.is_emf_plus_only()
-        {
-            info!("EMR_RESTOREDC is skipped because no context is saved.");
+        // The parser rejects the values that are not negative.
+        let count = record.saved_dc.unsigned_abs() as usize;
+        let Some(index) = self.context_stack.len().checked_sub(count) else {
+            // GDI restores nothing then.
+            info!(
+                saved_dc = %record.saved_dc,
+                "EMR_RESTOREDC is skipped because no such context is saved.",
+            );
             return Ok(self);
-        }
+        };
 
-        while current < 0 {
-            let Some(saved) = self.context_stack.pop() else {
-                return Err(PlayError::invalid_record(
-                    "device context to restore is not saved.",
-                ));
-            };
-
+        // Restoring a context discards the ones that were saved after it.
+        if let Some(saved) = self.context_stack.drain(index..).next() {
             (self.context, self.selected_emf_object, self.clip) = saved;
-            current += 1;
         }
 
         Ok(self)
