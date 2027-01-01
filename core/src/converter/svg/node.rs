@@ -132,7 +132,7 @@ pub struct Data(String);
 
 impl Data {
     /// The commands of lines and curves.
-    const SEGMENTS: [char; 3] = ['L', 'C', 'A'];
+    const SEGMENTS: [char; 2] = ['L', 'C'];
 
     pub fn new() -> Self {
         Self::default()
@@ -245,14 +245,6 @@ impl Data {
     /// https://www.w3.org/TR/SVG/paths.html#PathDataCubicBezierCommands
     pub fn curve_to(mut self, param: impl Into<Parameters>) -> Self {
         self.push_command('C', &param.into());
-        self
-    }
-
-    /// https://www.w3.org/TR/SVG/paths.html#PathDataEllipticalArcCommands
-    // Reserved for future Arc-family record support.
-    #[allow(dead_code)]
-    pub fn elliptical_arc_to(mut self, param: impl Into<Parameters>) -> Self {
-        self.push_command('A', &param.into());
         self
     }
 

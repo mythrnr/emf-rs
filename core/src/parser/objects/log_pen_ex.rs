@@ -204,7 +204,7 @@ pub enum LogPenExBrush {
         color_usage: wmf_core::parser::ColorUsage,
     },
     DIBPatternPT {
-        /// The low-order word is be a value from the ColorUsage enumeration.
+        /// The low-order word is a value from the ColorUsage enumeration.
         color_usage: wmf_core::parser::ColorUsage,
     },
 }

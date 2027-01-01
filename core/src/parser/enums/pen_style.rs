@@ -14,14 +14,14 @@
 )]
 #[repr(u32)]
 pub enum PenStyle {
-    /// A pen type that specifies a line with a width of one logical unit and a
-    /// style that is a solid color.
-    // PS_COSMETIC = 0x00000000,
-    /// A line cap that specifies round ends.
-    // PS_ENDCAP_ROUND = 0x00000000,
-    /// A line join that specifies round joins.
-    // PS_JOIN_ROUND = 0x00000000,
     /// A line style that is a solid color.
+    ///
+    /// The value also stands for the following styles:
+    ///
+    /// - PS_COSMETIC: A pen type that specifies a line with a width of one
+    ///   logical unit and a style that is a solid color.
+    /// - PS_ENDCAP_ROUND: A line cap that specifies round ends.
+    /// - PS_JOIN_ROUND: A line join that specifies round joins.
     PS_SOLID = 0x00000000,
     /// A line style that is dashed.
     PS_DASH = 0x00000001,
@@ -67,19 +67,15 @@ crate::parser::enums::impl_parser!(PenStyle, u32);
 
 /// Bitmask of `PenStyle` variants packed into a single u32.
 ///
-/// Replaces the prior `BTreeSet<PenStyle>` representation: pen-style
-/// fields combine line-style, end-cap, line-join, and pen-type bits
-/// drawn from disjoint categories, so the EMF stream stores them as
-/// a single ORed integer. Keeping that integer verbatim avoids the
-/// per-record B-tree allocation that the BTreeSet form required and
-/// shrinks the wasm binary footprint contributed by `Ord`/`Debug`/
-/// `Clone` for the set type.
+/// Pen-style fields combine line-style, end-cap, line-join, and
+/// pen-type bits drawn from disjoint categories, so the EMF stream
+/// stores them as a single ORed integer. Unlike a set, that integer
+/// needs no allocation per record, and no generic instances of a set
+/// type in the wasm binary.
 ///
-/// Note: `PenStyle` has variants whose discriminant is `0x00000000`
-/// (`PS_SOLID`, `PS_ENDCAP_ROUND`, `PS_JOIN_ROUND`). Because
-/// `contains` checks `(raw & bit) == bit`, those zero-valued variants
-/// always evaluate as present regardless of the stored bits, matching
-/// the previous `BTreeSet` form's semantics.
+/// Note: the discriminant of `PS_SOLID` is `0x00000000`. Because
+/// `contains` checks `(raw & bit) == bit`, it always evaluates as
+/// present regardless of the stored bits.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct PenStyleFlags(u32);

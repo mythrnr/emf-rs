@@ -24,8 +24,7 @@ pub enum ColorAdjustmentEnum {
 crate::parser::enums::impl_parser!(ColorAdjustmentEnum, u16);
 
 /// Bitmask of `ColorAdjustmentEnum` variants packed into a single
-/// u16. Replaces the prior `BTreeSet<ColorAdjustmentEnum>`
-/// representation to drop the per-record B-tree allocation.
+/// u16. Unlike a set, it needs no allocation per record.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct ColorAdjustmentEnumFlags(u16);
