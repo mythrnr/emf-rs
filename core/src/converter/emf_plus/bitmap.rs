@@ -22,9 +22,9 @@ pub(crate) struct DecodedBitmap {
 }
 
 impl DecodedBitmap {
-    /// Decodes a raw (uncompressed) EMF+ bitmap, or `None` when the
-    /// pixel format is one this converter cannot render, or when some of
-    /// the pixels are missing.
+    /// Decodes a raw (uncompressed) EMF+ bitmap, or `None` when it is one
+    /// that this converter cannot render. Fails for a bitmap that GDI+
+    /// cannot create.
     fn from_bitmap(bitmap: EmfPlusBitmap) -> Result<Option<Self>, PlayError> {
         let EmfPlusBitmap { width, height, stride, bitmap_data } = bitmap;
         let EmfPlusBitmapContent::Pixel { pixel_format, palette, pixel_data } =
@@ -34,6 +34,28 @@ impl DecodedBitmap {
 
             return Ok(None);
         };
+
+        // GDI+ creates no bitmap with these values, whatever the format is.
+        if width <= 0 || height <= 0 || stride == 0 || stride % 4 != 0 {
+            return Err(PlayError::invalid_record(
+                "invalid EMF+ bitmap dimensions",
+            ));
+        }
+
+        // The dimensions are validated positive above, so the usize
+        // casts are lossless; the i32 originals feed the DIB header
+        // below.
+        let stride_size = stride.unsigned_abs() as usize;
+        let pixel_size = stride_size
+            .checked_mul(height.unsigned_abs() as usize)
+            .ok_or_else(|| {
+                PlayError::invalid_record("EMF+ bitmap data size overflows")
+            })?;
+        if pixel_data.len() < pixel_size {
+            return Err(PlayError::invalid_record(
+                "EMF+ bitmap lacks some of its pixels",
+            ));
+        }
 
         if pixel_format.bits_per_pixel() != 32 || pixel_format.is_indexed() {
             info!(
@@ -49,45 +71,31 @@ impl DecodedBitmap {
                 "32bpp EMF+ bitmap must not carry a palette",
             ));
         }
-        if width <= 0 || height <= 0 || stride == 0 {
-            return Err(PlayError::invalid_record(
-                "invalid EMF+ bitmap dimensions",
-            ));
-        }
 
-        // The dimensions are validated positive above, so the usize
-        // casts are lossless; the i32 originals feed the DIB header
-        // below.
-        let row_size =
-            (width.unsigned_abs() as usize).checked_mul(4).ok_or_else(
-                || PlayError::invalid_record("EMF+ bitmap row size overflows"),
-            )?;
-        let stride_size = stride.unsigned_abs() as usize;
-        if stride_size != row_size {
-            return Err(PlayError::invalid_record(
-                "invalid EMF+ bitmap stride",
-            ));
-        }
+        // GDI+ accepts rows that overlap. Little data would become a lot of
+        // pixels if each row was written out.
+        let Some(row_size) = (width.unsigned_abs() as usize)
+            .checked_mul(pixel_format.bits_per_pixel() as usize / 8)
+            .filter(|row_size| *row_size <= stride_size)
+        else {
+            info!(%width, %stride, "the rows of an EMF+ bitmap overlap");
 
-        let pixel_size = stride_size
-            .checked_mul(height.unsigned_abs() as usize)
-            .ok_or_else(|| {
-                PlayError::invalid_record("EMF+ bitmap data size overflows")
-            })?;
+            return Ok(None);
+        };
+
         // The parsed pixel data runs to the end of the object and can
         // carry up to 3 bytes of trailing alignment padding, so trim it
         // to the exact stride * height extent before use.
-        if pixel_data.len() < pixel_size {
-            info!(
-                bytes = pixel_data.len(),
-                expected = pixel_size,
-                "EMF+ bitmap without all of its pixels is ignored",
-            );
-
-            return Ok(None);
-        }
         let mut pixels = pixel_data;
         pixels.truncate(pixel_size);
+        if stride_size > row_size {
+            // The rows of a DIB do not have any space between them.
+            pixels = pixels
+                .chunks_exact(stride_size)
+                .flat_map(|row| &row[..row_size])
+                .copied()
+                .collect();
+        }
         normalize_alpha(
             &mut pixels,
             pixel_format.has_alpha(),
@@ -103,21 +111,26 @@ impl DecodedBitmap {
     }
 
     /// Decodes a bitmap from a completed EMF+ object, or `None` when
-    /// the object is not an image this converter can render, or lacks some
-    /// of its pixels.
+    /// the object is not an image this converter can render. Fails for an
+    /// image that GDI+ cannot create.
     pub(crate) fn from_object(
         object: EmfPlusObjectData,
     ) -> Result<Option<Self>, PlayError> {
         let EmfPlusObjectData::Image(image) = object else {
             return Ok(None);
         };
-        let EmfPlusImageData::Bitmap(bitmap) = image.image_data else {
-            info!("EMF+ metafile image objects are not implemented");
 
-            return Ok(None);
-        };
+        match image.image_data {
+            EmfPlusImageData::Bitmap(bitmap) => Self::from_bitmap(bitmap),
+            EmfPlusImageData::Metafile(_) => {
+                info!("EMF+ metafile image objects are not implemented");
 
-        Self::from_bitmap(bitmap)
+                Ok(None)
+            }
+            EmfPlusImageData::Unknown(_) => Err(PlayError::invalid_record(
+                "the type of an EMF+ image is unknown",
+            )),
+        }
     }
 }
 
@@ -361,8 +374,12 @@ mod tests {
             ("zero width", 0, 1, 8, 8),
             ("negative width", -2, 1, 8, 8),
             ("zero height", 2, 0, 8, 8),
+            ("negative height", 2, -1, 8, 8),
             ("zero stride", 2, 1, 0, 8),
-            ("stride not matching the row size", 2, 1, 12, 12),
+            ("stride that is not a multiple of four", 2, 1, 10, 12),
+            ("no pixels", 2, 1, 8, 0),
+            ("a byte of the pixels is missing", 2, 1, 8, 7),
+            ("the space behind the last row is missing", 2, 2, 12, 20),
         ];
 
         for (name, width, height, stride, data_len) in cases {
@@ -379,19 +396,41 @@ mod tests {
     }
 
     #[test]
-    fn a_bitmap_without_all_of_its_pixels_is_ignored() {
-        for (data_len, is_complete) in [(0, false), (7, false), (8, true)] {
-            let object = bitmap_object_with(
+    fn a_bitmap_whose_rows_overlap_is_valid_but_not_rendered() {
+        let cases = [
+            (PixelFormat::PixelFormat32bppARGB, 2, 4),
+            (PixelFormat::PixelFormat32bppARGB, 2, -4),
+            (PixelFormat::PixelFormat32bppARGB, i32::MAX, 4),
+            (PixelFormat::PixelFormat24bppRGB, 5, 12),
+        ];
+
+        for (format, width, stride) in cases {
+            let object = bitmap_object_with(format, width, 1, stride, &[0; 12]);
+
+            assert!(
+                DecodedBitmap::from_object(object).unwrap().is_none(),
+                "{format:?}, {width} pixels, {stride} bytes",
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_out_the_space_between_the_rows() {
+        for stride in [8_i32, 12, -12] {
+            let space = vec![0xEE; stride.unsigned_abs() as usize - 8];
+            let rows = [[1_u8; 8], [2; 8]];
+            let data = rows.map(|row| [&row[..], &space].concat()).concat();
+            let bitmap = DecodedBitmap::from_object(bitmap_object_with(
                 PixelFormat::PixelFormat32bppARGB,
                 2,
-                1,
-                8,
-                &vec![0; data_len],
-            );
-            let bitmap = DecodedBitmap::from_object(object)
-                .unwrap_or_else(|err| panic!("{data_len} bytes: {err}"));
+                2,
+                stride,
+                &data,
+            ))
+            .unwrap()
+            .unwrap();
 
-            assert_eq!(bitmap.is_some(), is_complete, "{data_len} bytes");
+            assert_eq!(bmp_pixels(&bitmap), rows.concat(), "{stride}");
         }
     }
 
