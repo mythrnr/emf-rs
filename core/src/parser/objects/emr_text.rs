@@ -72,6 +72,29 @@ pub struct EmrText {
 }
 
 impl EmrText {
+    /// Returns how far OutputDx leads from the first character to the end of
+    /// the string: along the baseline, and above it. `None` when there are
+    /// no values.
+    pub(crate) fn advance(&self) -> Option<(f64, f64)> {
+        if self.dx_buffer.is_empty() {
+            return None;
+        }
+
+        let values_per_char = Self::values_per_char(self.options);
+        // GDI takes the values as signed ones, although the specification
+        // calls them unsigned.
+        let sum = |index: usize| -> f64 {
+            self.dx_buffer
+                .iter()
+                .skip(index)
+                .step_by(values_per_char)
+                .map(|value| f64::from(value.cast_signed()))
+                .sum()
+        };
+
+        Some((sum(0), if values_per_char == 1 { 0.0 } else { sum(1) }))
+    }
+
     /// Returns the string. 8-bit characters are decoded with `charset`, the
     /// character set of the selected font.
     pub fn decode(
@@ -126,14 +149,7 @@ impl EmrText {
         // Compute in usize to avoid the u32-multiplication
         // overflow that would let a crafted `chars` near
         // MAX_TOTAL_POINTS wrap when ETO_PDY doubles the count.
-        let values_per_char =
-            if options.contains(crate::parser::ExtTextOutOptions::ETO_PDY) {
-                2
-            } else {
-                1
-            };
-
-        Some(chars as usize * values_per_char)
+        Some(chars as usize * Self::values_per_char(options))
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(
@@ -383,6 +399,18 @@ impl EmrText {
         );
 
         Ok((reference, chars, off_string, options))
+    }
+
+    /// The number of values in OutputDx for each character. With ETO_PDY, a
+    /// vertical one follows each horizontal one.
+    fn values_per_char(
+        options: crate::parser::ExtTextOutOptionsFlags,
+    ) -> usize {
+        if options.contains(crate::parser::ExtTextOutOptions::ETO_PDY) {
+            2
+        } else {
+            1
+        }
     }
 }
 

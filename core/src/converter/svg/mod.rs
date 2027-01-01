@@ -30,7 +30,8 @@ use crate::{
             path::Path,
             util::{
                 Fill, Stroke, as_point_string_from_point_l,
-                color_from_color_ref, is_pattern, polygon_fill_rule,
+                color_from_color_ref, direction_of_move,
+                is_at_current_position, is_pattern, polygon_fill_rule,
                 text_align, text_baseline, url_string,
             },
         },
@@ -632,6 +633,19 @@ impl SVGPlayer {
         Data::new().move_to(format!("{} {}", start.x, start.y))
     }
 
+    /// Moves the current position without drawing a line.
+    fn move_to(&mut self, position: PointL) {
+        self.context.graphics_environment.drawing.current_position = position;
+
+        // Only reflect MOVETO into the shared path while inside a path
+        // bracket. Outside the bracket, updating the current position
+        // is sufficient: subsequent LINETO/POLYLINETO records will
+        // start drawing from that position.
+        if self.context.graphics_environment.drawing.path_bracket {
+            self.move_path();
+        }
+    }
+
     /// Lets the next figure of the path begin at the current position.
     fn move_path(&mut self) {
         let drawing = &self.context.graphics_environment.drawing;
@@ -886,7 +900,8 @@ impl SVGPlayer {
     }
 
     /// Draws `string` with the selected font at `reference`, whose meaning
-    /// depends on the text alignment.
+    /// depends on the text alignment. The alignment can also replace it with
+    /// the current position.
     fn draw_text(
         &mut self,
         record_number: usize,
@@ -901,6 +916,11 @@ impl SVGPlayer {
 
         let font = &self.selected_emf_object.font;
         let alignment = self.context.graphics_environment.text.text_alignment;
+        let reference = if is_at_current_position(alignment) {
+            &self.context.graphics_environment.drawing.current_position
+        } else {
+            reference
+        };
         let point = self.context.transform_point_l(reference);
         // The transform of turned text moves it to its reference point, so
         // that the text itself starts at the origin.
@@ -985,7 +1005,39 @@ impl SVGPlayer {
                 &text.decode(charset),
                 text.options,
             );
+            self.move_behind_text(graphics_mode, text);
         }
+    }
+
+    /// Moves the current position past `text` if the text alignment asks for
+    /// it: to its end, or to its start if it is right-aligned. Centered text
+    /// does not move the position. Without spacing, only the font tells how
+    /// wide the text is, and the position stays.
+    fn move_behind_text(
+        &mut self,
+        graphics_mode: GraphicsMode,
+        text: &EmrText,
+    ) {
+        let alignment = self.context.graphics_environment.text.text_alignment;
+        let Some(direction) = direction_of_move(alignment) else {
+            return;
+        };
+        let Some((along, above)) = text.advance() else {
+            return;
+        };
+        let (x, y) = self.selected_emf_object.font.offset_from_baseline(
+            &self.context,
+            graphics_mode,
+            direction * along,
+            direction * above,
+        );
+        let start = &self.context.graphics_environment.drawing.current_position;
+        let end = PointL {
+            x: round_half_up(f64::from(start.x) + x) as i32,
+            y: round_half_up(f64::from(start.y) + y) as i32,
+        };
+
+        self.move_to(end);
     }
 
     /// Draws `picture`, which shows the source of `block`, over the
@@ -3917,16 +3969,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_MOVETOEX,
     ) -> Result<Self, PlayError> {
-        self.context.graphics_environment.drawing.current_position =
-            record.offset;
-
-        // Only reflect MOVETO into the shared path while inside a path
-        // bracket. Outside the bracket, updating the current position
-        // is sufficient: subsequent LINETO/POLYLINETO records will
-        // start drawing from that position.
-        if self.context.graphics_environment.drawing.path_bracket {
-            self.move_path();
-        }
+        self.move_to(record.offset);
 
         Ok(self)
     }
