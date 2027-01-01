@@ -38,3 +38,22 @@ fn parse_raster_operation<R: crate::Read>(
 
     Ok((operation, consumed_bytes))
 }
+
+/// Reads `len` bytes at `offset` from the start of the record, and skips the
+/// undefined space ahead of them. The data is left out, and empty, when one
+/// of the two fields is zero.
+fn read_optional_bytes<R: crate::Read>(
+    buf: &mut R,
+    size: &mut crate::parser::Size,
+    offset: u32,
+    len: u32,
+) -> Result<crate::imports::Vec<u8>, crate::parser::ParseError> {
+    if offset == 0 || len == 0 {
+        return Ok(vec![]);
+    }
+
+    let undefined_space = size.checked_offset(offset)?;
+    crate::parser::records::discard_bytes_field(buf, size, undefined_space)?;
+
+    crate::parser::records::read_bytes_field(buf, size, len as usize)
+}

@@ -276,6 +276,10 @@ fn all_text_records_draw_their_strings() {
         record(EMR_EXTCREATEFONTINDIRECTW, &params)
     };
     let hi = utf16("Hi");
+    let mut wide = vec![0, 0, 0, 0, GM_COMPATIBLE, 0, 0, 7, 9, 2, 76];
+    wide.extend([0, 0, 0, 0, 0, 80]);
+    wide.extend(packed(&utf16("\u{3042}\u{E9}")));
+    wide.extend([5, 5]);
 
     // (description, records, expected)
     let cases = [
@@ -283,6 +287,39 @@ fn all_text_records_draw_their_strings() {
             "EMR_SMALLTEXTOUT of UTF-16",
             vec![small(2, ETO_NO_RECT, &[], &hi)],
             vec![("7", "9", "Hi")],
+        ),
+        (
+            "EMR_SMALLTEXTOUT without a character",
+            vec![small(0, ETO_NO_RECT, &[], &[])],
+            vec![],
+        ),
+        (
+            "EMR_EXTTEXTOUTW beyond ASCII",
+            vec![record(EMR_EXTTEXTOUTW, &wide)],
+            vec![("7", "9", "\u{3042}\u{E9}")],
+        ),
+        (
+            "EMR_EXTTEXTOUTW without a character",
+            vec![record(EMR_EXTTEXTOUTW, &[
+                0,
+                0,
+                0,
+                0,
+                GM_COMPATIBLE,
+                0,
+                0,
+                7,
+                9,
+                0,
+                76,
+                0,
+                0,
+                0,
+                0,
+                0,
+                76,
+            ])],
+            vec![],
         ),
         (
             "EMR_SMALLTEXTOUT with bounds",
@@ -307,6 +344,15 @@ fn all_text_records_draw_their_strings() {
             vec![("7", "9", "Hi\u{439}")],
         ),
         (
+            "EMR_POLYTEXTOUTA with the character set of the font",
+            vec![
+                russian_font(),
+                record(EMR_SELECTOBJECT, &[1]),
+                poly_text(EMR_POLYTEXTOUTA, &[(7, 9, 3, b"Hi\xE9")]),
+            ],
+            vec![("7", "9", "Hi\u{439}")],
+        ),
+        (
             "EMR_POLYTEXTOUTA",
             vec![poly_text(EMR_POLYTEXTOUTA, &[
                 (1, 2, 2, b"Hi"),
@@ -314,6 +360,15 @@ fn all_text_records_draw_their_strings() {
                 (5, 6, 5, b"there"),
             ])],
             vec![("1", "2", "Hi"), ("5", "6", "there")],
+        ),
+        (
+            "EMR_POLYTEXTOUTA without a character and its offsets",
+            vec![record(
+                EMR_POLYTEXTOUTA,
+                &[&[0, 0, 0, 0, GM_COMPATIBLE, 0, 0, 1, 3, 4][..], &[0; 8]]
+                    .concat(),
+            )],
+            vec![],
         ),
         (
             "EMR_POLYTEXTOUTW",
@@ -332,6 +387,68 @@ fn all_text_records_draw_their_strings() {
 
         assert_eq!(texts(&svg), expected, "{desc}: {svg}");
         assert_eq!(svg.matches("<rect ").count(), 1, "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn all_text_records_follow_their_graphics_mode() {
+    const ETO_NO_RECT: i32 = 0x0100;
+    /// The bytes of iGraphicsMode, which all of the records have in common.
+    const MODE: core::ops::Range<usize> = 24..28;
+
+    let hi = utf16("Hi");
+    let records = [
+        (
+            "EMR_EXTTEXTOUTA",
+            record(
+                EMR_EXTTEXTOUTA,
+                &[&[0, 0, 0, 0, GM_COMPATIBLE, 0, 0, 7, 9, 1, 76][..], &[
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    80,
+                    i32::from(b'H'),
+                    5,
+                ]]
+                .concat(),
+            ),
+        ),
+        ("EMR_POLYTEXTOUTA", poly_text(EMR_POLYTEXTOUTA, &[(7, 9, 2, b"Hi")])),
+        ("EMR_POLYTEXTOUTW", poly_text(EMR_POLYTEXTOUTW, &[(7, 9, 2, &hi)])),
+        (
+            "EMR_SMALLTEXTOUT",
+            record(
+                EMR_SMALLTEXTOUT,
+                &[
+                    &[7, 9, 2, ETO_NO_RECT, GM_COMPATIBLE, 0, 0][..],
+                    &packed(&hi),
+                ]
+                .concat(),
+            ),
+        ),
+    ];
+
+    for (desc, text) in records {
+        // Only the advanced mode mirrors text on a y axis pointing up.
+        for (mode, count) in [(GM_COMPATIBLE, 0), (GM_ADVANCED, 1)] {
+            let mut text = text.clone();
+            text[MODE].copy_from_slice(&mode.to_le_bytes());
+            let svg = draw(vec![
+                record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+                record(EMR_SETWINDOWEXTEX, &[100, -100]),
+                record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+                text,
+            ]);
+
+            assert_eq!(texts(&svg).len(), 1, "{desc}, {mode}: {svg}");
+            assert_eq!(
+                attributes(&svg, "transform").len(),
+                count,
+                "{desc}, {mode}: {svg}",
+            );
+        }
     }
 }
 
@@ -448,16 +565,20 @@ fn path_records_depend_on_the_path_bracket() {
     let close = || record(EMR_CLOSEFIGURE, &[]);
     let stroke = || record(EMR_STROKEPATH, &[0, 0, 100, 100]);
 
-    assert_eq!(
-        path_data(vec![begin(), line(), close(), end(), stroke()]),
-        ["M 1 2 L 3 4 Z"],
-        "a figure is closed in the bracket",
-    );
-    assert_eq!(
-        path_data(vec![begin(), line(), end(), close(), stroke()]),
-        ["M 1 2 L 3 4"],
-        "a figure is not closed behind the bracket",
-    );
+    for (desc, records, expected) in [
+        (
+            "a figure is closed in the bracket",
+            vec![begin(), line(), close(), end(), stroke()],
+            "M 1 2 L 3 4 Z",
+        ),
+        (
+            "a figure is not closed behind the bracket",
+            vec![begin(), line(), end(), close(), stroke()],
+            "M 1 2 L 3 4",
+        ),
+    ] {
+        assert_eq!(path_data(records), [expected], "{desc}");
+    }
 
     for (desc, record_type) in [
         ("EMR_FILLPATH", EMR_FILLPATH),
@@ -482,6 +603,41 @@ fn path_records_depend_on_the_path_bracket() {
     ]);
     assert!(!svg.contains("clip-path"), "{svg}");
     assert_eq!(attributes(&svg, "d"), ["M 1 2 L 3 4"], "{svg}");
+
+    let svg = draw(vec![
+        record(EMR_INTERSECTCLIPRECT, &[10, 10, 30, 30]),
+        begin(),
+        line(),
+        record(EMR_SELECTCLIPPATH, &[5]),
+        end(),
+        stroke(),
+    ]);
+    let elements = svg.split("</defs>").last().unwrap();
+    assert_eq!(clip_path(&svg, elements), simple("10 10 20 20"), "{svg}");
+
+    // The bracket stays open for the line that follows.
+    for (desc, early) in [
+        ("EMR_FILLPATH", record(EMR_FILLPATH, &[0, 0, 100, 100])),
+        (
+            "EMR_STROKEANDFILLPATH",
+            record(EMR_STROKEANDFILLPATH, &[0, 0, 100, 100]),
+        ),
+        ("EMR_STROKEPATH", stroke()),
+        ("EMR_SELECTCLIPPATH", record(EMR_SELECTCLIPPATH, &[5])),
+    ] {
+        assert_eq!(
+            path_data(vec![
+                begin(),
+                record(EMR_MOVETOEX, &[1, 2]),
+                early,
+                record(EMR_LINETO, &[3, 4]),
+                end(),
+                stroke(),
+            ]),
+            ["M 1 2 L 3 4"],
+            "{desc} does not end the bracket",
+        );
+    }
 }
 
 /// Wraps an EMF+ record in an EMR_COMMENT record.
@@ -543,6 +699,49 @@ fn emf_records_of_an_emf_plus_only_file_need_to_be_announced() {
             );
         }
     }
+}
+
+#[test]
+fn emf_records_that_are_not_drawn_define_nothing() {
+    const BLACK_BRUSH: i32 = i32::MIN + 4;
+    const NOTSRCCOPY: i32 = 0x0033_0008;
+
+    let bmi = [40, 2, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0];
+    let bits = [0x0001_0203, 0x00FF_0000];
+    // Each of them refers to a filter, a mask or a clip path.
+    let drawings = [
+        ("EMR_BITBLT", bit_blt(NOTSRCCOPY)),
+        (
+            "EMR_FRAMERGN",
+            draw_region(EMR_FRAMERGN, &[BLACK_BRUSH, 2, 3], &[[
+                10, 20, 40, 60,
+            ]]),
+        ),
+        ("EMR_TRANSPARENTBLT", transparent(&bmi, &bits, [0, 0, 2, 1])),
+    ];
+
+    for (desc, drawing) in drawings {
+        let svg = draw(vec![drawing.clone()]);
+        assert!(!attributes(&svg, "id").is_empty(), "{desc}: {svg}");
+
+        let header = emf_plus_comment(0x4001, 0, &[0xDBC0_1002, 0, 96, 96]);
+        let svg = draw(vec![header, drawing]);
+        assert!(attributes(&svg, "id").is_empty(), "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn a_nested_emf_plus_only_file_does_not_hide_the_emf_records() {
+    let rectangle = |x| record(EMR_RECTANGLE, &[x, 0, 90, 90]);
+    let svg = draw(vec![
+        rectangle(10),
+        emf_plus_comment(0x4001, 0, &[0xDBC0_1002, 0, 96, 96]),
+        rectangle(20),
+        emf_plus_comment(0x4002, 0, &[]),
+        rectangle(30),
+    ]);
+
+    assert_eq!(attributes(&svg, "x"), ["10", "20", "30"], "{svg}");
 }
 
 #[test]
@@ -1957,6 +2156,11 @@ fn regions_are_filled_with_a_brush() {
             expected.map(|(_, fill)| fill).into_iter().collect::<Vec<_>>(),
             "{desc}",
         );
+        assert_eq!(
+            svg.matches("<path ").count(),
+            usize::from(expected.is_some()),
+            "{desc}: {svg}",
+        );
     }
 }
 
@@ -1968,7 +2172,8 @@ fn a_region_is_framed_inside_of_its_edges() {
     let frame = |width, height| {
         draw_region(EMR_FRAMERGN, &[BLACK_BRUSH, width, height], &RECTS)
     };
-    // (description, records, expected moves of the copies of the region)
+    // (description, records, expected moves of the copies of the region, and
+    // of the rectangle in them, which has to end up where it covers the page)
     let cases = [
         (
             "Both sizes",
@@ -1978,6 +2183,7 @@ fn a_region_is_framed_inside_of_its_edges() {
                 "translate(-4 0)",
                 "translate(2 3)",
                 "translate(0 -6)",
+                "translate(0 3)",
             ][..],
         ),
         ("Negative sizes", vec![frame(-2, -3)], &[
@@ -1985,11 +2191,20 @@ fn a_region_is_framed_inside_of_its_edges() {
             "translate(-4 0)",
             "translate(2 3)",
             "translate(0 -6)",
+            "translate(0 3)",
+        ]),
+        ("Higher than the page", vec![frame(2, 250)], &[
+            "translate(2 0)",
+            "translate(-4 0)",
+            "translate(2 250)",
+            "translate(0 -500)",
+            "translate(0 250)",
         ]),
         ("Only a width", vec![frame(2, 0)], &[
             "translate(2 0)",
             "translate(-4 0)",
             "translate(2 0)",
+            "translate(0 0)",
             "translate(0 0)",
         ]),
         ("No size", vec![frame(0, 0)], &[]),
@@ -2002,11 +2217,63 @@ fn a_region_is_framed_inside_of_its_edges() {
                 "translate(-8 0)",
                 "translate(4 1)",
                 "translate(0 -2)",
+                "translate(0 1)",
             ],
         ),
         (
             "A transform without an extent",
             vec![set_world([0.0; 6]), frame(2, 2)],
+            &[],
+        ),
+        (
+            "The y axis pointing up",
+            vec![
+                record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+                record(EMR_SETWINDOWEXTEX, &[100, -100]),
+                record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+                frame(2, 3),
+            ],
+            &[
+                "translate(2 0)",
+                "translate(-4 0)",
+                "translate(2 -3)",
+                "translate(0 6)",
+                "translate(0 -3)",
+            ],
+        ),
+        (
+            "A quarter turn",
+            vec![set_world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), frame(2, 3)],
+            &[
+                "translate(0 2)",
+                "translate(0 -4)",
+                "translate(-3 2)",
+                "translate(6 0)",
+                "translate(-3 0)",
+            ],
+        ),
+        (
+            // The longer side of each distance becomes one unit.
+            "An eighth of a turn",
+            vec![set_world([0.5, 0.5, -0.5, 0.5, 0.0, 0.0]), frame(1, 1)],
+            &[
+                "translate(1 1)",
+                "translate(-2 -2)",
+                "translate(0 2)",
+                "translate(2 -2)",
+                "translate(-1 1)",
+            ],
+        ),
+        (
+            // The offset leaves the range of f32 in one direction only.
+            "A transform out of range",
+            vec![
+                record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+                record(EMR_SETWINDOWEXTEX, &[1, 1]),
+                record(EMR_SETVIEWPORTEXTEX, &[1000, 1000]),
+                set_world([1.0, 0.0, 0.0, 1.0, 3e38, 0.0]),
+                frame(3, 3),
+            ],
             &[],
         ),
     ];
@@ -2023,6 +2290,42 @@ fn a_region_is_framed_inside_of_its_edges() {
             "{desc}: {svg}",
         );
     }
+
+    let svg = draw(vec![frame(2, 3)]);
+    let id = |name: &str| {
+        let element = svg.split(&format!("<{name}")).nth(1).unwrap();
+        format!("url(#{})", attributes(element, "id")[0])
+    };
+    let drawing = svg.split("</defs>").nth(1).unwrap();
+
+    // The outline of the region. The mask has a rectangle that shows
+    // everything and one that hides the inside, and the third is drawn.
+    assert_eq!(svg.matches("<path ").count(), 1, "{svg}");
+    assert_eq!(svg.matches("<rect ").count(), 3, "{svg}");
+
+    assert_eq!(attributes(drawing, "clip-path"), [id("clipPath")], "{svg}");
+    // The four copies in the mask are cut out by the region, too.
+    assert_eq!(attributes(&svg, "clip-path"), vec![id("clipPath"); 5]);
+    assert_eq!(attributes(&svg, "maskUnits"), ["userSpaceOnUse"], "{svg}");
+    // The mask and each rectangle reach beyond the page of 100 x 100.
+    for (name, value) in
+        [("x", "-100"), ("y", "-100"), ("width", "300"), ("height", "300")]
+    {
+        assert_eq!(attributes(&svg, name), [value; 4], "{name}: {svg}");
+    }
+    assert_eq!(attributes(drawing, "mask"), [id("mask")], "{svg}");
+    assert_eq!(attributes(drawing, "fill"), ["#000000"], "{svg}");
+    // The region hides what is inside of its border.
+    assert_eq!(attributes(&svg, "fill"), ["#FFFFFF", "#000000", "#000000"]);
+
+    for (desc, brush, rects) in [
+        ("No rectangle", BLACK_BRUSH, &[][..]),
+        ("No brush at the index", 1, &RECTS),
+    ] {
+        let svg = draw(vec![draw_region(EMR_FRAMERGN, &[brush, 2, 3], rects)]);
+
+        assert!(attributes(&svg, "fill").is_empty(), "{desc}: {svg}");
+    }
 }
 
 #[test]
@@ -2033,6 +2336,7 @@ fn a_region_is_inverted_by_its_difference_to_white() {
 
     // The paper to invert, and the inversion.
     assert_eq!(attributes(&svg, "d"), [outline; 2], "{svg}");
+    assert_eq!(svg.matches("<path ").count(), 2, "{svg}");
     assert_eq!(attributes(&svg, "fill"), ["#FFFFFF"; 2], "{svg}");
     assert_eq!(attributes(&svg, "style"), ["mix-blend-mode: difference;"]);
 
@@ -2311,6 +2615,12 @@ fn a_part_of_a_dib_is_cut_out() {
             assert!(svg.contains(r#"width="40""#), "{desc}: {svg}");
             // The image inside keeps the size of the DIB.
             assert!(svg.contains(r#"<image height="3""#), "{desc}: {svg}");
+            // Both of them fill their area.
+            assert_eq!(
+                attributes(&svg, "preserveAspectRatio"),
+                ["none"; 2],
+                "{desc}: {svg}",
+            );
         }
     }
 }
@@ -2469,6 +2779,130 @@ fn a_masked_pattern_between_two_inversions_is_translucent() {
     assert!(fills(&[0, 0xFF], 1, R2_MASKPEN).is_empty());
 }
 
+/// Combines the selected brush with the drawing within 40 x 40 at (10, 10).
+fn pattern_blt(operation: i32) -> Vec<u8> {
+    let mut params = vec![0, 0, 100, 100, 10, 10, 40, 40, operation, 0, 0];
+    params.extend(transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    params.extend([0; 6]);
+    record(EMR_BITBLT, &params)
+}
+
+/// GDI files draw a mask in one color by inverting what is around it twice.
+#[test]
+fn a_mask_between_two_inversions_is_drawn_in_their_color() {
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+    const PATINVERT: i32 = 0x005A_0049;
+    const SRCAND: i32 = 0x0088_00C6;
+    const SRCPAINT: i32 = 0x00EE_0086;
+    const WHITE: i32 = 0x00FF_FFFF;
+
+    // The left one of the two pixels has the first color.
+    let transfer = |operation: i32, colors: [i32; 2]| {
+        let mut params = vec![0, 0, 100, 100, 10, 10, 0, 0, 2, 1];
+        params.extend([80, 48, 128, 4, 0, operation, 40, 40]);
+        params.extend([40, 2, 1, 1 | (1 << 16), 0, 0, 0, 0, 0, 0]);
+        params.extend(colors);
+        params.push(0x40);
+        record(EMR_STRETCHDIBITS, &params)
+    };
+
+    // (description, number of inversions, operation, colors, colors of the
+    // mask, which is white where the bitmap is black)
+    let cases = [
+        ("An inversion", 1, SRCAND, [0, WHITE], Some([WHITE, 0])),
+        ("White comes first", 1, SRCAND, [WHITE, 0], Some([0, WHITE])),
+        ("No inversion", 0, SRCAND, [0, WHITE], None),
+        ("A reverted inversion", 2, SRCAND, [0, WHITE], None),
+        ("Another operation", 1, SRCPAINT, [0, WHITE], None),
+        ("Other colors", 1, SRCAND, [0, 0xFF], None),
+    ];
+
+    for (desc, inversions, operation, colors, expected) in cases {
+        let mut records = vec![record(EMR_SELECTOBJECT, &[GRAY_BRUSH])];
+        records.extend(vec![pattern_blt(PATINVERT); inversions]);
+        records.push(transfer(operation, colors));
+        let svg = draw(records);
+
+        assert_eq!(
+            svg.contains("mix-blend-mode"),
+            expected.is_none(),
+            "{desc}: {svg}",
+        );
+
+        let Some([left, right]) = expected else {
+            assert!(!svg.contains("<mask"), "{desc}: {svg}");
+            continue;
+        };
+        let (mask, drawing) = svg.split_once("</defs>").unwrap();
+        let bitmap = decode_bitmap(attributes(mask, "href")[0]);
+        let end = [left, right, 0x40].map(i32::to_le_bytes).concat();
+
+        assert!(bitmap.ends_with(&end), "{desc}: {svg}");
+        assert_eq!(area(mask), ["10", "10", "40", "40"], "{desc}: {svg}");
+        assert_eq!(
+            attributes(mask, "style"),
+            ["image-rendering: pixelated;"],
+            "{desc}: {svg}",
+        );
+        assert_eq!(area(drawing), ["10", "10", "40", "40"], "{desc}: {svg}");
+        assert_eq!(attributes(drawing, "fill"), ["#808080"], "{desc}: {svg}");
+        assert_eq!(attributes(drawing, "stroke"), ["none"], "{desc}: {svg}");
+        assert_eq!(
+            attributes(drawing, "mask"),
+            [format!("url(#{})", attributes(mask, "id")[0])],
+            "{desc}: {svg}",
+        );
+    }
+}
+
+#[test]
+fn a_block_filled_with_a_pattern_does_not_use_the_mode_of_shapes() {
+    const PATCOPY: i32 = 0x00F0_0021;
+    const R2_COPYPEN: i32 = 13;
+    const R2_MASKPEN: i32 = 9;
+
+    let block = |rop2: i32| {
+        vec![
+            create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, 0, &[0, 0x00FF_FFFF]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_SETROP2, &[rop2]),
+            pattern_blt(PATCOPY),
+        ]
+    };
+    let svg = draw(block(R2_MASKPEN));
+
+    assert!(!svg.contains("<mask"), "{svg}");
+    assert_eq!(svg, draw(block(R2_COPYPEN)));
+
+    // The mode is still in effect for the shapes behind it.
+    let mut records = block(R2_MASKPEN);
+    records.push(record(EMR_RECTANGLE, &[10, 10, 50, 50]));
+    let svg = draw(records);
+    assert_eq!(svg.matches("<mask").count(), 1, "{svg}");
+}
+
+#[test]
+fn an_inversion_that_is_not_drawn_has_no_effect() {
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+    const PATINVERT: i32 = 0x005A_0049;
+    const R2_MASKPEN: i32 = 9;
+
+    let svg = draw(vec![
+        // Only what is behind an EmfPlusGetDC record is drawn.
+        emf_plus_comment(0x4001, 0, &[0xDBC0_1002, 0, 96, 96]),
+        record(EMR_SELECTOBJECT, &[GRAY_BRUSH]),
+        pattern_blt(PATINVERT),
+        emf_plus_comment(0x4004, 0, &[]),
+        pattern_blt(PATINVERT),
+        record(EMR_SETROP2, &[R2_MASKPEN]),
+        create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, 0, &[0, 0x00FF_FFFF]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_RECTANGLE, &[10, 10, 50, 50]),
+    ]);
+
+    assert_eq!(attributes(&svg, "fill")[0], "#808080", "{svg}");
+}
+
 #[test]
 fn a_monochrome_brush_takes_the_colors_of_the_text() {
     const DIB_PAL_INDICES: i32 = 2;
@@ -2588,6 +3022,120 @@ fn transformed_16_bit_points_can_exceed_16_bits() {
         ["0,0 100000,0 100000,200000"],
         "{svg}",
     );
+}
+
+#[test]
+fn only_pixels_of_bgra_have_an_alpha_channel() {
+    const OPAQUE: i32 = 0x00FF_0000;
+    const AC_SRC_ALPHA: i32 = 1 << 24;
+
+    let header = |bits: i32, compression: i32, masks: &[i32]| {
+        let mut bmi =
+            vec![40, 2, 1, 1 | (bits << 16), compression, 0, 0, 0, 0, 0];
+        bmi.extend(masks);
+        bmi
+    };
+
+    // (description, header with the colors, whether alpha is used)
+    let cases = [
+        ("32 bits", header(32, 0, &[]), true),
+        ("BGRA", header(32, 3, &[0x00FF_0000, 0xFF00, 0xFF]), true),
+        ("RGBA", header(32, 3, &[0xFF, 0xFF00, 0x00FF_0000]), false),
+        ("24 bits", header(24, 0, &[]), false),
+    ];
+
+    for (desc, bmi, has_alpha) in cases {
+        let bitmap = |blend_function: i32| {
+            let size = i32::try_from(4 * bmi.len()).unwrap();
+            let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, blend_function];
+            params.extend([0; 10]); // xSrc to UsageSrc
+            params.extend([108, size, 108 + size, 8, 2, 1]);
+            params.extend(&bmi);
+            params.extend([0x4080_0000, 0x4000_0080]);
+            let svg = draw(vec![record(EMR_ALPHABLEND, &params)]);
+
+            decode_bitmap(attributes(&svg, "href")[0])
+        };
+
+        assert_eq!(
+            bitmap(OPAQUE | AC_SRC_ALPHA) != bitmap(OPAQUE),
+            has_alpha,
+            "{desc}",
+        );
+    }
+}
+
+#[test]
+fn transferred_bitmaps_do_not_have_an_alpha_channel() {
+    const PIXELS: [i32; 4] =
+        [0x00FF_0000, 0x40FF_0000, 0x4000_FF00, 0x0000_00FF];
+
+    // V4 and V5 extend the header by 17 and 21 fields: the masks of red,
+    // green, blue and alpha, the color space sRGB and more.
+    let header = |size: i32, fields: usize| {
+        let mut bmi = vec![size, 2, 2, 1 | (32 << 16), 3, 0, 0, 0, 0, 0];
+        bmi.extend([0x00FF_0000, 0xFF00, 0xFF, 0xFF << 24, 0x7352_4742]);
+        bmi.resize(10 + fields, 0);
+
+        if size == 124 {
+            bmi[27] = 4; // Intent
+        }
+
+        bmi
+    };
+    let with_dib = |record_type: u32, params: &[i32], bmi: &[i32]| {
+        record(record_type, &[params, bmi, &PIXELS].concat())
+    };
+
+    for (name, bmi) in [("V4", header(108, 17)), ("V5", header(124, 21))] {
+        let size = i32::try_from(4 * bmi.len()).unwrap();
+        // From the destination to UsageSrc.
+        let mut block = vec![0, 0, 100, 100, 5, 6, 2, 2, SRCCOPY, 0, 0];
+        block.extend(transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        block.extend([0, 0]);
+        let scans = |count: i32| {
+            let mut params = vec![0, 0, 100, 100, 5, 6, 0, 0, 2, 2];
+            params.extend([76, size, 76 + size, 8 * count, 0, 0, count]);
+            with_dib(EMR_SETDIBITSTODEVICE, &params, &bmi)
+        };
+        let mut dibits = vec![0, 0, 100, 100, 5, 6, 0, 0, 2, 2];
+        dibits.extend([80, size, 80 + size, 16, 0, SRCCOPY, 2, 2]);
+
+        for (desc, record) in [
+            (
+                "EMR_BITBLT",
+                with_dib(
+                    EMR_BITBLT,
+                    &[&block[..], &[100, size, 100 + size, 16]].concat(),
+                    &bmi,
+                ),
+            ),
+            (
+                "EMR_STRETCHBLT",
+                with_dib(
+                    EMR_STRETCHBLT,
+                    &[&block[..], &[108, size, 108 + size, 16, 2, 2]].concat(),
+                    &bmi,
+                ),
+            ),
+            ("EMR_STRETCHDIBITS", with_dib(EMR_STRETCHDIBITS, &dibits, &bmi)),
+            ("EMR_SETDIBITSTODEVICE", scans(2)),
+            ("EMR_SETDIBITSTODEVICE of a band", scans(1)),
+            ("EMR_TRANSPARENTBLT", transparent(&bmi, &PIXELS, [0, 0, 2, 2])),
+        ] {
+            let svg = draw(vec![record]);
+            // The one of EMR_TRANSPARENTBLT follows its mask.
+            let bitmap =
+                decode_bitmap(attributes(&svg, "href").last().unwrap());
+
+            // The masks follow 14 bytes of the file header and 40 bytes.
+            assert_eq!(
+                bitmap[54..70],
+                [0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0],
+                "{name}, {desc}: {svg}",
+            );
+        }
+    }
 }
 
 #[test]
@@ -3029,39 +3577,55 @@ fn a_pixel_keeps_its_size() {
 
 const SRCCOPY: i32 = 0x00CC_0020;
 
-/// Transfers a DIB of 4 x 3 to 40 x 30 at (5, 6) with EMR_BITBLT, whose
-/// source is as large as the destination, or a part of the DIB with
-/// EMR_STRETCHBLT.
-fn transfer(operation: i32, part: Option<[i32; 4]>) -> Vec<u8> {
-    let [x, y, cx, cy] = part.unwrap_or([0, 0, 40, 30]);
-    // Scales the 40 x 30 units of EMR_BITBLT to the size of the DIB.
-    let scale = if part.is_some() { 1.0 } else { 0.1 };
-    let header = if part.is_some() { 108 } else { 100 };
-    let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, operation, x, y];
-    params.extend(transform([scale, 0.0, 0.0, scale, 0.0, 0.0]));
-    params.extend([0, 0, header, 40, header + 40, 48]);
-
-    if part.is_some() {
-        params.extend([cx, cy]);
-    }
-
+/// Transfers a DIB of 4 x 3 to 40 x 30 at (5, 6).
+fn bit_blt(operation: i32) -> Vec<u8> {
+    let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, operation, 0, 0];
+    // The source is as large as the destination, so its 40 x 30 units are
+    // scaled to the size of the DIB.
+    params.extend(transform([0.1, 0.0, 0.0, 0.1, 0.0, 0.0]));
+    params.extend([0, 0, 100, 40, 140, 48]);
     params.extend(dib_of_4_by_3(3));
-    record(if part.is_some() { EMR_STRETCHBLT } else { EMR_BITBLT }, &params)
+    record(EMR_BITBLT, &params)
+}
+
+/// Transfers the part (x, y, width, height) of a DIB of 4 x 3 to 40 x 30 at
+/// (5, 6).
+fn stretch_blt(operation: i32, [x, y, cx, cy]: [i32; 4]) -> Vec<u8> {
+    let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, operation, x, y];
+    params.extend(transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    params.extend([0, 0, 108, 40, 148, 48, cx, cy]);
+    params.extend(dib_of_4_by_3(3));
+    record(EMR_STRETCHBLT, &params)
 }
 
 #[test]
 fn a_block_transfer_draws_its_source() {
     // (description, record, viewBox of the part)
     let cases = [
-        ("EMR_BITBLT", transfer(SRCCOPY, None), None),
-        ("EMR_STRETCHBLT", transfer(SRCCOPY, Some([0, 0, 4, 3])), None),
+        ("EMR_BITBLT", bit_blt(SRCCOPY), None),
+        ("EMR_STRETCHBLT", stretch_blt(SRCCOPY, [0, 0, 4, 3]), None),
         (
             "A part, whose rows count from the top",
-            transfer(SRCCOPY, Some([1, 0, 2, 1])),
+            stretch_blt(SRCCOPY, [1, 0, 2, 1]),
             Some("1 0 2 1"),
         ),
+        (
+            "A part of the second row",
+            stretch_blt(SRCCOPY, [1, 1, 2, 1]),
+            Some("1 1 2 1"),
+        ),
         // CAPTUREBLT and NOMIRRORBITMAP
-        ("With flags", transfer(SRCCOPY | (0xC0 << 24), None), None),
+        ("With flags", bit_blt(SRCCOPY | (0xC0 << 24)), None),
+        (
+            "EMR_STRETCHBLT with flags",
+            stretch_blt(SRCCOPY | (0xC0 << 24), [0, 0, 4, 3]),
+            None,
+        ),
+        (
+            "EMR_STRETCHDIBITS with flags",
+            stretch_with(SRCCOPY | (0xC0 << 24), [0, 0, 4, 3], 3),
+            None,
+        ),
     ];
 
     for (desc, block, expected) in cases {
@@ -3074,18 +3638,130 @@ fn a_block_transfer_draws_its_source() {
             "{desc}: {svg}",
         );
         assert!(svg.contains(r#"width="40" x="5" y="6""#), "{desc}: {svg}");
+
+        if expected.is_none() {
+            assert_eq!(area(&svg), ["5", "6", "40", "30"], "{desc}: {svg}");
+        }
     }
 
-    let svg = draw(vec![transfer(SRCCOPY, Some([4, 0, -4, 3]))]);
+    let svg = draw(vec![stretch_blt(SRCCOPY, [4, 0, -4, 3])]);
     assert_eq!(
         attributes(&svg, "transform"),
         ["matrix(-1 0 0 1 45 6)"],
         "{svg}",
     );
+
+    // The source of EMR_BITBLT has the size of the destination.
+    let mut params = vec![0, 0, 100, 100, 5, 6, 2, 1, SRCCOPY, 1, 1];
+    params.extend(transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    params.extend([0, 0, 100, 40, 140, 48]);
+    params.extend(dib_of_4_by_3(3));
+    let svg = draw(vec![record(EMR_BITBLT, &params)]);
+    assert_eq!(attributes(&svg, "viewBox")[1..], ["1 1 2 1"], "{svg}");
+}
+
+#[test]
+fn bitmaps_can_refer_to_the_palette_without_a_color_table() {
+    const DIB_PAL_INDICES: i32 = 2;
+    // A 2 x 1 DIB with 1 bit per pixel.
+    const DIB: [i32; 11] = [40, 2, 1, 1 | (1 << 16), 0, 0, 0, 0, 0, 0, 0x40];
+
+    let bounds = [0, 0, 100, 100];
+    let same = transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    for (desc, record_type, fields) in [
+        (
+            "EMR_BITBLT",
+            EMR_BITBLT,
+            [&[5, 6, 2, 1, SRCCOPY, 0, 0][..], &same, &[
+                0,
+                DIB_PAL_INDICES,
+                100,
+                40,
+                140,
+                4,
+            ]]
+            .concat(),
+        ),
+        (
+            "EMR_STRETCHBLT",
+            EMR_STRETCHBLT,
+            [&[5, 6, 2, 1, SRCCOPY, 0, 0][..], &same, &[
+                0,
+                DIB_PAL_INDICES,
+                108,
+                40,
+                148,
+                4,
+                2,
+                1,
+            ]]
+            .concat(),
+        ),
+        ("EMR_STRETCHDIBITS", EMR_STRETCHDIBITS, vec![
+            5,
+            6,
+            0,
+            0,
+            2,
+            1,
+            80,
+            40,
+            120,
+            4,
+            DIB_PAL_INDICES,
+            SRCCOPY,
+            2,
+            1,
+        ]),
+        ("EMR_SETDIBITSTODEVICE", EMR_SETDIBITSTODEVICE, vec![
+            5,
+            6,
+            0,
+            0,
+            2,
+            1,
+            76,
+            40,
+            116,
+            4,
+            DIB_PAL_INDICES,
+            0,
+            1,
+        ]),
+        (
+            "EMR_TRANSPARENTBLT",
+            EMR_TRANSPARENTBLT,
+            [&[5, 6, 2, 1, 0, 0, 0][..], &same, &[
+                0,
+                DIB_PAL_INDICES,
+                108,
+                40,
+                148,
+                4,
+                2,
+                1,
+            ]]
+            .concat(),
+        ),
+    ] {
+        let params = [&bounds[..], &fields, &DIB].concat();
+        let svg = draw(vec![record(record_type, &params)]);
+
+        assert_eq!(svg.matches("<image").count(), 1, "{desc}: {svg}");
+    }
 }
 
 #[test]
 fn raster_operations_blend_the_source_with_the_drawing() {
+    const INVERSION: &str = concat!(
+        "<feComponentTransfer>",
+        r#"<feFuncR tableValues="1 0" type="table"></feFuncR>"#,
+        r#"<feFuncG tableValues="1 0" type="table"></feFuncG>"#,
+        r#"<feFuncB tableValues="1 0" type="table"></feFuncB>"#,
+        "</feComponentTransfer>",
+    );
+
     // (operation, blend mode, whether the source is inverted)
     let cases = [
         (SRCCOPY, None, false),
@@ -3098,7 +3774,7 @@ fn raster_operations_blend_the_source_with_the_drawing() {
 
     let blocks = |operation: i32| {
         [
-            ("EMR_BITBLT", transfer(operation, None)),
+            ("EMR_BITBLT", bit_blt(operation)),
             ("EMR_STRETCHDIBITS", stretch_with(operation, [0, 0, 4, 3], 3)),
         ]
     };
@@ -3123,8 +3799,11 @@ fn raster_operations_blend_the_source_with_the_drawing() {
                 "{desc}",
             );
             assert_eq!(
-                attributes(&svg, "filter").len(),
-                usize::from(is_inverted),
+                attributes(&svg, "filter"),
+                svg.split("<filter")
+                    .skip(1)
+                    .map(|rest| format!("url(#{})", attributes(rest, "id")[0]))
+                    .collect::<Vec<_>>(),
                 "{desc}",
             );
             assert_eq!(
@@ -3132,6 +3811,13 @@ fn raster_operations_blend_the_source_with_the_drawing() {
                 vec!["sRGB"; usize::from(is_inverted)],
                 "{desc}",
             );
+            // One for each of red, green and blue.
+            assert_eq!(
+                attributes(&svg, "tableValues"),
+                vec!["1 0"; if is_inverted { 3 } else { 0 }],
+                "{desc}",
+            );
+            assert_eq!(svg.contains(INVERSION), is_inverted, "{desc}");
         }
     }
 
@@ -3192,7 +3878,7 @@ fn a_blended_part_of_a_dib_counts_its_rows_from_the_bottom() {
     let cases = [
         ("Bottom up", stretch_with(SRCAND, [1, 0, 2, 1], 3), "1 2 2 1"),
         ("Top down", stretch_with(SRCAND, [1, 0, 2, 1], -3), "1 0 2 1"),
-        ("EMR_STRETCHBLT", transfer(SRCAND, Some([1, 0, 2, 1])), "1 0 2 1"),
+        ("EMR_STRETCHBLT", stretch_blt(SRCAND, [1, 0, 2, 1]), "1 0 2 1"),
     ];
 
     for (desc, block, expected) in cases {
@@ -3214,10 +3900,19 @@ fn a_blended_part_of_a_dib_counts_its_rows_from_the_bottom() {
 fn a_block_transfer_does_not_need_a_source() {
     const PATCOPY: i32 = 0x00F0_0021;
     const BLACKNESS: i32 = 0x0000_0042;
+    const WHITENESS: i32 = 0x00FF_0062;
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+
+    let svg = draw(vec![
+        record(EMR_SELECTOBJECT, &[GRAY_BRUSH]),
+        stretch_with(PATCOPY, [0, 0, 4, 3], 3),
+    ]);
+    assert_eq!(attributes(&svg, "fill"), ["#808080"], "{svg}");
 
     for (operation, expected) in [
         (PATCOPY, Some("#FFFFFF")),
         (BLACKNESS, Some("#000000")),
+        (WHITENESS, Some("#FFFFFF")),
         (SRCCOPY, None),
     ] {
         let block = |length: usize| {
@@ -3243,6 +3938,196 @@ fn a_block_transfer_does_not_need_a_source() {
             );
             assert!(!svg.contains("<image"), "{svg}");
         }
+    }
+}
+
+#[test]
+fn a_scaled_source_is_not_cut_short() {
+    // One pixel of the DIB for 41 units. The product is slightly less than
+    // one in the precision of the transform.
+    let scale = 1.0 / 41.0;
+
+    // (horizontal scale, vertical scale, offset, expected viewBox of the
+    // part)
+    let cases = [
+        (scale, scale, [0.0, 0.0], Some("0 0 1 1")),
+        (scale, scale, [2.0, 1.0], Some("2 1 1 1")),
+        // Halves are rounded up, also negative ones.
+        (1.0, 1.0, [-0.5, -1.5], Some("0 -1 41 41")),
+        (1.0, 1.0, [-0.75, -1.75], Some("-1 -2 41 41")),
+        // Nothing is left of less than half a pixel.
+        (0.01, scale, [0.0, 0.0], None),
+        (scale, 0.01, [0.0, 0.0], None),
+    ];
+
+    for (m11, m22, [dx, dy], view_box) in cases {
+        let mut params = vec![0, 0, 100, 100, 5, 6, 41, 41, SRCCOPY, 0, 0];
+        params.extend(transform([m11, 0.0, 0.0, m22, dx, dy]));
+        params.extend([0, 0, 100, 40, 140, 48]);
+        params.extend(dib_of_4_by_3(3));
+        let svg = draw(vec![record(EMR_BITBLT, &params)]);
+        let desc = format!("{m11} x {m22} at {dx}, {dy}: {svg}");
+
+        assert_eq!(
+            attributes(&svg, "viewBox").get(1).copied(),
+            view_box,
+            "{desc}",
+        );
+        assert_eq!(svg.contains("<image"), view_box.is_some(), "{desc}");
+    }
+}
+
+#[test]
+fn the_transform_of_a_source_can_mirror_it() {
+    const BMI: [i32; 10] = [40, 2, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0];
+
+    // Draws a part of a DIB of 4 x 3.
+    let stretch = |destination: [i32; 4], xform, source: [i32; 4]| {
+        let [x, y, cx, cy] = source;
+        let mut params = vec![0, 0, 100, 100];
+        params.extend(destination);
+        params.extend([SRCCOPY, x, y]);
+        params.extend(transform(xform));
+        params.extend([0, 0, 108, 40, 148, 48, cx, cy]);
+        params.extend(dib_of_4_by_3(3));
+        record(EMR_STRETCHBLT, &params)
+    };
+    let over = |xform, source| stretch([5, 6, 40, 30], xform, source);
+    let mirrored_x = [-1.0, 0.0, 0.0, 1.0, 4.0, 0.0];
+    let mirrored_y = [1.0, 0.0, 0.0, -1.0, 0.0, 3.0];
+    let y_up = |transfer| {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[100, -100]),
+            record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+            record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+            transfer,
+        ]
+    };
+
+    // (description, records, viewBox of the part, transform)
+    let cases = [
+        (
+            "Along x",
+            vec![over(mirrored_x, [0, 0, 4, 3])],
+            None,
+            Some("matrix(-1 0 0 1 45 6)"),
+        ),
+        (
+            "Along y",
+            vec![over(mirrored_y, [0, 0, 4, 3])],
+            None,
+            Some("matrix(1 0 0 -1 5 36)"),
+        ),
+        (
+            "A part",
+            vec![over(mirrored_x, [0, 0, 2, 1])],
+            Some("2 0 2 1"),
+            Some("matrix(-1 0 0 1 45 6)"),
+        ),
+        (
+            "Ignored, as it shears along y",
+            vec![over([-1.0, 1.0, 0.0, -1.0, 9.0, 9.0], [1, 0, 2, 1])],
+            Some("1 0 2 1"),
+            None,
+        ),
+        (
+            "Ignored, as it shears along x",
+            vec![over([-1.0, 0.0, 1.0, -1.0, 9.0, 9.0], [1, 0, 2, 1])],
+            Some("1 0 2 1"),
+            None,
+        ),
+        (
+            "Mirrored back by the largest width",
+            vec![over([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [0, 0, i32::MIN, 3])],
+            Some("0 0 2147483647 3"),
+            None,
+        ),
+        (
+            "Mirrored back by the largest height",
+            vec![over([1.0, 0.0, 0.0, -1.0, 0.0, 0.0], [0, 0, 4, i32::MIN])],
+            Some("0 0 4 2147483647"),
+            None,
+        ),
+        (
+            "Mirrored back by the size",
+            vec![over(mirrored_y, [0, 3, 4, -3])],
+            None,
+            None,
+        ),
+        (
+            "Mirrored back by the y axis of the destination",
+            y_up(stretch([5, 64, 40, 30], mirrored_y, [0, 0, 4, 3])),
+            None,
+            None,
+        ),
+        (
+            "All y axes pointing up",
+            y_up(stretch([5, 94, 40, -30], [1.0, 0.0, 0.0, -1.0, 0.0, 0.0], [
+                0, 0, 4, -3,
+            ])),
+            None,
+            None,
+        ),
+        (
+            "EMR_TRANSPARENTBLT",
+            vec![transparent_over(
+                0x0003_0201,
+                [40, 30],
+                &BMI,
+                &[0x0001_0203, 0],
+                [-2, -1, 2, 1],
+                -1.0,
+            )],
+            Some("0 0 2 1"),
+            Some("matrix(-1 0 0 -1 45 36)"),
+        ),
+    ];
+
+    for (desc, records, view_box, transform) in cases {
+        let svg = draw(records);
+
+        assert_eq!(
+            attributes(&svg, "viewBox").get(1).copied(),
+            view_box,
+            "{desc}: {svg}",
+        );
+        assert_eq!(
+            attributes(&svg, "transform"),
+            transform.into_iter().collect::<Vec<_>>(),
+            "{desc}: {svg}",
+        );
+
+        if transform.is_none() && view_box.is_none() {
+            assert_eq!(area(&svg), ["5", "6", "40", "30"], "{desc}: {svg}");
+        }
+    }
+}
+
+#[test]
+fn a_source_at_the_end_of_the_coordinates_is_not_drawn() {
+    const BMI: [i32; 10] = [40, 2, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0];
+    const MAX: i32 = i32::MAX;
+    const MIN: i32 = i32::MIN;
+
+    let stretch = |source| stretch_blt(SRCCOPY, source);
+    let scans = |source| copy_scans(source, 3, (0, 3));
+
+    // Nothing of these sources lies in the bitmap.
+    for (desc, transfer) in [
+        ("EMR_STRETCHBLT, x", stretch([MAX, 0, 4, 3])),
+        ("EMR_STRETCHBLT, y", stretch([0, MAX, 4, 3])),
+        ("EMR_STRETCHBLT, mirrored", stretch([MIN, 0, -4, 3])),
+        ("EMR_STRETCHDIBITS, x", stretch_part([MAX, 0, 4, 3], 3)),
+        ("EMR_STRETCHDIBITS, y", stretch_part([0, MIN, 4, 3], 3)),
+        ("EMR_TRANSPARENTBLT", transparent(&BMI, &[0, 0], [MAX, 0, 2, 1])),
+        ("EMR_SETDIBITSTODEVICE, x", scans([MAX, 0, 4, 3])),
+        ("EMR_SETDIBITSTODEVICE, y", scans([0, MAX, 4, 3])),
+        ("EMR_SETDIBITSTODEVICE, from the bottom", scans([0, MIN, 4, 3])),
+    ] {
+        let svg = draw(vec![transfer]);
+
+        assert!(!svg.contains("<image"), "{desc}: {svg}");
     }
 }
 
@@ -3288,6 +4173,13 @@ fn scan_lines_keep_their_place_in_the_bitmap() {
     let cases = [
         ("A part", copy_scans([1, 0, 2, 1], 3, (0, 3)), "1 2 2 1", None),
         (
+            "A part of the highest row",
+            copy_scans([1, 2, 2, 1], 3, (0, 3)),
+            "1 0 2 1",
+            None,
+        ),
+        ("One pixel", copy_scans([1, 0, 1, 1], 3, (0, 3)), "1 2 1 1", None),
+        (
             "The lowest row",
             copy_scans([0, 0, 4, 3], 3, (0, 1)),
             "0 0 4 3",
@@ -3303,13 +4195,32 @@ fn scan_lines_keep_their_place_in_the_bitmap() {
             "Top down",
             copy_scans([0, 0, 4, 3], -3, (1, 2)),
             "0 0 4 3",
-            Some(["1", "2"]),
+            Some(["0", "2"]),
+        ),
+        (
+            "The lowest row, top down",
+            copy_scans([0, 0, 4, 3], -3, (0, 1)),
+            "0 0 4 3",
+            Some(["2", "1"]),
+        ),
+        (
+            "A part, top down",
+            copy_scans([1, 0, 2, 1], -3, (0, 3)),
+            "1 2 2 1",
+            None,
         ),
         (
             "Too many",
+            copy_scans([0, 0, 4, 3], 3, (2, 3)),
+            "0 0 4 3",
+            Some(["0", "1"]),
+        ),
+        (
+            // The first rows lie above the bitmap.
+            "Too many, top down",
             copy_scans([0, 0, 4, 3], -3, (2, 3)),
             "0 0 4 3",
-            Some(["2", "1"]),
+            Some(["-2", "3"]),
         ),
     ];
 
@@ -3331,19 +4242,133 @@ fn scan_lines_keep_their_place_in_the_bitmap() {
     for (desc, scans) in [
         ("No scan lines", copy_scans([0, 0, 4, 3], 3, (0, 0))),
         ("Past the bitmap", copy_scans([0, 0, 4, 3], 3, (3, 1))),
+        ("Far past the bitmap", copy_scans([0, 0, 4, 3], 3, (4, 1))),
+        ("Past any bitmap", copy_scans([0, 0, 4, 3], 3, (-1, 1))),
         ("No area", copy_scans([0, 0, 0, 3], 3, (0, 3))),
+        ("Negative width", copy_scans([0, 0, -4, 3], 3, (0, 3))),
+        ("Negative height", copy_scans([0, 0, 4, -3], 3, (0, 3))),
     ] {
         assert!(!draw(vec![scans]).contains("<image"), "{desc}");
+    }
+}
+
+#[test]
+fn a_run_length_encoded_bitmap_is_not_split_into_scan_lines() {
+    // Three rows of four equal pixels, and the end of the bitmap.
+    const PIXELS: [i32; 4] = [0x0000_0004, 0x0000_0104, 0x0000_0004, 0x0100];
+
+    // (StartScan, cScans, whether the bitmap is drawn)
+    let cases =
+        [(0, 3, true), (1, 3, true), (1, 1, true), (3, 1, true), (0, 0, false)];
+
+    for (first, count, is_drawn) in cases {
+        let mut params = vec![0, 0, 100, 100, 5, 6, 0, 0, 4, 3];
+        params.extend([76, 48, 124, 16, 0, first, count]);
+        params.extend([40, 4, 3, 1 | (8 << 16), 1, 16, 0, 0, 2, 0]);
+        params.extend([0x00FF_0000, 0x0000_00FF]);
+        params.extend(PIXELS);
+        let svg = draw(vec![record(EMR_SETDIBITSTODEVICE, &params)]);
+        let desc = format!("{count} from {first}: {svg}");
+
+        assert_eq!(svg.contains("<image"), is_drawn, "{desc}");
+
+        if is_drawn {
+            let bitmap = decode_bitmap(attributes(&svg, "href")[0]);
+
+            assert_eq!(area(&svg), ["5", "6", "4", "3"], "{desc}");
+            assert_eq!(attributes(&svg, "viewBox").len(), 1, "{desc}");
+            assert_eq!(bitmap[22..26], 3_i32.to_le_bytes(), "{desc}");
+        }
+    }
+}
+
+#[test]
+fn a_band_of_scan_lines_is_a_bitmap_of_its_own() {
+    // V4 and V5 extend the header by 17 and 21 fields. The first of them are
+    // the masks, and the fifth is the color space sRGB.
+    let extended = |size: i32, height: i32, fields: usize| {
+        let mut header = vec![size, 4, height, 1 | (32 << 16)];
+        header.resize(10, 0);
+        header.extend([0x00FF_0000, 0xFF00, 0xFF, 0, 0x7352_4742]);
+        header.resize(10 + fields, 0);
+
+        if size == 124 {
+            header[27] = 4; // Intent
+        }
+
+        header
+    };
+    let info = |height: i32| dib_of_4_by_3(height)[..10].to_vec();
+
+    // (description, header, offset of the height in the BMP file, its bytes)
+    let cases = [
+        ("Bottom up", info(3), 22, 2_i32.to_le_bytes().to_vec()),
+        ("Top down", info(-3), 22, (-2_i32).to_le_bytes().to_vec()),
+        ("V4", extended(108, 3, 17), 22, 2_i32.to_le_bytes().to_vec()),
+        ("V4, top down", extended(108, -3, 17), 22, {
+            (-2_i32).to_le_bytes().to_vec()
+        }),
+        ("V5", extended(124, 3, 21), 22, 2_i32.to_le_bytes().to_vec()),
+        ("Core", vec![12, 4 | (3 << 16), 1 | (24 << 16)], 20, {
+            2_u16.to_le_bytes().to_vec()
+        }),
+    ];
+
+    for (desc, header, offset, expected) in cases {
+        let size = i32::try_from(4 * header.len()).unwrap();
+        let mut params = vec![0, 0, 100, 100, 5, 6, 0, 0, 4, 3];
+        params.extend([76, size, 76 + size, 32, 0, 0, 2]);
+        params.extend(header);
+        params.extend([0x0080_0000; 8]);
+        let svg = draw(vec![record(EMR_SETDIBITSTODEVICE, &params)]);
+        let bitmap = decode_bitmap(attributes(&svg, "href")[0]);
+
+        assert_eq!(
+            bitmap[offset..][..expected.len()],
+            expected,
+            "{desc}: {svg}",
+        );
+    }
+
+    // More scan lines than the DIB is high are no band: the whole DIB is
+    // drawn, without the additional line.
+    for height in [3, -3] {
+        let mut params = vec![0, 0, 100, 100, 5, 6, 0, 0, 4, 3];
+        params.extend([76, 40, 116, 64, 0, 0, 4]);
+        params.extend(info(height));
+        params.extend([0x0080_0000; 16]);
+        let svg = draw(vec![record(EMR_SETDIBITSTODEVICE, &params)]);
+        let bitmap = decode_bitmap(attributes(&svg, "href")[0]);
+
+        assert_eq!(bitmap[22..26], height.to_le_bytes(), "{height}: {svg}");
+        assert_eq!(attributes(&svg, "viewBox").len(), 1, "{height}: {svg}");
+        assert_eq!(area(&svg), ["5", "6", "4", "3"], "{height}: {svg}");
     }
 }
 
 /// Draws a DIB, given by its header with the colors and its pixels, without
 /// the pixels in the color 0x00030201.
 fn transparent(bmi: &[i32], bits: &[i32], source: [i32; 4]) -> Vec<u8> {
+    transparent_over(0x0003_0201, [40, 30], bmi, bits, source, 1.0)
+}
+
+/// Draws a DIB like `transparent`, but without the pixels in `color`, over
+/// an area of `destination` at (5, 6).
+/// The coordinates of `source` are scaled by `scale`.
+fn transparent_over(
+    color: i32,
+    destination: [i32; 2],
+    bmi: &[i32],
+    bits: &[i32],
+    source: [i32; 4],
+    scale: f32,
+) -> Vec<u8> {
     let size = |v: &[i32]| i32::try_from(v.len() * 4).unwrap();
     let [x, y, cx, cy] = source;
-    let mut params = vec![0, 0, 100, 100, 5, 6, 40, 30, 0x0003_0201, x, y];
-    params.extend(transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    let mut params = vec![0, 0, 100, 100, 5, 6];
+    params.extend(destination);
+    params.extend([color, x, y]);
+    params.extend(transform([scale, 0.0, 0.0, scale, 0.0, 0.0]));
     params.extend([0, 0, 108, size(bmi), 108 + size(bmi), size(bits), cx, cy]);
     params.extend(bmi);
     params.extend(bits);
@@ -3374,6 +4399,186 @@ fn decode_bitmap(url: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_transparent_bitmap_is_placed_by_its_two_rectangles() {
+    const BMI: [i32; 10] = [40, 2, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0];
+    const BITS: [i32; 2] = [0x0001_0203, 0x00FF_0000];
+
+    // (description, size of the destination, source, its scale, expected
+    // viewBox of the part)
+    let cases = [
+        // A negative size does not mirror the bitmap.
+        ("Negative width", [-40, 30], [0, 0, 2, 1], 1.0, None),
+        ("Negative height", [40, -30], [0, 0, 2, 1], 1.0, None),
+        ("Negative width of the source", [40, 30], [2, 0, -2, 1], 1.0, None),
+        ("Negative height of the source", [40, 30], [0, 1, 2, -1], 1.0, None),
+        ("Negative in both", [-40, 30], [2, 0, -2, 1], 1.0, None),
+        ("Scaled", [40, 30], [2, 0, 2, 2], 0.5, Some("1 0 1 1")),
+        ("Scaled to nothing", [40, 30], [0, 0, 2, 1], 0.2, None),
+        ("The whole bitmap", [40, 30], [0; 4], 1.0, Some("0 0 2 1")),
+        ("No width", [0, 30], [0, 0, 2, 1], 1.0, None),
+        ("No height", [40, 0], [0, 0, 2, 1], 1.0, None),
+    ];
+
+    for (desc, size, source, scale, view_box) in cases {
+        let svg = draw(vec![transparent_over(
+            0x0003_0201,
+            size,
+            &BMI,
+            &BITS,
+            source,
+            scale,
+        )]);
+
+        assert_eq!(
+            attributes(&svg, "viewBox").get(1).copied(),
+            view_box,
+            "{desc}: {svg}",
+        );
+        assert!(attributes(&svg, "transform").is_empty(), "{desc}: {svg}");
+
+        if view_box.is_some() {
+            // One of the image and one of the element around it, which both
+            // fill their area.
+            assert_eq!(
+                attributes(&svg, "preserveAspectRatio"),
+                ["none"; 2],
+                "{desc}: {svg}",
+            );
+        }
+    }
+
+    // The transform still can.
+    let svg = draw(vec![
+        record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+        record(EMR_SETWINDOWEXTEX, &[100, -100]),
+        record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+        record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+        transparent(&BMI, &BITS, [0, 0, 2, 1]),
+    ]);
+    assert_eq!(attributes(&svg, "transform"), ["matrix(1 0 0 -1 5 94)"]);
+}
+
+#[test]
+fn the_mask_of_a_transparent_color_has_the_rows_of_the_bitmap() {
+    const COLOR: i32 = 0x0003_0201;
+    // Red 0xFF, green 0x84 and blue 0x42.
+    const BRIGHT: i32 = 0x0042_84FF;
+    // The pixels in the transparent color are the left one of the first row
+    // and the right one of the second row.
+    const ROWS: [i32; 4] = [0x0001_0203, 0, 0, 0x0001_0203];
+
+    let header = |height: i32, bits: i32, compression: i32| {
+        vec![40, 2, height, 1 | (bits << 16), compression, 0, 0, 0, 0, 0]
+    };
+    let mut table = header(1, 4, 0);
+    table.extend([0x0001_0203, 0x00FF_0000]);
+    table.resize(10 + 16, 0);
+    let mut masks = header(1, 16, 3);
+    masks.extend([0xF800, 0x07E0, 0x001F]);
+
+    let with_masks = |masks: [i32; 3]| {
+        let mut bmi = header(1, 32, 3);
+        bmi.extend(masks);
+        bmi
+    };
+    let mut wide = header(1, 32, 0);
+    wide[1] = 9;
+    let mut wide_row = vec![0x0001_0203; 8];
+    wide_row.push(0);
+    let mut two_words = header(1, 24, 0);
+    two_words[1] = 33;
+    let two_words_row =
+        packed(&[&[3, 2, 1].repeat(32)[..], &[255, 0, 0]].concat());
+
+    // (description, transparent color, header with the colors, pixels,
+    // height of the mask, its rows)
+    let cases = [
+        // In the two bitmaps of 16 bits, the right pixel differs by the
+        // lowest bit of blue.
+        (
+            "5 bits per channel",
+            BRIGHT,
+            header(1, 16, 0),
+            vec![0x7E09_7E08],
+            1,
+            &[0x40, 0, 0, 0][..],
+        ),
+        (
+            "6 bits of green",
+            BRIGHT,
+            masks,
+            vec![0xFC29_FC28_u32.cast_signed()],
+            1,
+            &[0x40, 0, 0, 0],
+        ),
+        // White has all bits of a channel, no matter how many there are.
+        (
+            "10 bits per channel",
+            0x00FF_FFFF,
+            with_masks([0x3FF0_0000, 0x000F_FC00, 0x03FF]),
+            vec![0x3FFF_FFFF, 0],
+            1,
+            &[0x40, 0, 0, 0],
+        ),
+        (
+            "No bits of blue",
+            0x0003_0202,
+            with_masks([0xFF, 0xFF00, 0]),
+            vec![0x0202, 0],
+            1,
+            &[0x40, 0, 0, 0],
+        ),
+        // The pixels differ only in red.
+        (
+            "Red in the highest byte",
+            COLOR,
+            with_masks([0xFF00_0000_u32.cast_signed(), 0x00FF_0000, 0xFF00]),
+            vec![0x0102_0300, 0x7F02_0300],
+            1,
+            &[0x40, 0, 0, 0],
+        ),
+        // Only the last pixel has another color.
+        ("9 pixels", COLOR, wide, wide_row, 1, &[0, 0x80, 0, 0]),
+        ("33 pixels of 24 bits", COLOR, two_words, two_words_row, 1, &[
+            0, 0, 0, 0, 0x80, 0, 0, 0,
+        ]),
+        // The mask has the same pixels, but other colors.
+        ("4 bits", COLOR, table, vec![0x01], 1, &[0x01, 0, 0, 0]),
+        (
+            "Core with 24 bits",
+            COLOR,
+            vec![12, 2 | (1 << 16), 1 | (24 << 16)],
+            vec![0x0001_0203, 0xFF00],
+            1,
+            &[0x40, 0, 0, 0],
+        ),
+        ("Two rows", COLOR, header(2, 32, 0), ROWS.to_vec(), 2, &[
+            0x40, 0, 0, 0, 0x80, 0, 0, 0,
+        ]),
+        ("Top down", COLOR, header(-2, 32, 0), ROWS.to_vec(), -2, &[
+            0x40, 0, 0, 0, 0x80, 0, 0, 0,
+        ]),
+    ];
+
+    for (desc, color, bmi, bits, height, rows) in cases {
+        let source = [0, 0, 2, i32::abs(height)];
+        let svg = draw(vec![transparent_over(
+            color,
+            [40, 30],
+            &bmi,
+            &bits,
+            source,
+            1.0,
+        )]);
+        let mask = svg.split("<mask").nth(1).expect("no mask");
+        let mask = decode_bitmap(attributes(mask, "href")[0]);
+
+        assert_eq!(mask[22..26], i32::to_le_bytes(height), "{desc}: {svg}");
+        assert!(mask.ends_with(rows), "{desc}: {svg}");
+    }
+}
+
+#[test]
 fn the_transparent_color_of_a_bitmap_is_masked() {
     // The color is red 1, green 2 and blue 3. Every DIB is 2 x 1, and the
     // left pixel has the color.
@@ -3382,6 +4587,19 @@ fn the_transparent_color_of_a_bitmap_is_masked() {
     };
     let with = |mut header: Vec<i32>, colors: &[i32]| {
         header.extend(colors);
+        header
+    };
+    // V4 and V5 extend the header by 17 and 21 fields: the masks, the color
+    // space sRGB and more.
+    let extended = |size: i32, fields: usize| {
+        let mut header = vec![size, 2, 1, 1 | (32 << 16), 3, 0, 0, 0, 0, 0];
+        header.extend([0xFF, 0xFF00, 0x00FF_0000, 0, 0x7352_4742]);
+        header.resize(10 + fields, 0);
+
+        if size == 124 {
+            header[27] = 4; // Intent
+        }
+
         header
     };
     let mut table = vec![0x0001_0203, 0x00FF_0000];
@@ -3412,6 +4630,32 @@ fn the_transparent_color_of_a_bitmap_is_masked() {
         ("32 bits", header(32, 0), vec![0x7F01_0203, 0x00FF_0000], vec![
             0x40, 0, 0, 0,
         ]),
+        // Red is the lowest byte.
+        ("V4 with masks", extended(108, 17), vec![0x0003_0201, 0xFF], vec![
+            0x40, 0, 0, 0,
+        ]),
+        ("V5 with masks", extended(124, 21), vec![0x0003_0201, 0xFF], vec![
+            0x40, 0, 0, 0,
+        ]),
+        (
+            "V4, different only in red",
+            extended(108, 17),
+            vec![0x0003_0201, 0x0003_02FF],
+            vec![0x40, 0, 0, 0],
+        ),
+        (
+            "V5, different only in red",
+            extended(124, 21),
+            vec![0x0003_0201, 0x0003_02FF],
+            vec![0x40, 0, 0, 0],
+        ),
+        (
+            // The colors take three bytes each, blue first.
+            "Core",
+            vec![12, 2 | (1 << 16), 1 | (1 << 16), 0x0001_0203, 0xFF00],
+            vec![0x40],
+            vec![0, 0, 0, 255, 255, 255, 0x40, 0, 0, 0],
+        ),
     ];
 
     for (desc, bmi, bits, expected) in cases {
@@ -3439,8 +4683,34 @@ fn the_transparent_color_of_a_bitmap_is_masked() {
     let svg = draw(vec![transparent(&header(32, 0), &bits, [1, 0, 1, 1])]);
     assert_eq!(attributes(&svg, "viewBox")[1], "1 0 1 1", "{svg}");
 
-    // Without all of its pixels, the bitmap is drawn as it is.
-    let svg = draw(vec![transparent(&header(32, 0), &bits[..1], [0, 0, 2, 1])]);
-    assert!(!svg.contains("<mask"), "{svg}");
-    assert_eq!(svg.matches("<image").count(), 1, "{svg}");
+    // The mask is a file of 66 bytes, whose pixels start at byte 62. It has
+    // one bit per pixel, and its colors are black and white.
+    let mut mask = b"BM".to_vec();
+    mask.extend(
+        [66, 0, 62, 40, 2, 1, 1 | (1 << 16), 0, 0, 0, 0, 0, 0]
+            .into_iter()
+            .chain([0, 0x00FF_FFFF, 0x40])
+            .flat_map(i32::to_le_bytes),
+    );
+    assert_eq!(decode_bitmap(attributes(&svg, "href")[0]), mask, "{svg}");
+
+    let compressed = |mut header: Vec<i32>| {
+        header[4] = 4; // BI_JPEG
+        header
+    };
+
+    // The bitmap is drawn as it is when the colors are not known.
+    for (desc, bmi, bits) in [
+        ("Not all of the pixels", header(32, 0), &bits[..1]),
+        ("A JPEG file", header(0, 4), &bits),
+        ("A JPEG file with 24 bits", header(24, 4), &bits),
+        ("A JPEG file with 32 bits", header(32, 4), &bits),
+        ("V4, a JPEG file", compressed(extended(108, 17)), &bits),
+        ("V5, a JPEG file", compressed(extended(124, 21)), &bits),
+    ] {
+        let svg = draw(vec![transparent(&bmi, bits, [0, 0, 2, 1])]);
+
+        assert!(!svg.contains("<mask"), "{desc}: {svg}");
+        assert_eq!(svg.matches("<image").count(), 1, "{desc}: {svg}");
+    }
 }

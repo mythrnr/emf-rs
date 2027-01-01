@@ -133,6 +133,13 @@ fn convert_to_svg_rejects_broken_input() {
             expected: Expected::ParseError,
         },
         TestCase {
+            desc: "Truncated further EMR_HEADER",
+            data: emf_binary(100, 100, &[crate::support::emf_header(50, 50)
+                [..40]
+                .to_vec()]),
+            expected: Expected::ParseError,
+        },
+        TestCase {
             desc: "Header without any record",
             data: emf_binary(100, 100, &[]),
             expected: Expected::ParseError,

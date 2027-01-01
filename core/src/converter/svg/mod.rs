@@ -94,7 +94,7 @@ pub struct SVGPlayer {
     // of the brush and whether it is a mask. Encoding a bitmap again for
     // every small record that fills with it would multiply its size.
     pattern_tiles: BTreeMap<(usize, bool), String>,
-    // The color that EMR_BITBLT has inverted the drawing with, until a
+    // The color that a block transfer has inverted the drawing with, until a
     // second inversion reverts the first one.
     inversion: Option<wmf_core::parser::ColorRef>,
     reference_device: Option<ReferenceDevice>,
@@ -190,6 +190,9 @@ impl SVGPlayer {
 
     /// Whether the EMF records do not belong to the drawing. In a metafile
     /// that is EMF+ Only, just those behind an EmfPlusGetDC record do.
+    ///
+    /// Elements are not added then. What they refer to, like a mask, has to
+    /// be left out by the method that defines it, or it stays without a use.
     fn is_emf_drawing_ignored(&self) -> bool {
         self.emf_plus.is_emf_plus_only()
             && !self.emf_plus_dispatcher.is_emf_announced()
@@ -846,6 +849,10 @@ impl SVGPlayer {
         reference: &PointL,
         string: &str,
     ) {
+        if string.is_empty() {
+            return;
+        }
+
         let font = &self.selected_emf_object.font;
         let color = color_from_color_ref(
             &self.context.graphics_environment.drawing.text_color,
@@ -893,16 +900,12 @@ impl SVGPlayer {
         let charset = self.selected_emf_object.font.charset;
 
         for text in texts {
-            let string = text.decode(charset);
-
-            if !string.is_empty() {
-                self.draw_text(
-                    record_number,
-                    graphics_mode,
-                    &text.reference,
-                    &string,
-                );
-            }
+            self.draw_text(
+                record_number,
+                graphics_mode,
+                &text.reference,
+                &text.decode(charset),
+            );
         }
     }
 
@@ -986,12 +989,18 @@ impl SVGPlayer {
                 return Ok(());
             }
             TernaryRasterOperation::PATCOPY => {
+                // The binary raster operation applies only to shapes.
+                let rop2 = core::mem::replace(
+                    &mut self.context.graphics_environment.drawing.rop2,
+                    wmf_core::parser::BinaryRasterOperation::R2_COPYPEN,
+                );
                 let fill = self.current_fill();
+                self.context.graphics_environment.drawing.rop2 = rop2;
                 self.fill_block(record_number, &destination, &fill);
                 return Ok(());
             }
             TernaryRasterOperation::PATINVERT => {
-                self.invert_with_brush();
+                self.track_inversion();
                 return Ok(());
             }
             TernaryRasterOperation::SRCCOPY => (false, None),
@@ -1000,26 +1009,62 @@ impl SVGPlayer {
             TernaryRasterOperation::SRCPAINT => (false, Some("screen")),
             TernaryRasterOperation::SRCINVERT => (false, Some("difference")),
             TernaryRasterOperation::MERGEPAINT => (true, Some("screen")),
-            op => {
-                info!(?op, "the raster operation is not implemented");
+            _ => {
+                info!(?operation, "the raster operation is not implemented");
                 return Ok(());
             }
         };
 
-        // Mirrored only when one of the two rectangles is.
-        let RectL { left, top, right, bottom } = source.rect;
-        let direction = (
-            if right < left { -1 } else { 1 },
-            if bottom < top { -1 } else { 1 },
-        );
-        let Some((dib, area)) = source.into_dib()? else {
+        let source_size = source.signed_size();
+        let Some((mut dib, area)) = source.into_dib()? else {
             info!(?operation, "a block transfer lacks its source bitmap");
             return Ok(());
         };
+
+        if Self::has_no_pixel(source_size, &area) {
+            info!(?operation, "a block transfer without a pixel is skipped");
+            return Ok(());
+        }
+
+        if self.is_emf_drawing_ignored() {
+            return Ok(());
+        }
+
+        // What is black when an inversion is reverted takes on its color.
+        let mask_color = self
+            .inversion
+            .as_ref()
+            .filter(|_| {
+                operation == TernaryRasterOperation::SRCAND
+                    && bitmap::is_black_and_white(&dib)
+            })
+            .map(color_from_color_ref);
+
+        if mask_color.is_some() {
+            dib.colors = bitmap::dark_color_mask(&dib);
+        }
+
         let picture = self.stretch_picture(
             bitmap::picture(dib, &area, false),
-            &Self::mirror_with_source(&destination, direction),
+            &Self::mirror_with_source(&destination, source_size),
         );
+
+        if let Some(color) = mask_color {
+            let mask = self.document.define(
+                Node::new("mask")
+                    .add(picture.set("style", bitmap::CRISP_RENDERING)),
+            );
+            let block = self
+                .rectangle_node(&destination)
+                .set("fill", color)
+                .set("stroke", "none")
+                .set("mask", url_string(&format!("#{mask}")));
+
+            self.push_element(record_number, block);
+
+            return Ok(());
+        }
+
         let picture = if is_inverted {
             let filter = self.document.define(Self::inversion_filter());
 
@@ -1032,7 +1077,7 @@ impl SVGPlayer {
 
         if let Some(mode) = blend_mode {
             // Multiplying with white paper is the same as without any.
-            if mode != "multiply" {
+            if operation != TernaryRasterOperation::SRCAND {
                 self.lay_paper(self.rectangle_node(&destination));
             }
 
@@ -1114,6 +1159,10 @@ impl SVGPlayer {
         (width, height): (i32, i32),
         fill: &str,
     ) {
+        if self.is_emf_drawing_ignored() {
+            return;
+        }
+
         let Some(outline) = self.region_outline(region) else {
             return;
         };
@@ -1132,6 +1181,9 @@ impl SVGPlayer {
         );
         let clip = url_string(&format!("#{region}"));
         let page = Self::place(Node::new("rect"), &everything(&self.window));
+        // Adding zero turns a negative zero into a positive one.
+        let translate =
+            |(x, y): (f64, f64)| format!("translate({} {})", x + 0.0, y + 0.0);
         // Each group is moved relative to the one around it.
         let steps = [
             horizontal,
@@ -1140,15 +1192,15 @@ impl SVGPlayer {
             (-2.0 * vertical.0, -2.0 * vertical.1),
         ];
         let inside = steps.into_iter().rev().fold(
-            page.clone().set("fill", "#000000"),
-            |inner, (x, y)| {
+            // Moved back by the sum of the steps, or it would not cover the
+            // page when the border is higher than the page.
+            page.clone()
+                .set("fill", "#000000")
+                .set("transform", translate(vertical)),
+            |inner, step| {
                 Node::new("g")
                     .set("clip-path", &clip)
-                    // Adding zero turns a negative zero into a positive one.
-                    .set(
-                        "transform",
-                        format!("translate({} {})", x + 0.0, y + 0.0),
-                    )
+                    .set("transform", translate(step))
                     .add(inner)
             },
         );
@@ -1174,10 +1226,11 @@ impl SVGPlayer {
         let origin = self.context.transform(0.0, 0.0);
         let (x, y) = self.context.transform(x, y);
         let (x, y) = (x - origin.0, y - origin.1);
-        // SVG has no notation for the values that a broken transform gives.
         let longest = x.abs().max(y.abs());
 
-        if longest == 0.0 || !longest.is_finite() {
+        // SVG has no notation for the values that a broken transform gives.
+        // `max` ignores NaN, so it does not tell about both of them.
+        if longest == 0.0 || !x.is_finite() || !y.is_finite() {
             return (0.0, 0.0);
         }
 
@@ -1221,9 +1274,14 @@ impl SVGPlayer {
 
     /// Keeps track of an inversion of the drawing with the selected brush.
     ///
-    /// The inversion itself is not drawn. `pattern_fill` needs the color for
-    /// what is drawn before the inversion is reverted.
-    fn invert_with_brush(&mut self) {
+    /// The inversion itself is not drawn. `pattern_fill` and `transfer_block`
+    /// need the color for the masks that are drawn before the inversion is
+    /// reverted.
+    fn track_inversion(&mut self) {
+        if self.is_emf_drawing_ignored() {
+            return;
+        }
+
         self.inversion =
             match (self.inversion.take(), &self.selected_emf_object.brush) {
                 (None, Brush::LogBrushEx(LogBrushEx::Solid { color })) => {
@@ -1261,6 +1319,15 @@ impl SVGPlayer {
             right: x.saturating_add(width),
             bottom: y.saturating_add(height),
         }
+    }
+
+    /// Whether `area` has no pixel although the record gives the source a
+    /// size: a transform can scale it to nothing, and the coordinates end
+    /// at the limits of `i32`. Such an area must not be drawn, as an empty
+    /// one stands for the whole bitmap.
+    fn has_no_pixel((cx_src, cy_src): (i32, i32), area: &Area) -> bool {
+        (cx_src != 0 && area.width() == 0)
+            || (cy_src != 0 && area.height() == 0)
     }
 
     /// Turns the corners of `destination` for a source rectangle of a
@@ -1422,6 +1489,7 @@ impl crate::converter::Player for SVGPlayer {
                 usage_src: record.usage_src,
                 x_form_src: Some(record.x_form_src),
                 rect: Self::rect_of_size((record.x_src, record.y_src), size),
+                size,
             },
         )?;
 
@@ -1466,6 +1534,8 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SETDIBITSTODEVICE,
     ) -> Result<Self, PlayError> {
+        // A negative size does not mirror the bitmap: GDI takes the size of
+        // this record as unsigned.
         if record.cx_src <= 0 || record.cy_src <= 0 {
             info!(
                 cx_src = %record.cx_src,
@@ -1513,6 +1583,8 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_STRETCHBLT,
     ) -> Result<Self, PlayError> {
+        let size = (record.cx_src, record.cy_src);
+
         self.transfer_block(
             record_number,
             record.bit_bt_raster_operation,
@@ -1522,10 +1594,8 @@ impl crate::converter::Player for SVGPlayer {
                 bits_src: record.bits_src,
                 usage_src: record.usage_src,
                 x_form_src: Some(record.x_form_src),
-                rect: Self::rect_of_size(
-                    (record.x_src, record.y_src),
-                    (record.cx_src, record.cy_src),
-                ),
+                rect: Self::rect_of_size((record.x_src, record.y_src), size),
+                size,
             },
         )?;
 
@@ -1542,6 +1612,8 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_STRETCHDIBITS,
     ) -> Result<Self, PlayError> {
+        let size = (record.cx_src, record.cy_src);
+
         self.transfer_block(
             record_number,
             record.bit_bt_raster_operation,
@@ -1551,10 +1623,8 @@ impl crate::converter::Player for SVGPlayer {
                 bits_src: record.bits_src,
                 usage_src: record.usage_src,
                 x_form_src: None,
-                rect: Self::rect_of_size(
-                    (record.x_src, record.y_src),
-                    (record.cx_src, record.cy_src),
-                ),
+                rect: Self::rect_of_size((record.x_src, record.y_src), size),
+                size,
             },
         )?;
 
@@ -1571,11 +1641,20 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_TRANSPARENTBLT,
     ) -> Result<Self, PlayError> {
-        if record.cx_dest == 0 || record.cy_dest == 0 {
+        let size = (record.cx_src, record.cy_src);
+
+        // GDI does not mirror the bitmap for a negative size but fails.
+        if record.cx_dest <= 0
+            || record.cy_dest <= 0
+            || size.0 < 0
+            || size.1 < 0
+        {
             info!(
                 cx_dest = %record.cx_dest,
                 cy_dest = %record.cy_dest,
-                "EMR_TRANSPARENTBLT is skipped because its area is empty.",
+                cx_src = %record.cx_src,
+                cy_src = %record.cy_src,
+                "EMR_TRANSPARENTBLT is skipped because of its size.",
             );
             return Ok(self);
         }
@@ -1585,11 +1664,18 @@ impl crate::converter::Player for SVGPlayer {
             record.bits_src,
             record.usage_src,
         )?;
-        let size = (record.cx_src, record.cy_src);
-        let source = bitmap::area_from_transform(
-            &record.x_form_src,
-            &Self::rect_of_size((record.x_src, record.y_src), size),
-        );
+        let rect = Self::rect_of_size((record.x_src, record.y_src), size);
+        let source = bitmap::area_from_transform(&record.x_form_src, &rect);
+
+        if Self::has_no_pixel(size, &source) {
+            info!("EMR_TRANSPARENTBLT is skipped because it has no pixel.");
+            return Ok(self);
+        }
+
+        if self.is_emf_drawing_ignored() {
+            return Ok(self);
+        }
+
         let mask = bitmap::transparency_mask(&dib, &record.transparent_color);
         let picture = if let Some(mask) = mask {
             let mask = self.document.define(mask);
@@ -1609,7 +1695,7 @@ impl crate::converter::Player for SVGPlayer {
                     (record.x_dest, record.y_dest),
                     (record.cx_dest, record.cy_dest),
                 ),
-                size,
+                bitmap::signed_size(&record.x_form_src, size),
             ),
         );
 
@@ -2119,12 +2205,9 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_EXTTEXTOUTW,
     ) -> Result<Self, PlayError> {
-        self.draw_text(
-            record_number,
-            record.i_graphics_mode,
-            &record.w_emr_text.reference,
-            &record.w_emr_text.string_buffer,
-        );
+        self.draw_texts(record_number, record.i_graphics_mode, &[
+            record.w_emr_text
+        ]);
 
         Ok(self)
     }
@@ -3097,19 +3180,10 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         };
 
-        let stroke = self.current_stroke();
-        let fill = self.current_fill();
-        let fill_rule = polygon_fill_rule(
-            self.context.graphics_environment.drawing.polyfill_mode,
-        );
+        let path =
+            Node::new("path").set("d", data.close_open_figures().to_string());
 
-        let path = Node::new("path")
-            .set("fill", fill.as_str())
-            .set("fill-rule", fill_rule.as_str())
-            .set("d", data.close_open_figures().to_string());
-        let path = stroke.set_props(&self.context, path);
-
-        self.push_element(record_number, path);
+        self.draw_shape(record_number, path);
 
         Ok(self)
     }
@@ -3128,12 +3202,7 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         };
 
-        let stroke = self.current_stroke();
-        let path =
-            Node::new("path").set("fill", "none").set("d", data.to_string());
-        let path = stroke.set_props(&self.context, path);
-
-        self.push_element(record_number, path);
+        self.draw_figures(record_number, &data, None);
 
         Ok(self)
     }
@@ -4324,7 +4393,9 @@ impl EmfPlusPlayer for SVGPlayer {
         record_number: usize,
         record: EmfPlusHeader,
     ) -> Result<Self, PlayError> {
-        self.emf_plus.set_dual(record.dual);
+        // The header has to follow the one of the EMF file. A later one
+        // belongs to a metafile that was played into this one.
+        self.emf_plus.set_header(record.dual, record_number == 1);
 
         Ok(self)
     }

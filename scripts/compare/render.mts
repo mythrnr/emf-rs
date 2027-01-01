@@ -92,7 +92,12 @@ const server = createServer(async (request, response) => {
       stopBrowser();
     }
   } else if (url.startsWith("/result/")) {
-    const result = JSON.parse(await readBody(request)) as PageResult;
+    // The connection breaks when the browser dies. `current` stays set, so the
+    // main loop marks the pair as interrupted.
+    const body = await readBody(request).catch(() => null);
+    if (body === null) return;
+
+    const result = JSON.parse(body) as PageResult;
     // The key becomes a part of file names, so only the pair that was handed
     // out is accepted.
     if (current && url === `/result/${current.key}`) {

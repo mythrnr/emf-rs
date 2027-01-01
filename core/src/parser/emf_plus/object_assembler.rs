@@ -11,7 +11,10 @@
 
 use crate::{
     imports::*,
-    parser::emf_plus::{objects::EmfPlusObjectData, records::EmfPlusObject},
+    parser::emf_plus::{
+        objects::{EmfPlusGraphicsVersion, EmfPlusObjectData},
+        records::EmfPlusObject,
+    },
 };
 
 /// A continued object under reassembly.
@@ -32,11 +35,34 @@ struct PendingObject {
 #[derive(Clone, Debug, Default)]
 pub struct EmfPlusObjectAssembler {
     pending: Option<PendingObject>,
+    // The TotalObjectSize of the discarded objects by their type and index.
+    // The rest of their fragments can still come.
+    discarded: BTreeMap<(crate::parser::emf_plus::ObjectType, u8), usize>,
 }
 
 impl EmfPlusObjectAssembler {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether `record` is one of the remaining fragments of a discarded
+    /// object. The first fragment, which starts with the version of the
+    /// object, begins a new series instead.
+    fn belongs_to_discarded(&self, record: &EmfPlusObject) -> bool {
+        let key = (record.object_type, record.object_id);
+        let Some(discarded_size) = self.discarded.get(&key) else {
+            return false;
+        };
+
+        strip_total_object_size(&record.object_data).is_ok_and(
+            |(total_object_size, fragment)| {
+                let is_first =
+                    EmfPlusGraphicsVersion::parse(&mut &fragment[..])
+                        .is_ok_and(|(v, _)| v.validate_signature().is_ok());
+
+                total_object_size == *discarded_size && !is_first
+            },
+        )
     }
 
     /// Drops the fragments of an incomplete object. Call it for every
@@ -48,6 +74,10 @@ impl EmfPlusObjectAssembler {
                 object_type = ?pending.object_type,
                 object_id = pending.object_id,
                 "incomplete continued EMF+ object is discarded",
+            );
+            self.discarded.insert(
+                (pending.object_type, pending.object_id),
+                pending.total_object_size,
             );
         }
     }
@@ -61,7 +91,8 @@ impl EmfPlusObjectAssembler {
 
     /// Consumes one EmfPlusObject record. Returns the completed typed
     /// object and its table index, or `None` when the record is a
-    /// non-final fragment of a continued object.
+    /// non-final fragment of a continued object or any fragment of a
+    /// discarded one.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -72,6 +103,19 @@ impl EmfPlusObjectAssembler {
         record: &EmfPlusObject,
     ) -> Result<Option<(u8, EmfPlusObjectData)>, crate::parser::ParseError>
     {
+        // The specification requires the records of a continued object to
+        // be contiguous, so another object abandons the series.
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.object_type != record.object_type
+                || pending.object_id != record.object_id
+        }) {
+            self.discard_pending();
+        }
+
+        if self.pending.is_none() && self.belongs_to_discarded(record) {
+            return Ok(None);
+        }
+
         if record.continuable {
             self.push_fragment(record)?;
 
@@ -87,27 +131,6 @@ impl EmfPlusObjectAssembler {
 
             return Ok(Some((record.object_id, object_data)));
         };
-
-        if pending.object_type != record.object_type
-            || pending.object_id != record.object_id
-        {
-            // The series was abandoned mid-way. The specification
-            // requires the records of a continued object to be
-            // contiguous, so drop the fragments and process the new
-            // record on its own.
-            warn!(
-                object_type = ?pending.object_type,
-                object_id = pending.object_id,
-                "incomplete continued EMF+ object is discarded",
-            );
-
-            let object_data = EmfPlusObjectData::parse(
-                record.object_type,
-                &record.object_data,
-            )?;
-
-            return Ok(Some((record.object_id, object_data)));
-        }
 
         // The final fragment also starts with TotalObjectSize.
         let mut data = pending.data;
@@ -136,7 +159,8 @@ impl EmfPlusObjectAssembler {
         Ok(Some((pending.object_id, object_data)))
     }
 
-    /// Accumulates a C-flagged fragment.
+    /// Accumulates a C-flagged fragment. A pending series is one of the
+    /// same object.
     fn push_fragment(
         &mut self,
         record: &EmfPlusObject,
@@ -144,53 +168,29 @@ impl EmfPlusObjectAssembler {
         let (total_object_size, fragment) =
             strip_total_object_size(&record.object_data)?;
 
-        match &mut self.pending {
-            Some(pending)
-                if pending.object_type == record.object_type
-                    && pending.object_id == record.object_id =>
-            {
-                pending.data.extend_from_slice(fragment);
+        if let Some(pending) = &mut self.pending {
+            pending.data.extend_from_slice(fragment);
 
-                // The declared total bounds the accumulation even if a
-                // crafted stream repeats fragments indefinitely. The
-                // fragment payloads are exact (padding lives outside
-                // DataSize), so only the trailing 32-bit alignment of
-                // the final fragment can overshoot the total.
-                crate::parser::ParseError::expect_le(
-                    "accumulated continued object size",
-                    pending.data.len() as u64,
-                    (pending.total_object_size as u64).saturating_add(3),
-                )?;
-
-                Ok(())
-            }
-            Some(pending) => {
-                warn!(
-                    object_type = ?pending.object_type,
-                    object_id = pending.object_id,
-                    "incomplete continued EMF+ object is discarded",
-                );
-
-                *pending = PendingObject {
-                    object_type: record.object_type,
-                    object_id: record.object_id,
-                    total_object_size,
-                    data: fragment.to_vec(),
-                };
-
-                Ok(())
-            }
-            None => {
-                self.pending = Some(PendingObject {
-                    object_type: record.object_type,
-                    object_id: record.object_id,
-                    total_object_size,
-                    data: fragment.to_vec(),
-                });
-
-                Ok(())
-            }
+            // The declared total bounds the accumulation even if a
+            // crafted stream repeats fragments indefinitely. The
+            // fragment payloads are exact (padding lives outside
+            // DataSize), so only the trailing 32-bit alignment of
+            // the final fragment can overshoot the total.
+            return crate::parser::ParseError::expect_le(
+                "accumulated continued object size",
+                pending.data.len() as u64,
+                (pending.total_object_size as u64).saturating_add(3),
+            );
         }
+
+        self.pending = Some(PendingObject {
+            object_type: record.object_type,
+            object_id: record.object_id,
+            total_object_size,
+            data: fragment.to_vec(),
+        });
+
+        Ok(())
     }
 }
 
@@ -332,18 +332,209 @@ mod tests {
         let mut fragment = total.to_le_bytes().to_vec();
         fragment.extend_from_slice(&whole[..3]);
 
+        // (type of the pending object, slot of the other one)
+        let cases = [
+            (ObjectType::ObjectTypeImage, 9),
+            (ObjectType::ObjectTypeBrush, 3),
+        ];
+
+        for (object_type, object_id) in cases {
+            let mut pending = object_record(true, fragment.clone());
+            pending.object_type = object_type;
+
+            let mut assembler = EmfPlusObjectAssembler::new();
+            assembler.push(&pending).unwrap();
+
+            // A self-contained record for a different slot, or of a
+            // different type, arrives before the series completes.
+            let mut other = object_record(false, image_object_bytes(b"x"));
+            other.object_id = object_id;
+
+            let (id, _) = assembler.push(&other).unwrap().unwrap();
+
+            assert_eq!(id, object_id);
+            assert!(!assembler.is_pending());
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_discarded_object_is_skipped() {
+        let whole = image_object_bytes(b"0123456789");
+        let total = u32::try_from(whole.len()).unwrap().to_le_bytes();
+        let fragment = |object_id, continuable, part: &[u8]| {
+            let mut record =
+                object_record(continuable, [&total, part].concat());
+            record.object_id = object_id;
+            Some(record)
+        };
+        let first = |id| fragment(id, true, &whole[..10]);
+        let second = |id| fragment(id, true, &whole[10..20]);
+        let last = |id| fragment(id, false, &whole[20..]);
+        let complete = || Some(object_record(false, whole.clone()));
+
+        // (description, records or `None` for one of another type, slots of
+        // the completed objects)
+        let cases = [
+            ("Two fragments", vec![first(3), None, last(3)], &[][..]),
+            ("Three fragments", vec![first(3), None, second(3), last(3)], &[]),
+            (
+                "A rest that is too short for a version",
+                vec![first(3), None, fragment(3, false, &whole[35..])],
+                &[],
+            ),
+            (
+                "A complete object behind them",
+                vec![first(3), None, last(3), complete()],
+                &[3],
+            ),
+            (
+                "The same series again",
+                vec![first(3), None, first(3), second(3), last(3)],
+                &[3],
+            ),
+            (
+                "Fragments of two objects in turns",
+                vec![
+                    first(3),
+                    first(9),
+                    second(3),
+                    second(9),
+                    last(3),
+                    last(9),
+                ],
+                &[],
+            ),
+            (
+                "Another object in between",
+                vec![first(3), None, first(9), second(9), last(9), last(3)],
+                &[9],
+            ),
+        ];
+
+        for (desc, records, expected) in cases {
+            let mut assembler = EmfPlusObjectAssembler::new();
+            let mut completed = vec![];
+
+            for record in records {
+                let Some(record) = record else {
+                    assembler.discard_pending();
+                    continue;
+                };
+                let object = assembler
+                    .push(&record)
+                    .unwrap_or_else(|err| panic!("{desc}: {err}"));
+                completed.extend(object.map(|(id, _)| id));
+            }
+
+            assert_eq!(completed, expected, "{desc}");
+            assert!(!assembler.is_pending(), "{desc}");
+        }
+
+        // The rest of another object starts a series of its own.
+        let mut other_size = second(3).unwrap();
+        other_size.object_data[0] += 1;
+        let mut other_type = second(3).unwrap();
+        other_type.object_type = ObjectType::ObjectTypeBrush;
+
+        for (desc, record) in [
+            ("size", other_size),
+            ("type", other_type),
+            ("slot", second(9).unwrap()),
+        ] {
+            let mut assembler = EmfPlusObjectAssembler::new();
+            assembler.push(&first(3).unwrap()).unwrap();
+            assembler.discard_pending();
+            assembler.push(&record).unwrap();
+
+            assert!(assembler.is_pending(), "another {desc}");
+        }
+    }
+
+    #[test]
+    fn reassembles_more_than_two_fragments() {
+        let whole = image_object_bytes(b"0123456789");
+        let total = u32::try_from(whole.len()).unwrap().to_le_bytes();
         let mut assembler = EmfPlusObjectAssembler::new();
-        assembler.push(&object_record(true, fragment)).unwrap();
 
-        // A self-contained record for a different slot arrives before
-        // the series completes.
-        let mut other = object_record(false, image_object_bytes(b"x"));
-        other.object_id = 9;
+        for part in [&whole[..10], &whole[10..31]] {
+            let record = object_record(true, [&total, part].concat());
 
-        let (id, _) = assembler.push(&other).unwrap().unwrap();
+            assert!(assembler.push(&record).unwrap().is_none());
+        }
+
+        let last = object_record(false, [&total, &whole[31..]].concat());
+        let (_, object_data) = assembler.push(&last).unwrap().unwrap();
+
+        let objects::EmfPlusObjectData::Image(image) = object_data else {
+            panic!("expected image object data");
+        };
+        let objects::EmfPlusImageData::Bitmap(bitmap) = image.image_data else {
+            panic!("expected bitmap image data");
+        };
+        assert!(matches!(
+            bitmap.bitmap_data,
+            objects::EmfPlusBitmapContent::Compressed {
+                compressed_image_data,
+                ..
+            } if compressed_image_data == b"0123456789",
+        ));
+    }
+
+    #[test]
+    fn fragments_exceed_the_total_size_only_by_their_alignment() {
+        for (excess, is_accepted) in [(3, true), (4, false)] {
+            let fragment = |len: usize| {
+                [&10_u32.to_le_bytes()[..], &vec![0; len]].concat()
+            };
+            let mut assembler = EmfPlusObjectAssembler::new();
+            assembler.push(&object_record(true, fragment(10))).unwrap();
+
+            let result = assembler.push(&object_record(true, fragment(excess)));
+
+            assert_eq!(result.is_ok(), is_accepted, "{excess} bytes");
+        }
+    }
+
+    #[test]
+    fn a_fragment_of_another_object_starts_a_new_series() {
+        let fragments = |payload: &[u8]| {
+            let whole = image_object_bytes(payload);
+            let total = u32::try_from(whole.len()).unwrap().to_le_bytes();
+            let (first, second) = whole.split_at(whole.len() / 2);
+
+            ([&total, first].concat(), [&total, second].concat())
+        };
+        let (abandoned, _) = fragments(b"abandoned");
+        let (first, second) = fragments(b"0123456789");
+        let push =
+            |assembler: &mut EmfPlusObjectAssembler, continuable, data| {
+                let mut record = object_record(continuable, data);
+                record.object_id = 9;
+                assembler.push(&record).unwrap()
+            };
+
+        let mut assembler = EmfPlusObjectAssembler::new();
+        assembler.push(&object_record(true, abandoned)).unwrap();
+
+        assert!(push(&mut assembler, true, first).is_none());
+        let (id, object_data) = push(&mut assembler, false, second).unwrap();
 
         assert_eq!(id, 9);
         assert!(!assembler.is_pending());
+
+        let objects::EmfPlusObjectData::Image(image) = object_data else {
+            panic!("expected image object data");
+        };
+        let objects::EmfPlusImageData::Bitmap(bitmap) = image.image_data else {
+            panic!("expected bitmap image data");
+        };
+        assert!(matches!(
+            bitmap.bitmap_data,
+            objects::EmfPlusBitmapContent::Compressed {
+                compressed_image_data,
+                ..
+            } if compressed_image_data == b"0123456789",
+        ));
     }
 
     #[test]

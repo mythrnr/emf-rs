@@ -11,6 +11,7 @@ const EMR_POLYPOLYLINE: u32 = 0x0000_0007;
 const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
 const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
 const EMR_SETMAPMODE: u32 = 0x0000_0011;
+const EMR_MOVETOEX: u32 = 0x0000_001B;
 const EMR_SCALEVIEWPORTEXTEX: u32 = 0x0000_001F;
 const EMR_SCALEWINDOWEXTEX: u32 = 0x0000_0020;
 const EMR_SAVEDC: u32 = 0x0000_0021;
@@ -263,6 +264,33 @@ fn malformed_records_are_rejected_without_a_panic() {
             expected: Expected::ParseError,
         },
         TestCase {
+            desc: "EMR_POLYTEXTOUTA with offDx before the spacing array",
+            records: vec![record(EMR_POLYTEXTOUTA, &[
+                0, 0, 0, 0, 1, 0, 0, 1, // up to cStrings
+                0, 0, 1, 80, 0, 0, 0, 0, 0, 76, // one entry
+                0x48, 5,
+            ])],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "EMR_POLYTEXTOUTA with offDx past the record",
+            records: vec![record(EMR_POLYTEXTOUTA, &[
+                0, 0, 0, 0, 1, 0, 0, 1, // up to cStrings
+                0, 0, 1, 80, 0, 0, 0, 0, 0, -1, // one entry
+                0x48, 5,
+            ])],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "EMR_POLYTEXTOUTW with half of a surrogate pair",
+            records: vec![record(EMR_POLYTEXTOUTW, &[
+                0, 0, 0, 0, 1, 0, 0, 1, // up to cStrings
+                0, 0, 1, 80, 0, 0, 0, 0, 0, 84, // one entry
+                0xD800, 5,
+            ])],
+            expected: Expected::ParseError,
+        },
+        TestCase {
             desc: "EMR_POLYTEXTOUTA with offString before the strings",
             records: vec![record(
                 EMR_POLYTEXTOUTA,
@@ -295,6 +323,24 @@ fn malformed_records_are_rejected_without_a_panic() {
                 params.extend([0; 5]);
                 record(EMR_POLYTEXTOUTA, &params)
             }],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "EMR_BITBLT with an unknown raster operation",
+            records: vec![{
+                let mut params = vec![0, 0, 0, 0, 0, 0, 1, 1, 0x00CC_0021];
+                params.resize(23, 0);
+                record(0x0000_004C, &params)
+            }],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            // The record behind it would fill the missing field.
+            desc: "EMR_MOVETOEX smaller than its fields",
+            records: vec![
+                record(EMR_MOVETOEX, &[1]),
+                record(EMR_MOVETOEX, &[1, 2]),
+            ],
             expected: Expected::ParseError,
         },
         TestCase {
@@ -358,17 +404,34 @@ fn malformed_records_are_rejected_without_a_panic() {
 }
 
 #[test]
-fn records_smaller_than_their_fields_are_rejected() {
-    const EMR_MOVETOEX: u32 = 0x0000_001B;
+fn headers_that_reach_into_the_next_record_are_rejected() {
+    // (description, Size, nDescription). The description starts at byte 88.
+    let cases = [
+        ("Size ends inside the fixed fields", 84_u32, 0_u32),
+        ("Size is only Type and Size", 8, 0),
+        ("Size is zero", 0, 0),
+        // As long as the rectangle, which would be lost without an error.
+        ("The description is the next record", 88, 12),
+    ];
 
-    // The record behind it would fill the missing field.
-    let short = record(EMR_MOVETOEX, &[1]);
-    let result = convert(vec![short, record(EMR_MOVETOEX, &[1, 2])]);
+    for (desc, size, n_description) in cases {
+        let mut data = emf_binary(100, 100, &[
+            record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]),
+            eof(),
+        ]);
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        data[HEADER_N_DESCRIPTION..][..4]
+            .copy_from_slice(&n_description.to_le_bytes());
+        data[HEADER_OFF_DESCRIPTION..][..4]
+            .copy_from_slice(&88_u32.to_le_bytes());
 
-    assert!(
-        matches!(result, Err(ConvertError::ParseError { .. })),
-        "{result:?}",
-    );
+        let result = convert_to_svg(data.as_slice());
+
+        assert!(
+            matches!(result, Err(ConvertError::ParseError { .. })),
+            "{desc}: expected ParseError, got {result:?}",
+        );
+    }
 }
 
 #[test]
@@ -907,8 +970,14 @@ fn block_transfers_with_a_broken_bitmap_do_not_panic() {
     const SRCAND: i32 = 0x0088_00C6;
     const SRCCOPY: i32 = 0x00CC_0020;
 
-    let bitmaps: [&[i32]; 6] = [
+    // No header has this size.
+    const NO_HEADER: &[i32] = &[7];
+
+    let bitmaps = [
+        NO_HEADER,
         &[40, 0, 0, 0x0020_0001, 0, 0, 0, 0, 0, 0],
+        // The parser accepts a width of 0 only in this header.
+        &[12, 0x0001_0000, 0x0018_0001],
         &[40, i32::MAX, i32::MIN, 0x0020_0001, 0, 0, 0, 0, 0, 0],
         &[40, i32::MIN, i32::MAX, 0x0010_0001, 0, 0, 0, 0, 0, 0],
         // Masks that are empty or cover all bits.
@@ -952,6 +1021,14 @@ fn block_transfers_with_a_broken_bitmap_do_not_panic() {
                 record(EMR_STRETCHDIBITS, &stretch),
             ] {
                 let output = convert(vec![transfer]);
+
+                if bitmap == NO_HEADER {
+                    assert!(
+                        matches!(output, Err(ConvertError::PlayError { .. })),
+                        "{area:?}: {output:?}",
+                    );
+                    continue;
+                }
 
                 assert!(
                     output.is_err() || output.is_ok_and(|v| v.len() < 4096),

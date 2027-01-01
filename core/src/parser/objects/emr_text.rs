@@ -74,12 +74,60 @@ pub struct EmrText {
 impl EmrText {
     /// Returns the string. 8-bit characters are decoded with `charset`, the
     /// character set of the selected font.
-    pub fn decode(&self, charset: wmf_core::parser::CharacterSet) -> String {
+    pub fn decode(
+        &self,
+        charset: wmf_core::parser::CharacterSet,
+    ) -> Cow<'_, str> {
         if self.ansi_string.is_empty() {
-            return self.string_buffer.clone();
+            return Cow::Borrowed(&self.string_buffer);
         }
 
-        decode_ansi(&self.ansi_string, charset)
+        Cow::Owned(Self::decode_ansi(&self.ansi_string, charset))
+    }
+
+    /// Decodes 8-bit characters. Invalid ones are replaced.
+    ///
+    /// Character sets without an encoding fall back to Windows-1252. One of
+    /// them is SYMBOL_CHARSET, whose characters are numbers of glyphs in the
+    /// font.
+    fn decode_ansi(
+        bytes: &[u8],
+        charset: wmf_core::parser::CharacterSet,
+    ) -> String {
+        let encoding: &'static encoding_rs::Encoding = charset.into();
+        let encoding = if encoding == encoding_rs::REPLACEMENT {
+            encoding_rs::WINDOWS_1252
+        } else {
+            encoding
+        };
+
+        encoding.decode_without_bom_handling(bytes).0.into_owned()
+    }
+
+    /// Returns StringBuffer and the bytes of a string of 8-bit characters,
+    /// whose character set is only known when it is drawn.
+    fn decode_default(bytes: Vec<u8>) -> (String, Vec<u8>) {
+        let charset = wmf_core::parser::CharacterSet::ANSI_CHARSET;
+
+        (Self::decode_ansi(&bytes, charset), bytes)
+    }
+
+    /// The number of values in OutputDx.
+    fn dx_count(
+        chars: u32,
+        options: crate::parser::ExtTextOutOptionsFlags,
+    ) -> usize {
+        // Compute in usize to avoid the u32-multiplication
+        // overflow that would let a crafted `chars` near
+        // MAX_TOTAL_POINTS wrap when ETO_PDY doubles the count.
+        let values_per_char =
+            if options.contains(crate::parser::ExtTextOutOptions::ETO_PDY) {
+                2
+            } else {
+                1
+            };
+
+        chars as usize * values_per_char
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(
@@ -93,30 +141,15 @@ impl EmrText {
         offset: usize,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
         use crate::parser::records::{
-            bounded_vec, check_total_points, discard_bytes_field,
-            read_bytes_field, read_field, read_with,
+            bounded_vec, discard_bytes_field, read_bytes_field, read_field,
+            read_with,
         };
 
         const RECTANGLE_AND_OFF_DX_BYTES: usize = 16 + 4;
 
         let mut consumed_bytes: usize = 0;
-        let reference = read_with(
-            buf,
-            &mut consumed_bytes,
-            wmf_core::parser::PointL::parse,
-        )?;
-        let chars: u32 = read_field(buf, &mut consumed_bytes)?;
-
-        // `chars` is unbounded in the spec; cap it at 16 Mi before
-        // it drives the string read (`chars * 2` bytes for UTF-16)
-        // and the dx_buffer read loop (`length = chars * {1, 2}`).
-        check_total_points(chars)?;
-
-        let off_string: u32 = read_field(buf, &mut consumed_bytes)?;
-
-        let options = crate::parser::ExtTextOutOptionsFlags::from_raw(
-            read_field(buf, &mut consumed_bytes)?,
-        );
+        let (reference, chars, off_string, options) =
+            Self::parse_head(buf, &mut consumed_bytes)?;
 
         // Rectangle is read when the space ahead of the string holds it
         // together with offDx. ETO_NO_RECT is not consulted, so a record
@@ -138,17 +171,14 @@ impl EmrText {
             crate::parser::checked_gap(off_string, offset + consumed_bytes)?;
         discard_bytes_field(buf, &mut consumed_bytes, undefined_space1_len)?;
 
-        let mut ansi_string = vec![];
-        let string_buffer = match record_type {
+        let (string_buffer, ansi_string) = match record_type {
             crate::parser::RecordType::EMR_EXTTEXTOUTA
             | crate::parser::RecordType::EMR_POLYTEXTOUTA => {
-                ansi_string =
-                    read_bytes_field(buf, &mut consumed_bytes, chars as usize)?;
-
-                decode_ansi(
-                    &ansi_string,
-                    wmf_core::parser::CharacterSet::ANSI_CHARSET,
-                )
+                Self::decode_default(read_bytes_field(
+                    buf,
+                    &mut consumed_bytes,
+                    chars as usize,
+                )?)
             }
             crate::parser::RecordType::EMR_EXTTEXTOUTW
             | crate::parser::RecordType::EMR_POLYTEXTOUTW => {
@@ -162,7 +192,7 @@ impl EmrText {
                     (chars as usize) * 2,
                 )?;
 
-                crate::parser::utf16le_bytes_to_string(&buffer)?
+                (crate::parser::utf16le_bytes_to_string(&buffer)?, vec![])
             }
             _ => {
                 return Err(crate::parser::ParseError::UnexpectedPattern {
@@ -183,17 +213,7 @@ impl EmrText {
         discard_bytes_field(buf, &mut consumed_bytes, undefined_space2_len)?;
 
         let dx_buffer = {
-            // Compute in usize to avoid the u32-multiplication
-            // overflow that would let a crafted `chars` near
-            // MAX_TOTAL_POINTS wrap when ETO_PDY doubles the count.
-            let length = (chars as usize)
-                * if options.contains(crate::parser::ExtTextOutOptions::ETO_PDY)
-                {
-                    2
-                } else {
-                    1
-                };
-
+            let length = Self::dx_count(chars, options);
             let mut values: Vec<u32> = bounded_vec(length);
 
             for _ in 0..length {
@@ -281,17 +301,8 @@ impl EmrText {
         for _ in 0..count {
             let buf = &mut fixed;
             let mut consumed_bytes: usize = 0;
-            let reference = read_with(
-                buf,
-                &mut consumed_bytes,
-                wmf_core::parser::PointL::parse,
-            )?;
-            let chars: u32 = read_field(buf, &mut consumed_bytes)?;
-            check_total_points(chars)?;
-            let off_string = read_field(buf, &mut consumed_bytes)?;
-            let options = crate::parser::ExtTextOutOptionsFlags::from_raw(
-                read_field(buf, &mut consumed_bytes)?,
-            );
+            let (reference, chars, off_string, options) =
+                Self::parse_head(buf, &mut consumed_bytes)?;
             let rectangle = read_with(
                 buf,
                 &mut consumed_bytes,
@@ -304,22 +315,14 @@ impl EmrText {
             let (string_buffer, ansi_string) = if is_unicode {
                 (crate::parser::utf16le_bytes_to_string(string)?, vec![])
             } else {
-                let charset = wmf_core::parser::CharacterSet::ANSI_CHARSET;
-
-                (decode_ansi(string, charset), string.to_vec())
+                Self::decode_default(string.to_vec())
             };
 
-            let distances = if options
-                .contains(crate::parser::ExtTextOutOptions::ETO_PDY)
-            {
-                2
-            } else {
-                1
-            };
-            let dx_buffer = read_at(off_dx, chars as usize * distances * 4)?
-                .chunks_exact(4)
-                .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-                .collect();
+            let dx_buffer =
+                read_at(off_dx, Self::dx_count(chars, options) * 4)?
+                    .chunks_exact(4)
+                    .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                    .collect();
 
             objects.push(Self {
                 reference,
@@ -336,24 +339,41 @@ impl EmrText {
 
         Ok(objects)
     }
-}
 
-/// Decodes 8-bit characters. Invalid ones are replaced.
-///
-/// Character sets without an encoding fall back to Windows-1252. One of them
-/// is SYMBOL_CHARSET, whose characters are numbers of glyphs in the font.
-fn decode_ansi(
-    bytes: &[u8],
-    charset: wmf_core::parser::CharacterSet,
-) -> String {
-    let encoding: &'static encoding_rs::Encoding = charset.into();
-    let encoding = if encoding == encoding_rs::REPLACEMENT {
-        encoding_rs::WINDOWS_1252
-    } else {
-        encoding
-    };
+    /// Parses Reference, Chars, offString and Options, which every object
+    /// starts with.
+    fn parse_head<R: crate::Read>(
+        buf: &mut R,
+        consumed_bytes: &mut usize,
+    ) -> Result<
+        (
+            wmf_core::parser::PointL,
+            u32,
+            u32,
+            crate::parser::ExtTextOutOptionsFlags,
+        ),
+        crate::parser::ParseError,
+    > {
+        use crate::parser::records::{
+            check_total_points, read_field, read_with,
+        };
 
-    encoding.decode_without_bom_handling(bytes).0.into_owned()
+        let reference =
+            read_with(buf, consumed_bytes, wmf_core::parser::PointL::parse)?;
+        let chars = read_field(buf, consumed_bytes)?;
+
+        // `chars` is unbounded in the spec; cap it at 16 Mi before
+        // it drives the string read (`chars * 2` bytes for UTF-16)
+        // and the dx_buffer read loop (`length = chars * {1, 2}`).
+        check_total_points(chars)?;
+
+        let off_string = read_field(buf, consumed_bytes)?;
+        let options = crate::parser::ExtTextOutOptionsFlags::from_raw(
+            read_field(buf, consumed_bytes)?,
+        );
+
+        Ok((reference, chars, off_string, options))
+    }
 }
 
 #[cfg(test)]
@@ -416,6 +436,83 @@ mod tests {
     }
 
     #[test]
+    fn arrays_are_read_from_their_offsets() {
+        const ETO_PDY: u32 = 0x2000;
+        const OFFSET: usize = 40;
+
+        // (Options, whether the string is Unicode, OutputDx)
+        let cases = [
+            (0, false, vec![5, 6]),
+            (0, true, vec![5, 6]),
+            (ETO_PDY, false, vec![5, 6, 7, 8]),
+            (ETO_PDY, true, vec![5, 6, 7, 8]),
+        ];
+
+        for (options, is_unicode, dx) in cases {
+            let desc = format!("Options {options:#X}, Unicode {is_unicode}");
+            let string = if is_unicode { b"H\0i\0" } else { b"Hi\0\0" };
+            // The spacing array is ahead of the string.
+            let off_dx = 80_u32;
+            let off_string = off_dx + 4 * dx.len() as u32;
+            let data = [7, 9, 2, off_string, options, 1, 2, 3, 4, off_dx]
+                .into_iter()
+                .chain(dx.iter().copied())
+                .flat_map(u32::to_le_bytes)
+                .chain(string.iter().copied())
+                .collect::<Vec<_>>();
+
+            let texts = EmrText::parse_array(&data, OFFSET, 1, is_unicode)
+                .unwrap_or_else(|err| panic!("{desc}: {err}"));
+            let [text] = &texts[..] else {
+                panic!("{desc}: one object is expected");
+            };
+            let ansi_string: &[u8] = if is_unicode { b"" } else { b"Hi" };
+
+            assert_eq!((text.reference.x, text.reference.y), (7, 9), "{desc}");
+            assert_eq!(text.chars, 2, "{desc}");
+            assert_eq!(text.off_string, off_string, "{desc}");
+            assert_eq!(text.options.raw(), options, "{desc}");
+            assert_eq!(text.off_dx, off_dx, "{desc}");
+            assert_eq!(text.string_buffer, "Hi", "{desc}");
+            assert_eq!(text.ansi_string, ansi_string, "{desc}");
+            assert_eq!(text.dx_buffer, dx, "{desc}");
+            assert_eq!(
+                text.rectangle
+                    .as_ref()
+                    .map(|v| [v.left, v.top, v.right, v.bottom]),
+                Some([1, 2, 3, 4]),
+                "{desc}",
+            );
+        }
+    }
+
+    #[test]
+    fn all_records_have_the_same_default_character_set() {
+        const STRING: [u8; 2] = *b"\xE9\x80";
+
+        let mut data = encode(60, None);
+        data[60 - OBJECT_OFFSET..][..2].copy_from_slice(&STRING);
+        let (text, _) = EmrText::parse(
+            &mut data.as_slice(),
+            &crate::parser::RecordType::EMR_EXTTEXTOUTA,
+            OBJECT_OFFSET,
+        )
+        .unwrap();
+
+        // The object ends at byte 80, and the spacing array at byte 88.
+        let mut data = [7, 9, 2, 88, 0, 1, 2, 3, 4, 80, 5, 6]
+            .map(u32::to_le_bytes)
+            .concat();
+        data.extend(STRING);
+        let texts = EmrText::parse_array(&data, 40, 1, false).unwrap();
+
+        for text in [&text, &texts[0]] {
+            assert_eq!(text.string_buffer, "\u{E9}\u{20AC}");
+            assert_eq!(text.ansi_string, STRING);
+        }
+    }
+
+    #[test]
     fn ansi_strings_are_decoded_with_the_character_set() {
         use wmf_core::parser::CharacterSet;
 
@@ -435,7 +532,7 @@ mod tests {
 
         for (bytes, charset, expected) in cases {
             assert_eq!(
-                decode_ansi(bytes, charset),
+                EmrText::decode_ansi(bytes, charset),
                 expected,
                 "{bytes:X?} in {charset:?}",
             );

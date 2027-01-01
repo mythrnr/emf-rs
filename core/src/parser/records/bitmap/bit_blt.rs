@@ -94,8 +94,8 @@ impl EMR_BITBLT {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            consume_remaining_bytes, discard_bytes_field, read_bytes_field,
-            read_field, read_with,
+            bitmap::read_optional_bytes, consume_remaining_bytes, read_field,
+            read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -141,21 +141,11 @@ impl EMR_BITBLT {
             crate::parser::MAX_RECORD_BYTES,
         )?;
 
-        let bmi_src = if off_bmi_src > 0 && cb_bmi_src > 0 {
-            let undef_offset = size.checked_offset(off_bmi_src)?;
-            discard_bytes_field(buf, &mut size, undef_offset)?;
-            read_bytes_field(buf, &mut size, cb_bmi_src as usize)?
-        } else {
-            vec![]
-        };
+        let bmi_src =
+            read_optional_bytes(buf, &mut size, off_bmi_src, cb_bmi_src)?;
 
-        let bits_src = if off_bits_src > 0 && cb_bits_src > 0 {
-            let undef_offset = size.checked_offset(off_bits_src)?;
-            discard_bytes_field(buf, &mut size, undef_offset)?;
-            read_bytes_field(buf, &mut size, cb_bits_src as usize)?
-        } else {
-            vec![]
-        };
+        let bits_src =
+            read_optional_bytes(buf, &mut size, off_bits_src, cb_bits_src)?;
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 
