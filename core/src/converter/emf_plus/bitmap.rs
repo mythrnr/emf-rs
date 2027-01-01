@@ -23,7 +23,8 @@ pub(crate) struct DecodedBitmap {
 
 impl DecodedBitmap {
     /// Decodes a raw (uncompressed) EMF+ bitmap, or `None` when the
-    /// pixel format is one this converter cannot render.
+    /// pixel format is one this converter cannot render, or when some of
+    /// the pixels are missing.
     fn from_bitmap(bitmap: EmfPlusBitmap) -> Result<Option<Self>, PlayError> {
         let EmfPlusBitmap { width, height, stride, bitmap_data } = bitmap;
         let EmfPlusBitmapContent::Pixel { pixel_format, palette, pixel_data } =
@@ -77,9 +78,13 @@ impl DecodedBitmap {
         // carry up to 3 bytes of trailing alignment padding, so trim it
         // to the exact stride * height extent before use.
         if pixel_data.len() < pixel_size {
-            return Err(PlayError::invalid_record(
-                "truncated EMF+ bitmap pixel data",
-            ));
+            info!(
+                bytes = pixel_data.len(),
+                expected = pixel_size,
+                "EMF+ bitmap without all of its pixels is ignored",
+            );
+
+            return Ok(None);
         }
         let mut pixels = pixel_data;
         pixels.truncate(pixel_size);
@@ -98,7 +103,8 @@ impl DecodedBitmap {
     }
 
     /// Decodes a bitmap from a completed EMF+ object, or `None` when
-    /// the object is not an image this converter can render.
+    /// the object is not an image this converter can render, or lacks some
+    /// of its pixels.
     pub(crate) fn from_object(
         object: EmfPlusObjectData,
     ) -> Result<Option<Self>, PlayError> {
@@ -357,7 +363,6 @@ mod tests {
             ("zero height", 2, 0, 8, 8),
             ("zero stride", 2, 1, 0, 8),
             ("stride not matching the row size", 2, 1, 12, 12),
-            ("truncated pixel data", 2, 1, 8, 4),
         ];
 
         for (name, width, height, stride, data_len) in cases {
@@ -370,6 +375,23 @@ mod tests {
             );
 
             assert!(DecodedBitmap::from_object(object).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_bitmap_without_all_of_its_pixels_is_ignored() {
+        for (data_len, is_complete) in [(0, false), (7, false), (8, true)] {
+            let object = bitmap_object_with(
+                PixelFormat::PixelFormat32bppARGB,
+                2,
+                1,
+                8,
+                &vec![0; data_len],
+            );
+            let bitmap = DecodedBitmap::from_object(object)
+                .unwrap_or_else(|err| panic!("{data_len} bytes: {err}"));
+
+            assert_eq!(bitmap.is_some(), is_complete, "{data_len} bytes");
         }
     }
 

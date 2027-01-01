@@ -1,13 +1,13 @@
 //! Reassembly of continued EmfPlusObject records (MS-EMFPLUS 2.3.5.1).
 //!
 //! An object definition larger than 64 KB spans a series of
-//! EmfPlusObject records. Every record of the series carries the C
-//! flag except the final one, and the object data of every record in
-//! the series (including the final one) starts with the 4-byte
-//! TotalObjectSize field. This matches the behavior of GDI+ output and
-//! of the LibreOffice reader; the specification text is ambiguous
-//! about the final record but its C flag definition ("never set in the
-//! final record") settles the termination rule.
+//! EmfPlusObject records, and the object data of every record in the
+//! series (including the final one) starts with the 4-byte
+//! TotalObjectSize field. The C flag marks the records of the series.
+//! By its definition, it is "never set in the final record", but the
+//! files that GDI+ writes set it there as well. The series therefore
+//! ends with a record without the flag, or once it holds as many bytes
+//! as the TotalObjectSize field declares.
 
 use crate::{
     imports::*,
@@ -16,15 +16,6 @@ use crate::{
         records::EmfPlusObject,
     },
 };
-
-/// A continued object under reassembly.
-#[derive(Clone, Debug)]
-struct PendingObject {
-    object_type: crate::parser::emf_plus::ObjectType,
-    object_id: u8,
-    total_object_size: usize,
-    data: Vec<u8>,
-}
 
 /// Combines EmfPlusObject records into typed object data, reassembling
 /// continued objects along the way.
@@ -35,34 +26,14 @@ struct PendingObject {
 #[derive(Clone, Debug, Default)]
 pub struct EmfPlusObjectAssembler {
     pending: Option<PendingObject>,
-    // The TotalObjectSize of the discarded objects by their type and index.
-    // The rest of their fragments can still come.
-    discarded: BTreeMap<(crate::parser::emf_plus::ObjectType, u8), usize>,
+    // The series that ended, by the type and the index of their objects. More
+    // of their fragments can still come.
+    ended: BTreeMap<(crate::parser::emf_plus::ObjectType, u8), EndedSeries>,
 }
 
 impl EmfPlusObjectAssembler {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Whether `record` is one of the remaining fragments of a discarded
-    /// object. The first fragment, which starts with the version of the
-    /// object, begins a new series instead.
-    fn belongs_to_discarded(&self, record: &EmfPlusObject) -> bool {
-        let key = (record.object_type, record.object_id);
-        let Some(discarded_size) = self.discarded.get(&key) else {
-            return false;
-        };
-
-        strip_total_object_size(&record.object_data).is_ok_and(
-            |(total_object_size, fragment)| {
-                let is_first =
-                    EmfPlusGraphicsVersion::parse(&mut &fragment[..])
-                        .is_ok_and(|(v, _)| v.validate_signature().is_ok());
-
-                total_object_size == *discarded_size && !is_first
-            },
-        )
     }
 
     /// Drops the fragments of an incomplete object. Call it for every
@@ -75,11 +46,19 @@ impl EmfPlusObjectAssembler {
                 object_id = pending.object_id,
                 "incomplete continued EMF+ object is discarded",
             );
-            self.discarded.insert(
-                (pending.object_type, pending.object_id),
-                pending.total_object_size,
-            );
+            self.end_series(&pending);
         }
+    }
+
+    /// Lets the fragments of `object` that still come be skipped.
+    fn end_series(&mut self, object: &PendingObject) {
+        self.ended.insert(
+            (object.object_type, object.object_id),
+            EndedSeries {
+                total_object_size: Some(object.total_object_size),
+                version: object.data.first_chunk().copied(),
+            },
+        );
     }
 
     /// Whether a continued object is still waiting for its final
@@ -91,8 +70,8 @@ impl EmfPlusObjectAssembler {
 
     /// Consumes one EmfPlusObject record. Returns the completed typed
     /// object and its table index, or `None` when the record is a
-    /// non-final fragment of a continued object or any fragment of a
-    /// discarded one.
+    /// non-final fragment of a continued object or any fragment of one
+    /// that is discarded or already complete.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -105,24 +84,23 @@ impl EmfPlusObjectAssembler {
     {
         // The specification requires the records of a continued object to
         // be contiguous, so another object abandons the series.
-        if self.pending.as_ref().is_some_and(|pending| {
-            pending.object_type != record.object_type
-                || pending.object_id != record.object_id
-        }) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.is_continued_by(record))
+        {
             self.discard_pending();
         }
 
-        if self.pending.is_none() && self.belongs_to_discarded(record) {
+        let key = (record.object_type, record.object_id);
+
+        if self.pending.is_none()
+            && self.ended.get(&key).is_some_and(|ended| ended.contains(record))
+        {
             return Ok(None);
         }
 
-        if record.continuable {
-            self.push_fragment(record)?;
-
-            return Ok(None);
-        }
-
-        let Some(pending) = self.pending.take() else {
+        if !record.continuable && self.pending.is_none() {
             // The common case: a self-contained object record.
             let object_data = EmfPlusObjectData::parse(
                 record.object_type,
@@ -130,67 +108,118 @@ impl EmfPlusObjectAssembler {
             )?;
 
             return Ok(Some((record.object_id, object_data)));
-        };
+        }
 
         // The final fragment also starts with TotalObjectSize.
-        let mut data = pending.data;
-        data.extend_from_slice(strip_total_object_size(&record.object_data)?.1);
+        let (total_object_size, fragment) =
+            strip_total_object_size(&record.object_data).inspect_err(|_| {
+                self.ended.insert(key, EndedSeries {
+                    total_object_size: None,
+                    version: None,
+                });
+            })?;
+        let mut pending = self.pending.take().unwrap_or(PendingObject {
+            object_type: record.object_type,
+            object_id: record.object_id,
+            total_object_size,
+            data: vec![],
+        });
+        pending.data.extend_from_slice(fragment);
+
+        if record.continuable && pending.data.len() < pending.total_object_size
+        {
+            self.pending = Some(pending);
+
+            return Ok(None);
+        }
+
+        self.end_series(&pending);
 
         // A series that ends short of the declared size lost at least
         // one fragment; typing the partial buffer would hand a
         // silently corrupted object to the consumer.
-        if data.len() < pending.total_object_size {
-            return Err(crate::parser::ParseError::UnexpectedPattern {
-                cause: alloc::format!(
-                    "continued EMF+ object is incomplete: {} of {} bytes",
-                    data.len(),
-                    pending.total_object_size,
-                )
-                .into(),
-            });
-        }
+        crate::parser::ParseError::expect_le(
+            "TotalObjectSize",
+            pending.total_object_size,
+            pending.data.len(),
+        )?;
 
         // Alignment padding of the fragment records can leave the
         // accumulated buffer slightly larger than the declared size.
-        data.truncate(pending.total_object_size);
+        pending.data.truncate(pending.total_object_size);
 
-        let object_data = EmfPlusObjectData::parse(pending.object_type, &data)?;
+        let object_data =
+            EmfPlusObjectData::parse(pending.object_type, &pending.data)?;
 
         Ok(Some((pending.object_id, object_data)))
     }
+}
 
-    /// Accumulates a C-flagged fragment. A pending series is one of the
-    /// same object.
-    fn push_fragment(
-        &mut self,
-        record: &EmfPlusObject,
-    ) -> Result<(), crate::parser::ParseError> {
-        let (total_object_size, fragment) =
-            strip_total_object_size(&record.object_data)?;
+/// Identifies the fragments that are left of a series that ended.
+#[derive(Clone, Copy, Debug)]
+struct EndedSeries {
+    /// `None` if the first fragment does not hold a usable one.
+    total_object_size: Option<usize>,
+    /// The bytes that the object starts with, whether they are valid or not.
+    version: Option<[u8; 4]>,
+}
 
-        if let Some(pending) = &mut self.pending {
-            pending.data.extend_from_slice(fragment);
+impl EndedSeries {
+    /// Whether `record`, which has the same object type and index, holds one
+    /// of the fragments.
+    ///
+    /// One with the C flag that starts with the version of an object begins a
+    /// new series instead. An invalid version is recognized if the former
+    /// series had it as well.
+    fn contains(&self, record: &EmfPlusObject) -> bool {
+        let starts_with_version = |data: &[u8]| {
+            self.version.is_some_and(|version| data.starts_with(&version))
+                || EmfPlusGraphicsVersion::parse(&mut &data[..])
+                    .is_ok_and(|(v, _)| v.validate_signature().is_ok())
+        };
+        let fragment = strip_total_object_size(&record.object_data);
 
-            // The declared total bounds the accumulation even if a
-            // crafted stream repeats fragments indefinitely. The
-            // fragment payloads are exact (padding lives outside
-            // DataSize), so only the trailing 32-bit alignment of
-            // the final fragment can overshoot the total.
-            return crate::parser::ParseError::expect_le(
-                "accumulated continued object size",
-                pending.data.len() as u64,
-                (pending.total_object_size as u64).saturating_add(3),
-            );
+        if record.continuable
+            && fragment.as_ref().is_ok_and(|(_, v)| starts_with_version(v))
+        {
+            return false;
         }
 
-        self.pending = Some(PendingObject {
-            object_type: record.object_type,
-            object_id: record.object_id,
-            total_object_size,
-            data: fragment.to_vec(),
-        });
+        match self.total_object_size {
+            Some(size) => fragment.is_ok_and(|(total, _)| total == size),
+            // Only its version tells an object in a single record from them.
+            None => !starts_with_version(&record.object_data),
+        }
+    }
+}
 
-        Ok(())
+/// A continued object under reassembly.
+#[derive(Clone, Debug)]
+struct PendingObject {
+    object_type: crate::parser::emf_plus::ObjectType,
+    object_id: u8,
+    total_object_size: usize,
+    data: Vec<u8>,
+}
+
+impl PendingObject {
+    /// Whether `record` holds the next fragment of the object.
+    ///
+    /// An object with the same type and index can also follow. One in a
+    /// single record starts with its version, which is too large for a
+    /// TotalObjectSize. Another series declares its own size. A version behind
+    /// that size does not tell another series, because the data of an embedded
+    /// metafile holds versions, too. The size in a record without the C flag
+    /// is not compared, as no series starts there.
+    fn is_continued_by(&self, record: &EmfPlusObject) -> bool {
+        self.object_type == record.object_type
+            && self.object_id == record.object_id
+            && strip_total_object_size(&record.object_data).is_ok_and(
+                |(total_object_size, _)| {
+                    !record.continuable
+                        || total_object_size == self.total_object_size
+                },
+            )
     }
 }
 
@@ -199,16 +228,9 @@ impl EmfPlusObjectAssembler {
 fn strip_total_object_size(
     object_data: &[u8],
 ) -> Result<(usize, &[u8]), crate::parser::ParseError> {
-    let Some(prefix) = object_data.get(..4) else {
-        return Err(crate::parser::ParseError::UnexpectedPattern {
-            cause: Cow::from(
-                "continued EMF+ object record has no room for TotalObjectSize",
-            ),
-        });
-    };
-
-    let total =
-        u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+    let mut fragment = object_data;
+    let total: u32 =
+        crate::parser::records::read_field(&mut fragment, &mut 0_usize)?;
 
     crate::parser::ParseError::expect_le(
         "TotalObjectSize",
@@ -216,7 +238,7 @@ fn strip_total_object_size(
         crate::parser::MAX_RECORD_BYTES,
     )?;
 
-    Ok((total as usize, &object_data[4..]))
+    Ok((total as usize, fragment))
 }
 
 #[cfg(test)]
@@ -358,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rest_of_a_discarded_object_is_skipped() {
+    fn the_rest_of_a_series_that_ended_is_skipped() {
         let whole = image_object_bytes(b"0123456789");
         let total = u32::try_from(whole.len()).unwrap().to_le_bytes();
         let fragment = |object_id, continuable, part: &[u8]| {
@@ -380,6 +402,11 @@ mod tests {
             (
                 "A rest that is too short for a version",
                 vec![first(3), None, fragment(3, false, &whole[35..])],
+                &[],
+            ),
+            (
+                "A first fragment without the C flag",
+                vec![first(3), None, fragment(3, false, &whole[..10])],
                 &[],
             ),
             (
@@ -408,6 +435,26 @@ mod tests {
                 "Another object in between",
                 vec![first(3), None, first(9), second(9), last(9), last(3)],
                 &[9],
+            ),
+            (
+                "More data behind a complete object",
+                vec![
+                    first(3),
+                    fragment(3, true, &whole[10..]),
+                    fragment(3, true, &[7; 8]),
+                    fragment(3, false, &[0; 4]),
+                ],
+                &[3],
+            ),
+            (
+                "The same series behind a complete object",
+                vec![
+                    first(3),
+                    fragment(3, true, &whole[10..]),
+                    first(3),
+                    fragment(3, true, &whole[10..]),
+                ],
+                &[3, 3],
             ),
         ];
 
@@ -481,17 +528,56 @@ mod tests {
     }
 
     #[test]
-    fn fragments_exceed_the_total_size_only_by_their_alignment() {
-        for (excess, is_accepted) in [(3, true), (4, false)] {
-            let fragment = |len: usize| {
-                [&10_u32.to_le_bytes()[..], &vec![0; len]].concat()
-            };
+    fn a_series_ends_once_the_object_is_complete() {
+        let whole = image_object_bytes(b"0123456789");
+        let total = u32::try_from(whole.len()).unwrap().to_le_bytes();
+        // The data behind the object, which is not a part of it.
+        let padded = [&whole[..], &[0xEE; 7]].concat();
+        let len = whole.len();
+
+        // (description, whether each fragment has the C flag, and its part
+        // of the data)
+        let cases = [
+            ("No C flag at the end", vec![(true, 0..9), (false, 9..len)]),
+            ("Only C flags", vec![(true, 0..9), (true, 9..len)]),
+            ("A single fragment", vec![(true, 0..len)]),
+            ("Padding", vec![(true, 0..9), (true, 9..len + 3)]),
+            ("Padding, no C flag", vec![(true, 0..9), (false, 9..len + 3)]),
+            ("More data", vec![(true, 0..len - 1), (true, len - 1..len + 7)]),
+        ];
+
+        for (desc, fragments) in cases {
             let mut assembler = EmfPlusObjectAssembler::new();
-            assembler.push(&object_record(true, fragment(10))).unwrap();
+            let count = fragments.len();
+            let mut objects = vec![];
 
-            let result = assembler.push(&object_record(true, fragment(excess)));
+            for (continuable, part) in fragments {
+                let data = [&total, &padded[part]].concat();
+                let record = object_record(continuable, data);
+                objects.push(assembler.push(&record).unwrap());
+            }
 
-            assert_eq!(result.is_ok(), is_accepted, "{excess} bytes");
+            let object = objects.pop().unwrap();
+            assert!(objects.iter().all(Option::is_none), "{desc}");
+            assert!(!assembler.is_pending(), "{desc}");
+
+            let Some((3, objects::EmfPlusObjectData::Image(image))) = object
+            else {
+                panic!("{desc}: no image behind {count} fragments");
+            };
+            assert!(
+                matches!(
+                    &image.image_data,
+                    objects::EmfPlusImageData::Bitmap(bitmap) if matches!(
+                        &bitmap.bitmap_data,
+                        objects::EmfPlusBitmapContent::Compressed {
+                            compressed_image_data,
+                            ..
+                        } if compressed_image_data == b"0123456789",
+                    ),
+                ),
+                "{desc}: {image:?}",
+            );
         }
     }
 
@@ -553,6 +639,13 @@ mod tests {
         assembler.push(&object_record(true, fragment_1)).unwrap();
 
         assert!(assembler.push(&object_record(false, fragment_2)).is_err());
+
+        // The rest of the data comes too late.
+        let mut rest = total.to_le_bytes().to_vec();
+        rest.extend_from_slice(&whole[whole.len() - 3..]);
+        let object = assembler.push(&object_record(false, rest));
+
+        assert!(matches!(object, Ok(None)), "{object:?}");
     }
 
     #[test]
@@ -561,5 +654,184 @@ mod tests {
         let record = object_record(true, vec![0x01, 0x02]);
 
         assert!(assembler.push(&record).is_err());
+    }
+
+    #[test]
+    fn another_object_ends_a_series_with_the_same_index() {
+        let fragment = |whole: &[u8], part: &[u8]| {
+            let total = u32::try_from(whole.len()).unwrap();
+
+            [&total.to_le_bytes(), part].concat()
+        };
+        let abandoned = image_object_bytes(&[b'A'; 30]);
+        let first = object_record(true, fragment(&abandoned, &abandoned[..40]));
+        let whole = image_object_bytes(&[b'B'; 50]);
+
+        // (description, records of the other object)
+        let cases = [
+            ("In one record", vec![object_record(false, whole.clone())]),
+            ("In several records", vec![
+                object_record(true, fragment(&whole, &whole[..44])),
+                object_record(true, fragment(&whole, &whole[44..])),
+            ]),
+        ];
+
+        for (desc, records) in cases {
+            let mut assembler = EmfPlusObjectAssembler::new();
+            assert!(assembler.push(&first).unwrap().is_none(), "{desc}");
+
+            let objects: Vec<_> = records
+                .iter()
+                .filter_map(|record| {
+                    assembler
+                        .push(record)
+                        .unwrap_or_else(|err| panic!("{desc}: {err}"))
+                })
+                .collect();
+
+            let [(3, object)] = objects.as_slice() else {
+                panic!("{desc}: {objects:?}");
+            };
+            let expected =
+                EmfPlusObjectData::parse(records[0].object_type, &whole);
+
+            assert_eq!(
+                format!("{object:?}"),
+                format!("{:?}", expected.unwrap()),
+                "{desc}",
+            );
+        }
+    }
+
+    #[test]
+    fn a_series_can_follow_another_one_of_the_same_size() {
+        // The last two are not versions of GDI+.
+        for version in [0xDBC0_1001_u32, 0xDBC0_1002, 1, 0] {
+            let image = |payload: &[u8; 6]| {
+                let mut whole = image_object_bytes(payload);
+                whole[..4].copy_from_slice(&version.to_le_bytes());
+                whole
+            };
+            let fragment = |part: &[u8]| {
+                let total = 34_u32.to_le_bytes();
+                Some(object_record(true, [&total, part].concat()))
+            };
+            let (former, latter) = (image(b"former"), image(b"latter"));
+
+            // The former series is complete, or `None` for a record of
+            // another type that ends it.
+            for end in [fragment(&former[20..]), None] {
+                let desc = format!("{version:#X}, {}", end.is_some());
+                let count = if end.is_some() { 2 } else { 1 };
+                let mut assembler = EmfPlusObjectAssembler::new();
+                let mut objects = vec![];
+
+                for record in [
+                    fragment(&former[..20]),
+                    end,
+                    fragment(&latter[..20]),
+                    fragment(&latter[20..]),
+                ] {
+                    if let Some(record) = record {
+                        objects.extend(assembler.push(&record).unwrap());
+                    } else {
+                        assembler.discard_pending();
+                    }
+                }
+
+                assert_eq!(objects.len(), count, "{desc}");
+
+                let (_, EmfPlusObjectData::Image(image)) = &objects[count - 1]
+                else {
+                    panic!("{desc}: {objects:?}");
+                };
+                assert!(
+                    matches!(
+                        &image.image_data,
+                        objects::EmfPlusImageData::Bitmap(bitmap) if matches!(
+                            &bitmap.bitmap_data,
+                            objects::EmfPlusBitmapContent::Compressed {
+                                compressed_image_data,
+                                ..
+                            } if compressed_image_data == b"latter",
+                        ),
+                    ),
+                    "{desc}: {image:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_series_without_a_usable_start_is_skipped() {
+        let too_large = (crate::parser::MAX_RECORD_BYTES + 1).to_le_bytes();
+        let whole = image_object_bytes(b"0123456789");
+        let total = u32::try_from(whole.len()).unwrap().to_le_bytes();
+        let object = [object_record(false, whole.clone())];
+        let series = [
+            object_record(true, [&total, &whole[..12]].concat()),
+            object_record(false, [&total, &whole[12..]].concat()),
+        ];
+
+        // (description, data of the first record, TotalObjectSize of the rest)
+        let cases = [
+            ("Too large", [&too_large, &whole[..12]].concat(), too_large),
+            ("Too short", vec![0; 3], total),
+        ];
+
+        for (desc, start, rest_total) in cases {
+            for value in [0xFF, 0x01, 0x00] {
+                let rest = [&rest_total[..], &[value; 40]].concat();
+
+                // The next object is read again, whatever its records are.
+                for next in [&object[..], &series] {
+                    let desc = format!("{desc}, {value:#04X}, {}", next.len());
+                    let mut assembler = EmfPlusObjectAssembler::new();
+                    let start = object_record(true, start.clone());
+                    assert!(assembler.push(&start).is_err(), "{desc}");
+
+                    for continuable in [true, false] {
+                        let rest = object_record(continuable, rest.clone());
+                        let object = assembler.push(&rest);
+                        assert!(
+                            matches!(object, Ok(None)),
+                            "{desc}: {object:?}"
+                        );
+                    }
+
+                    let objects = next
+                        .iter()
+                        .filter_map(|record| assembler.push(record).unwrap());
+                    assert_eq!(objects.count(), 1, "{desc}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_fragment_ends_the_series() {
+        let whole = image_object_bytes(b"0123456789");
+        let total = u32::try_from(whole.len()).unwrap();
+        let fragment = |data: &[u8]| [&total.to_le_bytes(), data].concat();
+        let (first, last) = (&whole[..12], &whole[whole.len() - 4..]);
+
+        for damaged in [vec![0; 3], u32::MAX.to_le_bytes().to_vec()] {
+            for continuable in [true, false] {
+                let desc = format!("{damaged:?}, {continuable}");
+                let mut assembler = EmfPlusObjectAssembler::new();
+                let mut push = |continuable, data| {
+                    assembler.push(&object_record(continuable, data))
+                };
+
+                assert!(push(true, fragment(first)).unwrap().is_none());
+                assert!(push(continuable, damaged.clone()).is_err(), "{desc}");
+                // The rest of the series does not start another one.
+                let rest = push(true, fragment(last)).unwrap();
+                assert!(rest.is_none(), "{desc}: {rest:?}");
+                // An object of its own is not taken for a fragment.
+                let object = push(false, whole.clone());
+                assert!(matches!(object, Ok(Some(_))), "{desc}: {object:?}");
+            }
+        }
     }
 }

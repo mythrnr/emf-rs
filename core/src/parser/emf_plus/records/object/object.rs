@@ -91,7 +91,9 @@ impl EmfPlusObject {
 
         let object_id = crate::parser::emf_plus::records::object_id(flags);
 
-        crate::parser::ParseError::expect_le("ObjectID", object_id, 63)?;
+        crate::parser::ParseError::expect_in_range(
+            "ObjectID", object_id, 0, 63,
+        )?;
 
         let remaining = data_size.remaining_bytes();
         let object_data = read_bytes_field(buf, &mut data_size, remaining)?;

@@ -133,9 +133,10 @@ impl EmfPlusSetTSGraphics {
         let render_origin_y: i16 = read_field(buf, &mut data_size)?;
         let text_contrast: u16 = read_field(buf, &mut data_size)?;
 
-        crate::parser::ParseError::expect_le(
+        crate::parser::ParseError::expect_in_range(
             "TextContrast",
             text_contrast,
+            0,
             12,
         )?;
 
