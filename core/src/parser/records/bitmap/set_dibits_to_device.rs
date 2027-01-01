@@ -86,7 +86,9 @@ impl EMR_SETDIBITSTODEVICE {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            bitmap::{read_color_usage, read_optional_bitmap},
+            bitmap::{
+                check_bitmap_lengths, read_color_usage, read_optional_bitmap,
+            },
             consume_remaining_bytes, read_field, read_with,
         };
 
@@ -111,19 +113,10 @@ impl EMR_SETDIBITSTODEVICE {
         let i_start_scan = read_field(buf, &mut size)?;
         let c_scans = read_field(buf, &mut size)?;
 
-        // Defense in depth: reject byte-count fields that exceed the
-        // record-size cap before they reach
-        // `read_bytes_field`.
-        crate::parser::ParseError::expect_le(
-            "cb_bmi_src",
-            cb_bmi_src,
-            crate::parser::MAX_RECORD_BYTES,
-        )?;
-        crate::parser::ParseError::expect_le(
-            "cb_bits_src",
-            cb_bits_src,
-            crate::parser::MAX_RECORD_BYTES,
-        )?;
+        check_bitmap_lengths(&[
+            ("cb_bmi_src", cb_bmi_src),
+            ("cb_bits_src", cb_bits_src),
+        ])?;
 
         let (usage_src, bmi_src, bits_src) = read_optional_bitmap(
             buf,

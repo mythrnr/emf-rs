@@ -45,9 +45,9 @@ When adding or changing a parser or a player method:
   counts of multi-polygon records also with
   `check_polygon_point_count_sum`. Check EMF+ count fields with
   `check_element_count`.
-- Bitmap records reject `cb_bmi_src` / `cb_bits_src` (and the mask
-  variants) above `MAX_RECORD_BYTES` before the value reaches
-  `read_bytes_field`.
+- Bitmap records check `cb_bmi_src` / `cb_bits_src` (and the mask
+  variants) with `check_bitmap_lengths`, which rejects values above
+  `MAX_RECORD_BYTES`, before they reach `read_bytes_field`.
 - The time and memory that `SVGPlayer` spends on a record must be
   proportional to the size of that record, or to state that the record
   consumes: the records that draw a path emit it once and clear it.
