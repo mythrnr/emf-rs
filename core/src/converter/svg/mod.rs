@@ -881,8 +881,13 @@ impl SVGPlayer {
             .set("dominant-baseline", text_baseline(alignment))
             .set("fill", color)
             .add(Node::new_text(string));
-        let (text, styles) =
-            font.set_props(&self.context, text, &point, placement);
+        let (text, styles) = font.set_props(
+            &self.context,
+            graphics_mode,
+            text,
+            &point,
+            placement,
+        );
         let text = text.set("style", styles.join(""));
 
         self.push_element(record_number, text);

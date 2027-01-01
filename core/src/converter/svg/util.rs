@@ -1,5 +1,3 @@
-// use wmf_core::parser::*;
-
 use crate::converter::{svg::*, *};
 
 impl LogFont {
@@ -10,11 +8,35 @@ impl LogFont {
     /// Unit of the angles of a font.
     const TENTHS_PER_DEGREE: f64 = 10.0;
 
+    /// Returns the angles of the baseline and of the characters, which grow
+    /// counterclockwise on the device.
+    fn angles(
+        &self,
+        ctx: &PlaybackDeviceContext,
+        graphics_mode: GraphicsMode,
+    ) -> (i32, i32) {
+        match graphics_mode {
+            GraphicsMode::GM_ADVANCED => (self.escapement, self.orientation),
+            // GDI ignores the orientation in this mode. Text stays readable
+            // when the mapping flips an axis, but turns the other way.
+            GraphicsMode::GM_COMPATIBLE => {
+                let angle = if ctx.is_page_mirrored() {
+                    self.escapement.saturating_neg()
+                } else {
+                    self.escapement
+                };
+
+                (angle, angle)
+            }
+        }
+    }
+
     /// Applies the font to a `text` element at `point`. `placement` is the
     /// transform of the text as a whole, around the turn of the font.
     pub fn set_props(
         &self,
         ctx: &PlaybackDeviceContext,
+        graphics_mode: GraphicsMode,
         mut elem: Node,
         point: &wmf_core::parser::PointL,
         placement: Option<String>,
@@ -42,10 +64,12 @@ impl LogFont {
             }
         };
 
-        if self.escapement != 0 {
+        let (escapement, orientation) = self.angles(ctx, graphics_mode);
+
+        if escapement != 0 {
             transforms.push(format!(
                 "rotate({}, {} {})",
-                -f64::from(self.escapement) / Self::TENTHS_PER_DEGREE,
+                -f64::from(escapement) / Self::TENTHS_PER_DEGREE,
                 point.x,
                 point.y
             ));
@@ -58,7 +82,7 @@ impl LogFont {
         // `orientation` is the absolute angle of the characters, and the
         // transform above has already turned them along with the baseline.
         // The rotate attribute takes what is left between the two.
-        let char_rotation = self.escapement.saturating_sub(self.orientation);
+        let char_rotation = escapement.saturating_sub(orientation);
 
         if char_rotation != 0 {
             elem = elem.set(
