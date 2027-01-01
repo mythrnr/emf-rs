@@ -202,6 +202,15 @@ impl Area {
     pub fn height(&self) -> u32 {
         self.bottom.abs_diff(self.top)
     }
+
+    pub fn moved_by(self, (x, y): (i32, i32)) -> Self {
+        Self {
+            left: self.left.saturating_add(x),
+            top: self.top.saturating_add(y),
+            right: self.right.saturating_add(x),
+            bottom: self.bottom.saturating_add(y),
+        }
+    }
 }
 
 /// The device that a metafile was recorded on, from its header.

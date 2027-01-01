@@ -1411,6 +1411,10 @@ fn a_dib_is_stretched_over_its_destination() {
             "5", "10", "80", "60",
         ]),
         ("Blended", vec![], blend(80, 60), ["5", "90", "80", "60"]),
+        // Unlike EMR_STRETCHBLT, this record merges both columns.
+        ("Blended into one column", vec![], blend(1, 60), [
+            "5", "90", "1", "60",
+        ]),
     ];
 
     for (desc, mut records, image, expected) in cases {
@@ -1430,19 +1434,20 @@ fn a_dib_is_stretched_over_its_destination() {
 
     // (description, records, image, transform)
     let cases = [
-        ("Mirrored", vec![], stretch(-4, -30), "-1 0 0 -1 5 90"),
-        ("Mirrored along x", vec![], stretch(-4, 30), "-1 0 0 1 5 90"),
+        // The pixel at the position belongs to the area.
+        ("Mirrored", vec![], stretch(-4, -30), "-1 0 0 -1 6 91"),
+        ("Mirrored along x", vec![], stretch(-4, 30), "-1 0 0 1 6 90"),
         (
             "Mirrored by the y axis pointing up",
             y_up(),
             stretch(4, 30),
-            "1 0 0 -1 5 10",
+            "1 0 0 -1 5 11",
         ),
         (
             "Mirrored by the y axis pointing up, blended",
             y_up(),
             blend(4, 30),
-            "1 0 0 -1 5 10",
+            "1 0 0 -1 5 11",
         ),
         (
             "Quarter turn",
@@ -1454,7 +1459,7 @@ fn a_dib_is_stretched_over_its_destination() {
             "Half turn",
             vec![set_world([-1.0, 0.0, 0.0, -1.0, 100.0, 100.0])],
             stretch(4, 30),
-            "-1 0 0 -1 95 10",
+            "-1 0 0 -1 96 11",
         ),
         (
             "Upright on a y axis pointing up, then turned",
@@ -1479,11 +1484,11 @@ fn a_dib_is_stretched_over_its_destination() {
     }
 
     // The bitmap is upright again when the source is mirrored as well.
-    let mut params = vec![0, 0, 100, 100, 5, 90, 2, 1, -2, -1];
+    let mut params = vec![0, 0, 100, 100, 5, 90, 1, 2, -2, -1];
     params.extend([80, 40, 120, 8, 0, SRCCOPY, -4, -30]);
     params.extend(DIB);
     let svg = draw(vec![record(EMR_STRETCHDIBITS, &params)]);
-    assert_eq!(area(&svg), ["1", "60", "4", "30"], "{svg}");
+    assert_eq!(area(&svg), ["2", "61", "4", "30"], "{svg}");
 }
 
 #[test]
@@ -1909,6 +1914,21 @@ fn extreme_coordinates_are_clamped() {
 
     for (desc, shape, expected) in cases {
         assert_eq!(area(&draw(vec![shape])), expected, "{desc}");
+    }
+
+    // (clipping region, distance that it is moved by, expected region)
+    for (region, distance, expected) in [
+        ([10, 10, 20, 20], MAX, [highest, highest, "0", "0"]),
+        ([-20, -20, -10, -10], MIN, [lowest, lowest, "0", "0"]),
+    ] {
+        let svg = draw(vec![
+            record(EMR_INTERSECTCLIPRECT, &region),
+            record(EMR_OFFSETCLIPRGN, &[distance, distance]),
+            record(EMR_RECTANGLE, &[0, 0, 9, 9]),
+        ]);
+        let definitions = svg.split("</defs>").next().unwrap();
+
+        assert_eq!(area(definitions), expected, "{svg}");
     }
 
     let svg = draw(vec![record(EMR_ELLIPSE, &[MIN, MIN, MAX, MAX])]);
@@ -2586,10 +2606,10 @@ fn a_part_of_a_dib_is_cut_out() {
     let cases = [
         ("Whole", stretch_part([0, 0, 4, 3], 3), None),
         ("Without a size", stretch_part([1, 1, 0, 0], 3), None),
-        // The rows count from the bottom, like they are stored.
+        // The rows count from the bottom, however they are stored.
         ("Bottom up", stretch_part([1, 0, 2, 1], 3), Some("1 2 2 1")),
-        ("Top down", stretch_part([1, 0, 2, 1], -3), Some("1 0 2 1")),
-        ("Mirrored", stretch_part([3, 1, -2, -1], -3), Some("1 0 2 1")),
+        ("Top down", stretch_part([1, 0, 2, 1], -3), Some("1 2 2 1")),
+        ("Mirrored", stretch_part([2, 2, -2, -1], -3), Some("1 2 2 1")),
         ("Whole, blended", blend_part([0, 0, 4, 3], 1.0, OPAQUE), None),
         ("Blended", blend_part([1, 0, 2, 1], 1.0, OPAQUE), Some("1 0 2 1")),
         (
@@ -2623,6 +2643,11 @@ fn a_part_of_a_dib_is_cut_out() {
             );
         }
     }
+
+    // A transform that mirrors the source does not mirror a blended bitmap.
+    let svg = draw(vec![blend_part([-3, -1, 2, 1], -1.0, OPAQUE)]);
+    assert_eq!(attributes(&svg, "viewBox")[1..], ["1 0 2 1"], "{svg}");
+    assert!(attributes(&svg, "transform").is_empty(), "{svg}");
 }
 
 #[test]
@@ -2787,6 +2812,21 @@ fn pattern_blt(operation: i32) -> Vec<u8> {
     record(EMR_BITBLT, &params)
 }
 
+/// Combines a DIB of two pixels, of which the left one has the first color,
+/// with the drawing within `destination` (x, y, width, height).
+fn two_pixels(
+    operation: i32,
+    [x, y, cx, cy]: [i32; 4],
+    colors: [i32; 2],
+) -> Vec<u8> {
+    let mut params = vec![0, 0, 100, 100, x, y, 0, 0, 2, 1];
+    params.extend([80, 48, 128, 4, 0, operation, cx, cy]);
+    params.extend([40, 2, 1, 1 | (1 << 16), 0, 0, 0, 0, 0, 0]);
+    params.extend(colors);
+    params.push(0x40);
+    record(EMR_STRETCHDIBITS, &params)
+}
+
 /// GDI files draw a mask in one color by inverting what is around it twice.
 #[test]
 fn a_mask_between_two_inversions_is_drawn_in_their_color() {
@@ -2795,16 +2835,6 @@ fn a_mask_between_two_inversions_is_drawn_in_their_color() {
     const SRCAND: i32 = 0x0088_00C6;
     const SRCPAINT: i32 = 0x00EE_0086;
     const WHITE: i32 = 0x00FF_FFFF;
-
-    // The left one of the two pixels has the first color.
-    let transfer = |operation: i32, colors: [i32; 2]| {
-        let mut params = vec![0, 0, 100, 100, 10, 10, 0, 0, 2, 1];
-        params.extend([80, 48, 128, 4, 0, operation, 40, 40]);
-        params.extend([40, 2, 1, 1 | (1 << 16), 0, 0, 0, 0, 0, 0]);
-        params.extend(colors);
-        params.push(0x40);
-        record(EMR_STRETCHDIBITS, &params)
-    };
 
     // (description, number of inversions, operation, colors, colors of the
     // mask, which is white where the bitmap is black)
@@ -2820,7 +2850,7 @@ fn a_mask_between_two_inversions_is_drawn_in_their_color() {
     for (desc, inversions, operation, colors, expected) in cases {
         let mut records = vec![record(EMR_SELECTOBJECT, &[GRAY_BRUSH])];
         records.extend(vec![pattern_blt(PATINVERT); inversions]);
-        records.push(transfer(operation, colors));
+        records.push(two_pixels(operation, [10, 10, 40, 40], colors));
         let svg = draw(records);
 
         assert_eq!(
@@ -3146,7 +3176,7 @@ fn bitmaps_are_clipped() {
     for (desc, picture) in [
         ("Whole", stretch_part([0, 0, 4, 3], 3)),
         ("Part", stretch_part([1, 0, 2, 1], 3)),
-        ("Mirrored", stretch_part([3, 1, -2, -1], -3)),
+        ("Mirrored", stretch_part([2, 2, -2, -1], -3)),
         ("Blended", blend_part([0, 0, 4, 3], 1.0, 0x0080_0000)),
     ] {
         let svg = draw(vec![clip(), picture]);
@@ -3644,7 +3674,8 @@ fn a_block_transfer_draws_its_source() {
         }
     }
 
-    let svg = draw(vec![stretch_blt(SRCCOPY, [4, 0, -4, 3])]);
+    let svg = draw(vec![stretch_blt(SRCCOPY, [3, 0, -4, 3])]);
+    assert_eq!(attributes(&svg, "viewBox").len(), 1, "{svg}");
     assert_eq!(
         attributes(&svg, "transform"),
         ["matrix(-1 0 0 1 45 6)"],
@@ -3658,6 +3689,14 @@ fn a_block_transfer_draws_its_source() {
     params.extend(dib_of_4_by_3(3));
     let svg = draw(vec![record(EMR_BITBLT, &params)]);
     assert_eq!(attributes(&svg, "viewBox")[1..], ["1 1 2 1"], "{svg}");
+
+    // The last column is left out when the others shrink to a single one.
+    let mut params = vec![0, 0, 100, 100, 5, 6, 1, 30, SRCCOPY, 0, 0];
+    params.extend(transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    params.extend([0, 0, 108, 40, 148, 48, 4, 3]);
+    params.extend(dib_of_4_by_3(3));
+    let svg = draw(vec![record(EMR_STRETCHBLT, &params)]);
+    assert_eq!(attributes(&svg, "viewBox")[1..], ["0 0 3 3"], "{svg}");
 }
 
 #[test]
@@ -3888,7 +3927,8 @@ fn a_blended_part_of_a_dib_counts_its_rows_from_the_bottom() {
         assert!(svg.contains("mix-blend-mode: multiply;"), "{desc}: {svg}");
     }
 
-    let svg = draw(vec![stretch_with(SRCAND, [4, 0, -4, 3], 3)]);
+    let svg = draw(vec![stretch_with(SRCAND, [3, 0, -4, 3], 3)]);
+    assert_eq!(attributes(&svg, "viewBox").len(), 1, "{svg}");
     assert_eq!(
         attributes(&svg, "transform"),
         ["matrix(-1 0 0 1 45 6)"],
@@ -3993,8 +4033,9 @@ fn the_transform_of_a_source_can_mirror_it() {
         record(EMR_STRETCHBLT, &params)
     };
     let over = |xform, source| stretch([5, 6, 40, 30], xform, source);
-    let mirrored_x = [-1.0, 0.0, 0.0, 1.0, 4.0, 0.0];
-    let mirrored_y = [1.0, 0.0, 0.0, -1.0, 0.0, 3.0];
+    // The first unit is the last pixel.
+    let mirrored_x = [-1.0, 0.0, 0.0, 1.0, 3.0, 0.0];
+    let mirrored_y = [1.0, 0.0, 0.0, -1.0, 0.0, 2.0];
     let y_up = |transfer| {
         vec![
             record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
@@ -4051,13 +4092,13 @@ fn the_transform_of_a_source_can_mirror_it() {
         ),
         (
             "Mirrored back by the size",
-            vec![over(mirrored_y, [0, 3, 4, -3])],
+            vec![over([1.0, 0.0, 0.0, -1.0, 0.0, 3.0], [0, 3, 4, -3])],
             None,
             None,
         ),
         (
             "Mirrored back by the y axis of the destination",
-            y_up(stretch([5, 64, 40, 30], mirrored_y, [0, 0, 4, 3])),
+            y_up(stretch([5, 65, 40, 30], mirrored_y, [0, 0, 4, 3])),
             None,
             None,
         ),
@@ -4076,7 +4117,7 @@ fn the_transform_of_a_source_can_mirror_it() {
                 [40, 30],
                 &BMI,
                 &[0x0001_0203, 0],
-                [-2, -1, 2, 1],
+                [-1, 0, 2, 1],
                 -1.0,
             )],
             Some("0 0 2 1"),
@@ -4128,6 +4169,139 @@ fn a_source_at_the_end_of_the_coordinates_is_not_drawn() {
         let svg = draw(vec![transfer]);
 
         assert!(!svg.contains("<image"), "{desc}: {svg}");
+    }
+}
+
+#[test]
+fn what_belongs_to_a_mirrored_transfer_moves_with_it() {
+    const PATINVERT: i32 = 0x005A_0049;
+    const SRCAND: i32 = 0x0088_00C6;
+    const SRCPAINT: i32 = 0x00EE_0086;
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+    const DESTINATION: [i32; 4] = [5, 6, 40, 30];
+
+    let y_up = [
+        record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+        record(EMR_SETWINDOWEXTEX, &[100, -100]),
+        record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+        record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+    ];
+    let inversion =
+        [record(EMR_SELECTOBJECT, &[GRAY_BRUSH]), pattern_blt(PATINVERT)];
+
+    // (description, records in front of the transfer, operation, color of
+    // the rectangle that is drawn in addition to the bitmap)
+    let cases = [
+        ("The white paper", &[][..], SRCPAINT, "#FFFFFF"),
+        ("The mask of an inversion", &inversion, SRCAND, "#808080"),
+    ];
+
+    for (desc, setup, operation, fill) in cases {
+        let transfer = two_pixels(operation, DESTINATION, [0, 0x00FF_FFFF]);
+        let svg = draw([&y_up, setup, &[transfer]].concat());
+        let rect = svg.split("<rect").nth(1).unwrap().split('>').next();
+        let rect = rect.unwrap();
+
+        // The bitmap runs from y = 95 upwards.
+        assert_eq!(
+            attributes(&svg, "transform"),
+            ["matrix(1 0 0 -1 5 95)"],
+            "{desc}: {svg}",
+        );
+        assert!(
+            rect.contains(&format!(r#"fill="{fill}" height="30""#)),
+            "{desc}: {svg}",
+        );
+        assert!(rect.ends_with(r#"width="40" x="5" y="65""#), "{desc}: {svg}",);
+    }
+}
+
+#[test]
+fn what_belongs_to_a_turned_transfer_turns_with_it() {
+    const PATINVERT: i32 = 0x005A_0049;
+    const SRCAND: i32 = 0x0088_00C6;
+    const SRCPAINT: i32 = 0x00EE_0086;
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+
+    let turn = [set_world(ROTATION)];
+    let inversion =
+        [record(EMR_SELECTOBJECT, &[GRAY_BRUSH]), pattern_blt(PATINVERT)];
+
+    // (description, records in front of the transfer, operation, color of
+    // the polygon that is drawn in addition to the bitmap)
+    let cases = [
+        ("The white paper", &[][..], SRCPAINT, "#FFFFFF"),
+        ("The mask of an inversion", &inversion, SRCAND, "#808080"),
+    ];
+
+    for (desc, setup, operation, fill) in cases {
+        let transfer = two_pixels(operation, [5, 6, 40, 30], [0, 0x00FF_FFFF]);
+        let svg = draw([&turn, setup, &[transfer]].concat());
+
+        assert_eq!(
+            attributes(&svg, "points"),
+            ["-1,7 22,39 -1,57 -25,25"],
+            "{desc}: {svg}",
+        );
+        assert_eq!(attributes(&svg, "fill"), [fill], "{desc}: {svg}");
+    }
+}
+
+/// A transform that is made of sines and cosines keeps a rest of a rotation.
+#[test]
+fn a_rest_of_a_rotation_does_not_turn_a_transfer() {
+    const REST: f32 = 1.0e-7;
+    const SRCPAINT: i32 = 0x00EE_0086;
+
+    // Copies the first row of a DIB that is stored from the top.
+    let mut params = vec![0, 0, 100, 100, 5, 6, 0, 0, 4, 1];
+    params.extend([80, 40, 120, 48, 0, SRCCOPY, 4, 1]);
+    params.extend(dib_of_4_by_3(-3));
+    let copy = record(EMR_STRETCHDIBITS, &params);
+
+    for rest in [0.0, REST, -REST] {
+        let svg = draw(vec![
+            set_world([1.0, rest, -rest, 1.0, 0.0, 0.0]),
+            copy.clone(),
+        ]);
+
+        assert_eq!(
+            attributes(&svg, "viewBox")[1..],
+            ["0 0 4 1"],
+            "{rest}: {svg}",
+        );
+    }
+
+    let half_turn = [-1.0, REST, REST, -1.0, 100.0, 100.0];
+    let svg = draw(vec![
+        set_world(half_turn),
+        stretch_with(SRCPAINT, [0, 0, 4, 3], 3),
+    ]);
+    let transform = attributes(&svg, "transform")[0];
+    assert!(transform.ends_with(" 96 95)"), "{svg}");
+
+    // (transform, position, corners of the white paper, which moves along
+    // with the bitmap)
+    let cases = [
+        (half_turn, [5, 6], "96,95 56,95 56,65 96,65"),
+        ([-1.0, REST, REST, 1.0, 100.0, 0.0], [5, 6], "96,6 56,6 56,36 96,36"),
+        ([1.0, REST, REST, -1.0, 0.0, 100.0], [5, 6], "5,95 45,95 45,65 5,65"),
+        // The coordinates end here.
+        (
+            [-1.0, 1.0e-12, 1.0e-12, -1.0, 0.0, 0.0],
+            [i32::MIN; 2],
+            "2147483647,2147483647 2147483608,2147483647 \
+             2147483608,2147483618 2147483647,2147483618",
+        ),
+    ];
+
+    for (xform, [x, y], points) in cases {
+        let svg = draw(vec![
+            set_world(xform),
+            two_pixels(SRCPAINT, [x, y, 40, 30], [0, 0x00FF_FFFF]),
+        ]);
+
+        assert_eq!(attributes(&svg, "points"), [points], "{xform:?}: {svg}");
     }
 }
 
@@ -4415,6 +4589,7 @@ fn a_transparent_bitmap_is_placed_by_its_two_rectangles() {
         ("Scaled", [40, 30], [2, 0, 2, 2], 0.5, Some("1 0 1 1")),
         ("Scaled to nothing", [40, 30], [0, 0, 2, 1], 0.2, None),
         ("The whole bitmap", [40, 30], [0; 4], 1.0, Some("0 0 2 1")),
+        ("One column", [1, 30], [0, 0, 2, 1], 1.0, Some("0 0 1 1")),
         ("No width", [0, 30], [0, 0, 2, 1], 1.0, None),
         ("No height", [40, 0], [0, 0, 2, 1], 1.0, None),
     ];
@@ -4455,7 +4630,7 @@ fn a_transparent_bitmap_is_placed_by_its_two_rectangles() {
         record(EMR_SETVIEWPORTORGEX, &[0, 100]),
         transparent(&BMI, &BITS, [0, 0, 2, 1]),
     ]);
-    assert_eq!(attributes(&svg, "transform"), ["matrix(1 0 0 -1 5 94)"]);
+    assert_eq!(attributes(&svg, "transform"), ["matrix(1 0 0 -1 5 95)"]);
 }
 
 #[test]
