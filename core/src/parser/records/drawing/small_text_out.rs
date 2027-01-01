@@ -81,8 +81,7 @@ impl EMR_SMALLTEXTOUT {
             read_field(buf, &mut size)?,
         );
 
-        let i_graphics_mode =
-            read_with(buf, &mut size, crate::parser::GraphicsMode::parse)?;
+        let i_graphics_mode = super::read_graphics_mode(buf, &mut size)?;
         let ex_scale = read_field(buf, &mut size)?;
         let ey_scale = read_field(buf, &mut size)?;
 

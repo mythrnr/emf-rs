@@ -29,8 +29,10 @@ impl RegionDataHeader {
     ) -> Result<(Self, usize), crate::parser::ParseError> {
         use crate::parser::records::{read_field, read_with};
 
+        const BYTES: u32 = 0x0000_0020;
+
         let mut consumed_bytes: usize = 0;
-        let size = read_field(buf, &mut consumed_bytes)?;
+        let size: u32 = read_field(buf, &mut consumed_bytes)?;
         let typ = read_field(buf, &mut consumed_bytes)?;
         let count_rects = read_field(buf, &mut consumed_bytes)?;
         let rgn_size = read_field(buf, &mut consumed_bytes)?;
@@ -40,15 +42,11 @@ impl RegionDataHeader {
             wmf_core::parser::RectL::parse,
         )?;
 
+        // GDI accepts a larger size, but the rectangles still come next.
         crate::parser::ParseError::expect_eq(
             "size (RegionDataHeader)",
-            size,
-            0x00000020_u32,
-        )?;
-        crate::parser::ParseError::expect_eq(
-            "type (RegionDataHeader)",
-            typ,
-            0x00000001_u32,
+            size.min(BYTES),
+            BYTES,
         )?;
 
         Ok((Self { size, typ, count_rects, rgn_size, bounds }, consumed_bytes))

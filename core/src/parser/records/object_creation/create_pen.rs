@@ -41,11 +41,7 @@ impl EMR_CREATEPEN {
             record_type as u32,
             crate::parser::RecordType::EMR_CREATEPEN as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size field",
-            size.byte_count() as u32,
-            0x0000001C_u32,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x001C)?;
 
         let ih_pen: u32 = read_field(buf, &mut size)?;
         let log_pen = read_with(buf, &mut size, crate::parser::LogPen::parse)?;

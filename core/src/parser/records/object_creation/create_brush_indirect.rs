@@ -39,11 +39,7 @@ impl EMR_CREATEBRUSHINDIRECT {
             record_type as u32,
             crate::parser::RecordType::EMR_CREATEBRUSHINDIRECT as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size field",
-            size.byte_count() as u32,
-            0x00000018_u32,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x0018)?;
 
         let ih_brush: u32 = read_field(buf, &mut size)?;
         let log_brush =

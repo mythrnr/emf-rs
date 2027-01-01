@@ -38,11 +38,7 @@ impl EMR_MODIFYWORLDTRANSFORM {
             record_type as u32,
             crate::parser::RecordType::EMR_MODIFYWORLDTRANSFORM as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size field",
-            size.byte_count() as u32,
-            0x00000024_u32,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x0024)?;
 
         let x_form = read_with(buf, &mut size, crate::parser::XForm::parse)?;
         let modify_world_transform_mode = read_with(

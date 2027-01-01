@@ -2860,6 +2860,22 @@ fn clipping_records_limit_what_is_drawn() {
             None,
         ),
         (
+            "A region that GDI cannot create",
+            vec![
+                intersect([10, 20, 40, 60]),
+                with_param(select_region(RGN_COPY, &[[0, 0, 9, 9]]), 2, 31),
+            ],
+            None,
+        ),
+        (
+            "A rectangle within a region that GDI cannot create",
+            vec![
+                intersect([10, 20, 40, 60]),
+                with_param(select_region(RGN_AND, &[[0, 0, 9, 9]]), 2, 31),
+            ],
+            simple("10 20 30 40"),
+        ),
+        (
             "A moved rectangle",
             vec![
                 intersect([10, 20, 40, 60]),
@@ -3636,14 +3652,31 @@ fn a_brush_without_a_usable_bitmap_is_not_created() {
 }
 
 #[test]
-fn a_brush_that_is_not_created_replaces_the_object_with_its_index() {
+fn an_object_that_is_not_created_replaces_the_one_with_its_index() {
+    const EMR_CREATECOLORSPACE: u32 = 0x0000_0063;
+    const EMR_CREATECOLORSPACEW: u32 = 0x0000_007A;
     const GRAY_BRUSH: i32 = i32::MIN + 2;
+    const SIGNATURE: i32 = 0x5053_4F43;
 
     let pattern = |record_type| {
         with_param(create_pattern(record_type, 0, &[0x00FF_0000, 0xFF]), 1, 3)
     };
     let indirect = |style, hatch| {
         record(EMR_CREATEBRUSHINDIRECT, &[1, style, 0x00FF_0000, hatch])
+    };
+    let color_space = |[signature, color_space_type, intent]: [i32; 3]| {
+        let mut params =
+            vec![1, signature, 0x0400, 68, color_space_type, intent];
+        params.extend([0; 12]);
+        record(EMR_CREATECOLORSPACE, &params)
+    };
+    let color_space_with_file = |file: i32| {
+        let mut params = vec![1, SIGNATURE, 0x0400, 68 + 520, 0, 1];
+        params.extend([0; 12]);
+        params.push(file);
+        // The rest of the name, dwFlags and cbData
+        params.extend([0; 129 + 2]);
+        record(EMR_CREATECOLORSPACEW, &params)
     };
     let cases = [
         ("DIB with an unknown Usage", pattern(EMR_CREATEDIBPATTERNBRUSHPT)),
@@ -3653,6 +3686,13 @@ fn a_brush_that_is_not_created_replaces_the_object_with_its_index() {
         ("Unknown style of 4 bytes", indirect(0x0001_0000, 0)),
         ("BS_PATTERN without a pattern", indirect(3, 0)),
         ("Unknown hatch", indirect(2, 12)),
+        ("Color space without a signature", color_space([0, 0, 1])),
+        ("Unknown type of a color space", color_space([SIGNATURE, 1, 1])),
+        ("Unknown intent of a color space", color_space([SIGNATURE, 0, 0])),
+        (
+            "Half of a surrogate pair in the file of a color space",
+            color_space_with_file(0xD800),
+        ),
     ];
 
     for (desc, create) in cases {
@@ -3726,6 +3766,259 @@ fn a_record_that_sets_an_unknown_mode_is_ignored() {
 
     for record in ignored {
         assert_eq!(draw_behind(record.clone()), expected, "{record:?}");
+    }
+}
+
+#[test]
+fn a_record_with_an_unknown_value_is_ignored() {
+    const EMR_SETCOLORADJUSTMENT: u32 = 0x0000_0017;
+    const EMR_SELECTPALETTE: u32 = 0x0000_0030;
+    const EMR_RESIZEPALETTE: u32 = 0x0000_0033;
+    const EMR_EXTFLOODFILL: u32 = 0x0000_0035;
+    const EMR_GRADIENTFILL: u32 = 0x0000_0076;
+    const EMR_COLORMATCHTOTARGETW: u32 = 0x0000_0079;
+    const AREA: [[i32; 4]; 1] = [[0, 0, 90, 90]];
+
+    let region = |mode| select_region(mode, &[[90, 90, 91, 91]]);
+    let adjust = |index: usize, value: u16| {
+        let mut fields =
+            [24, 0, 0, 10_000, 10_000, 10_000, 0, 10_000, 0, 0, 0, 0_u16];
+        fields[index] = value;
+        let bytes: Vec<u8> =
+            fields.into_iter().flat_map(u16::to_le_bytes).collect();
+        record(EMR_SETCOLORADJUSTMENT, &packed(&bytes))
+    };
+    let cases = [
+        ("Lowest mode of EMR_EXTSELECTCLIPRGN", region(0)),
+        ("Highest mode of EMR_EXTSELECTCLIPRGN", region(6)),
+        ("Region to fill", {
+            with_param(draw_region(EMR_FILLRGN, &[1], &AREA), 6, 31)
+        }),
+        ("Region to frame", {
+            with_param(draw_region(EMR_FRAMERGN, &[1, 1, 1], &AREA), 8, 31)
+        }),
+        ("Region to invert", {
+            with_param(draw_region(EMR_INVERTRGN, &[], &AREA), 5, 31)
+        }),
+        ("Region to paint", {
+            with_param(draw_region(EMR_PAINTRGN, &[], &AREA), 5, 31)
+        }),
+        ("Lowest mode of EMR_SELECTCLIPPATH", record(EMR_SELECTCLIPPATH, &[0])),
+        (
+            "Highest mode of EMR_SELECTCLIPPATH",
+            record(EMR_SELECTCLIPPATH, &[6]),
+        ),
+        ("State that is not saved", record(EMR_RESTOREDC, &[0])),
+        ("State that is not relative", record(EMR_RESTOREDC, &[1])),
+        ("Viewport", record(EMR_SCALEVIEWPORTEXTEX, &[2, 1, 2, 0])),
+        ("Window", record(EMR_SCALEWINDOWEXTEX, &[0, 1, 2, 1])),
+        ("EMR_SELECTOBJECT", record(EMR_SELECTOBJECT, &[0])),
+        ("EMR_DELETEOBJECT", record(EMR_DELETEOBJECT, &[0])),
+        ("EMR_SELECTPALETTE", record(EMR_SELECTPALETTE, &[0])),
+        ("EMR_RESIZEPALETTE", record(EMR_RESIZEPALETTE, &[1, 0x0401])),
+        (
+            "Point of EMR_POLYDRAW",
+            record(EMR_POLYDRAW, &[0, 0, 9, 9, 2, 1, 2, 3, 4, 0x0706]),
+        ),
+        (
+            "Point of EMR_POLYDRAW16",
+            record(EMR_POLYDRAW16, &[0, 0, 9, 9, 2, 1, 2, 0x0706]),
+        ),
+        ("EMR_EXTFLOODFILL", record(EMR_EXTFLOODFILL, &[1, 2, 0, 2])),
+        ("EMR_GRADIENTFILL", record(EMR_GRADIENTFILL, &[0, 0, 9, 9, 0, 0, 3])),
+        (
+            "EMR_COLORMATCHTOTARGETW",
+            record(EMR_COLORMATCHTOTARGETW, &[0, 0, 0, 0]),
+        ),
+        ("Size of the color adjustment", adjust(0, 28)),
+        ("Illuminant", adjust(2, 9)),
+        ("Gamma", adjust(3, 2_499)),
+        ("Reference black", adjust(6, 4_001)),
+        ("Reference white", adjust(7, 5_999)),
+        ("Contrast", adjust(8, 101)),
+    ];
+    let draw_behind = |ignored: Vec<u8>| {
+        draw(vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[200, 200]),
+            create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, 0, &[0, 0x00FF_FFFF]),
+            record(EMR_SAVEDC, &[]),
+            record(EMR_BEGINPATH, &[]),
+            record(EMR_RECTANGLE, &[10, 10, 50, 50]),
+            record(EMR_ENDPATH, &[]),
+            ignored,
+            // The first field of some of the records is the index as well.
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_FILLPATH, &[0, 0, 100, 100]),
+            record(EMR_POLYGON, &[0, 0, 90, 90, 3, 0, 0, 90, 0, 0, 90]),
+        ])
+    };
+    // The position does not matter to the shapes.
+    let expected = draw_behind(record(EMR_MOVETOEX, &[0, 0]));
+
+    for (desc, record) in cases {
+        assert_eq!(draw_behind(record), expected, "{desc}");
+    }
+}
+
+#[test]
+fn a_value_that_gdi_does_not_look_at_is_accepted() {
+    const EMR_CREATEPALETTE: u32 = 0x0000_0031;
+    const EMR_PIXELFORMAT: u32 = 0x0000_0068;
+    const RESERVED: core::ops::Range<usize> = 58..60;
+    const VERSION: core::ops::Range<usize> = 44..48;
+
+    let region = || select_region(RGN_COPY, &[[10, 10, 50, 50]]);
+    // (description, records with and without the value)
+    let cases = [
+        ("Type of a region", with_param(region(), 3, 0), region()),
+        ("Larger size of a region", with_param(region(), 2, 36), region()),
+        (
+            "Version of a palette",
+            record(EMR_CREATEPALETTE, &[1, 0x0001_0200, 0]),
+            record(EMR_CREATEPALETTE, &[1, 0x0001_0300, 0]),
+        ),
+        (
+            "Version of a pixel format",
+            record(EMR_PIXELFORMAT, &[40, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            record(EMR_PIXELFORMAT, &[0x0001_0028, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ),
+    ];
+    let rectangle = || record(EMR_RECTANGLE, &[0, 0, 90, 90]);
+
+    for (desc, other, known) in cases {
+        assert_eq!(
+            draw(vec![other, rectangle()]),
+            draw(vec![known, rectangle()]),
+            "{desc}",
+        );
+    }
+
+    let records = [rectangle(), record(EMR_EOF, &[0, 0])];
+    let expected = draw(vec![rectangle()]).into_bytes();
+
+    for (desc, range) in [("Reserved", RESERVED), ("Version", VERSION)] {
+        let mut data = emf_binary(100, 100, &records);
+        data[range].fill(7);
+
+        assert_eq!(
+            convert_to_svg(data.as_slice()).expect("conversion failed"),
+            expected,
+            "{desc}",
+        );
+    }
+}
+
+#[test]
+fn what_follows_the_fields_of_a_record_is_ignored() {
+    const EMR_SETMAPPERFLAGS: u32 = 0x0000_0010;
+    const EMR_SETCOLORADJUSTMENT: u32 = 0x0000_0017;
+    const EMR_SELECTPALETTE: u32 = 0x0000_0030;
+    const EMR_FLATTENPATH: u32 = 0x0000_0041;
+    const EMR_WIDENPATH: u32 = 0x0000_0042;
+    const EMR_SETICMMODE: u32 = 0x0000_0062;
+    const EMR_SETCOLORSPACE: u32 = 0x0000_0064;
+    const EMR_COLORCORRECTPALETTE: u32 = 0x0000_006F;
+    const EMR_SETLAYOUT: u32 = 0x0000_0073;
+
+    let color_adjustment: Vec<u8> =
+        [24, 0, 0, 10_000, 10_000, 10_000, 0, 10_000, 0, 0, 0, 0_u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+    let records = [
+        record(EMR_SETMAPPERFLAGS, &[1]),
+        record(EMR_SETCOLORADJUSTMENT, &packed(&color_adjustment)),
+        record(EMR_SELECTPALETTE, &[1]),
+        record(EMR_COLORCORRECTPALETTE, &[1, 0, 1, 0]),
+        record(EMR_SETCOLORSPACE, &[1]),
+        record(EMR_SETICMMODE, &[1]),
+        record(EMR_SETLAYOUT, &[0]),
+        record(EMR_SETARCDIRECTION, &[2]),
+        record(EMR_BEGINPATH, &[]),
+        record(EMR_ABORTPATH, &[]),
+        record(EMR_BEGINPATH, &[]),
+        record(EMR_LINETO, &[9, 0]),
+        record(EMR_LINETO, &[9, 9]),
+        record(EMR_CLOSEFIGURE, &[]),
+        record(EMR_ENDPATH, &[]),
+        record(EMR_FLATTENPATH, &[]),
+        record(EMR_WIDENPATH, &[]),
+        record(EMR_STROKEPATH, &[0, 0, 100, 100]),
+        record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+        record(EMR_SETPOLYFILLMODE, &[2]),
+        record(EMR_SETTEXTCOLOR, &[0x0000_00FF]),
+        set_world(ROTATION),
+        modify_world([2.0, 0.0, 0.0, 2.0, 0.0, 0.0], MWT_RIGHTMULTIPLY),
+        record(EMR_CREATEPEN, &[1, 0, 3, 0, 0x00FF_0000]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0x0000_FF00, 0]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_SAVEDC, &[]),
+        record(EMR_RESTOREDC, &[-1]),
+        record(EMR_RECTANGLE, &[10, 10, 50, 50]),
+        text(1, 2),
+    ];
+    let expected = draw(records.to_vec());
+
+    for index in 0..records.len() {
+        let mut records = records.to_vec();
+        let longer = &mut records[index];
+        longer.extend([0xEE; 4]);
+        let size = u32::try_from(longer.len()).expect("too long");
+        longer[4..8].copy_from_slice(&size.to_le_bytes());
+
+        assert_eq!(draw(records), expected, "record {index}");
+    }
+}
+
+#[test]
+fn half_of_a_surrogate_pair_in_text_is_replaced() {
+    let bytes = [0x00, 0xD8, b'i', 0];
+    let svg = draw(vec![poly_text(EMR_POLYTEXTOUTW, &[(1, 2, 2, &bytes)])]);
+
+    assert_eq!(texts(&svg), [("1", "2", "\u{FFFD}i")], "{svg}");
+}
+
+#[test]
+fn text_with_an_unknown_graphics_mode_is_drawn_in_the_advanced_one() {
+    let small = [0x69_u8, 0x48];
+    let records = [
+        ("EMR_EXTTEXTOUTA", with_param(text(1, 2), 11, 0)),
+        ("EMR_EXTTEXTOUTW", text(1, 2)),
+        ("EMR_POLYTEXTOUTA", poly_text(EMR_POLYTEXTOUTA, &[(1, 2, 2, &small)])),
+        (
+            "EMR_POLYTEXTOUTW",
+            poly_text(EMR_POLYTEXTOUTW, &[(1, 2, 2, &utf16("Hi"))]),
+        ),
+        // No rectangle, and a byte for each character
+        (
+            "EMR_SMALLTEXTOUT",
+            record(EMR_SMALLTEXTOUT, &[1, 2, 2, 0x0300, 0, 0, 0, 0x6948]),
+        ),
+    ];
+
+    for (desc, mut text) in records {
+        if desc == "EMR_EXTTEXTOUTA" {
+            text[..4].copy_from_slice(&EMR_EXTTEXTOUTA.to_le_bytes());
+        }
+
+        // The modes turn the characters of this font in different ways.
+        let draw_in_mode = |mode: i32| {
+            draw(vec![
+                create_font(-20, 300, 0),
+                record(EMR_SELECTOBJECT, &[1]),
+                set_world(ROTATION),
+                with_param(text.clone(), 4, mode),
+            ])
+        };
+        let expected = draw_in_mode(GM_ADVANCED);
+
+        assert_ne!(draw_in_mode(GM_COMPATIBLE), expected, "{desc}");
+
+        for mode in [0, 3] {
+            assert_eq!(draw_in_mode(mode), expected, "{desc}, {mode}");
+        }
     }
 }
 
@@ -4381,7 +4674,8 @@ fn more_than_one_turn_is_drawn_once() {
     assert!(curves(1.0e30) <= 8);
 
     for (start, sweep) in [(f32::NAN, 90.0), (0.0, f32::INFINITY)] {
-        assert!(convert(vec![angle_arc([50, 50], 50, start, sweep)]).is_err());
+        let data = path_data(vec![angle_arc([50, 50], 50, start, sweep)]);
+        assert!(data.is_empty(), "{data:?}");
     }
 }
 
@@ -4672,6 +4966,7 @@ fn a_block_transfer_draws_its_source() {
         ),
         // CAPTUREBLT and NOMIRRORBITMAP
         ("With flags", bit_blt(SRCCOPY | (0xC0 << 24)), None),
+        ("With another code for the same index", bit_blt(SRCCOPY + 1), None),
         (
             "EMR_STRETCHBLT with flags",
             stretch_blt(SRCCOPY | (0xC0 << 24), [0, 0, 4, 3]),

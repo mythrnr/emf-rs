@@ -33,11 +33,7 @@ impl EMR_SETWORLDTRANSFORM {
             record_type as u32,
             crate::parser::RecordType::EMR_SETWORLDTRANSFORM as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size field",
-            size.byte_count() as u32,
-            0x00000020_u32,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x0020)?;
 
         let x_form = read_with(buf, &mut size, crate::parser::XForm::parse)?;
 

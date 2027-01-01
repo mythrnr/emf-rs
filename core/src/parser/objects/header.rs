@@ -96,13 +96,6 @@ impl Header {
             wmf_core::parser::SizeL::parse,
         )?;
 
-        crate::parser::ParseError::expect_eq(
-            "version",
-            version,
-            0x00010000_u32,
-        )?;
-        crate::parser::ParseError::expect_eq("reserved", reserved, 0x0000_u16)?;
-
         Ok((
             Self {
                 bounds,

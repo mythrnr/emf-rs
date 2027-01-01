@@ -64,6 +64,17 @@ pub(crate) fn check_polygon_point_count_sum(
     crate::parser::ParseError::expect_le("polygon_point_count sum", sum, count)
 }
 
+/// Rejects a record that is shorter than its fields, which take up `len`
+/// bytes. GDI does not look at what follows the fields of a longer one.
+pub(crate) fn check_fixed_size(
+    size: &crate::parser::Size,
+    len: u32,
+) -> Result<(), crate::parser::ParseError> {
+    let byte_count = size.byte_count() as u32;
+
+    crate::parser::ParseError::expect_eq("size field", byte_count.min(len), len)
+}
+
 /// Creates the vector for `count` elements that are about to be read.
 ///
 /// `count` comes from the file, and an element can take far more memory
@@ -287,7 +298,8 @@ pub(crate) fn read_color_profile<R: crate::Read>(
 
 /// Reads the RgnData field, which takes `rgn_data_size` bytes.
 ///
-/// It holds one region, or none when it is empty.
+/// It holds one region, or none when it is empty. GDI creates no region from
+/// a header whose size is too small, but plays the record without one.
 pub(crate) fn read_region_data<R: crate::Read>(
     buf: &mut R,
     size: &mut crate::parser::Size,
@@ -308,9 +320,11 @@ pub(crate) fn read_region_data<R: crate::Read>(
         return Ok(vec![]);
     }
 
-    let (region, _) = crate::parser::RegionData::parse(&mut &bytes[..])?;
-
-    Ok(vec![region])
+    match crate::parser::RegionData::parse(&mut &bytes[..]) {
+        Ok((region, _)) => Ok(vec![region]),
+        Err(crate::parser::ParseError::MismatchedField { .. }) => Ok(vec![]),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn consume_remaining_bytes<R: crate::Read>(
@@ -361,6 +375,19 @@ mod tests {
         let err = check_total_points(MAX_TOTAL_POINTS + 1).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("total point count"), "msg = {msg}");
+    }
+
+    #[test]
+    fn check_fixed_size_rejects_a_shorter_record() {
+        for (byte_count, is_accepted) in [(11, false), (12, true), (13, true)] {
+            let size = crate::parser::Size::from(byte_count);
+
+            assert_eq!(
+                check_fixed_size(&size, 12).is_ok(),
+                is_accepted,
+                "{byte_count}",
+            );
+        }
     }
 
     #[test]

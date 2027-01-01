@@ -109,13 +109,6 @@ impl PixelFormatDescriptor {
         let mut consumed_bytes: usize = 0;
         let n_size = read_field(buf, &mut consumed_bytes)?;
         let n_version = read_field(buf, &mut consumed_bytes)?;
-
-        crate::parser::ParseError::expect_eq(
-            "n_version (PixelFormatDescriptor)",
-            n_version,
-            0x0001_u16,
-        )?;
-
         let dw_flags = read_with(buf, &mut consumed_bytes, DwFlags::parse)?;
         let i_pixel_type = read_field(buf, &mut consumed_bytes)?;
         let c_color_bits = read_field(buf, &mut consumed_bytes)?;

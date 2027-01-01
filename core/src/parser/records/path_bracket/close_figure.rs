@@ -46,11 +46,7 @@ impl EMR_CLOSEFIGURE {
             record_type as u32,
             crate::parser::RecordType::EMR_CLOSEFIGURE as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size field",
-            size.byte_count() as u32,
-            0x00000008_u32,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x0008)?;
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 

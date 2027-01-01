@@ -42,11 +42,7 @@ impl EMR_SETCOLORADJUSTMENT {
             record_type as u32,
             crate::parser::RecordType::EMR_SETCOLORADJUSTMENT as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size",
-            size.byte_count(),
-            0x00000020,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x0020)?;
 
         let color_adjustment =
             read_with(buf, &mut size, crate::parser::ColorAdjustment::parse)?;
