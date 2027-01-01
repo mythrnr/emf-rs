@@ -127,7 +127,9 @@ pub struct EMR_ALPHABLEND {
     /// EMR_ALPHABLEND record. Thus, fields in this buffer that are labeled
     /// "UndefinedSpace" are optional and MUST be ignored.
     ///
-    /// BmiSrc (variable): The source bitmap header.
+    /// BmiSrc (variable): The source bitmap header. Like BitsSrc, it is empty
+    /// when the record leaves out the bitmap or has an unknown UsageSrc, which
+    /// then reads as `DIB_RGB_COLORS`.
     pub bmi_src: Vec<u8>,
     /// BitsSrc (variable): The source bitmap bits.
     pub bits_src: Vec<u8>,
@@ -146,8 +148,8 @@ impl EMR_ALPHABLEND {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            consume_remaining_bytes, discard_bytes_field, read_bytes_field,
-            read_field, read_with,
+            bitmap::{read_color_usage, read_optional_bitmap},
+            consume_remaining_bytes, read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -168,8 +170,7 @@ impl EMR_ALPHABLEND {
             read_with(buf, &mut size, crate::parser::XForm::parse)?;
         let bk_color_src =
             read_with(buf, &mut size, wmf_core::parser::ColorRef::parse)?;
-        let usage_src =
-            read_with(buf, &mut size, crate::parser::DIBColors::parse)?;
+        let usage_src = read_color_usage(buf, &mut size)?;
         let off_bmi_src = read_field(buf, &mut size)?;
         let cb_bmi_src: u32 = read_field(buf, &mut size)?;
         let off_bits_src = read_field(buf, &mut size)?;
@@ -191,13 +192,13 @@ impl EMR_ALPHABLEND {
             crate::parser::MAX_RECORD_BYTES,
         )?;
 
-        let undef_offset_bmi = size.checked_offset(off_bmi_src)?;
-        discard_bytes_field(buf, &mut size, undef_offset_bmi)?;
-        let bmi_src = read_bytes_field(buf, &mut size, cb_bmi_src as usize)?;
-
-        let undef_offset_bits = size.checked_offset(off_bits_src)?;
-        discard_bytes_field(buf, &mut size, undef_offset_bits)?;
-        let bits_src = read_bytes_field(buf, &mut size, cb_bits_src as usize)?;
+        let (usage_src, bmi_src, bits_src) = read_optional_bitmap(
+            buf,
+            &mut size,
+            usage_src,
+            (off_bmi_src, cb_bmi_src),
+            (off_bits_src, cb_bits_src),
+        )?;
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 

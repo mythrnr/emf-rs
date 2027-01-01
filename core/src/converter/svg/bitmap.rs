@@ -7,7 +7,6 @@ use wmf_core::parser::{
 
 use crate::{
     converter::{
-        PlayError,
         emf_plus::bitmap::encode_premultiplied_bgra,
         playback_device_context::{Area, PatternBrush, PlaybackDeviceContext},
         svg::{
@@ -45,7 +44,7 @@ pub(crate) struct Source {
 
 impl Source {
     /// Returns the DIB and how it is stretched over `destination`, which is in
-    /// logical coordinates, or `None` when the record has left out the bitmap.
+    /// logical coordinates, or `None` when the record has no usable bitmap.
     ///
     /// `is_copy` tells the raster operation SRCCOPY apart from all others.
     pub fn stretch_over(
@@ -53,11 +52,7 @@ impl Source {
         destination: RectL,
         is_copy: bool,
         context: &PlaybackDeviceContext,
-    ) -> Result<Option<(DeviceIndependentBitmap, Block)>, PlayError> {
-        if self.bmi_src.is_empty() {
-            return Ok(None);
-        }
-
+    ) -> Option<(DeviceIndependentBitmap, Block)> {
         let dib = parse_dib(&self.bmi_src, self.bits_src, self.usage_src)?;
         let block = match &self.x_form_src {
             Some(xform) => Block::stretched(
@@ -74,31 +69,46 @@ impl Source {
             ),
         };
 
-        Ok(Some((dib, block)))
+        Some((dib, block))
     }
 }
 
 /// Assembles the DIB of a record from its header with the colors and its
-/// pixels.
+/// pixels. Returns `None` when the record has left out one of them, or when
+/// the header describes no bitmap, for which GDI draws nothing either.
 pub(crate) fn parse_dib(
     bmi_src: &[u8],
     bits_src: Vec<u8>,
     usage_src: DIBColors,
-) -> Result<DeviceIndependentBitmap, PlayError> {
-    let (dib_header_info, _) = BitmapInfoHeader::parse(&mut &bmi_src[..])
-        .map_err(|err| PlayError::invalid_record(err.to_string()))?;
-    let (colors, _) = Colors::parse(
-        &mut &bmi_src[dib_header_info.header_size() as usize..],
-        usage_src.into(),
-        &dib_header_info,
-    )
-    .map_err(|err| PlayError::invalid_record(err.to_string()))?;
+) -> Option<DeviceIndependentBitmap> {
+    // Some browsers paint an image without its pixels in black.
+    if bits_src.is_empty() {
+        info!("a record has no pixels for its bitmap");
+        return None;
+    }
 
-    Ok(DeviceIndependentBitmap {
-        dib_header_info,
-        colors,
-        bitmap_buffer: BitmapBuffer { a_data: bits_src },
-    })
+    let header_and_colors = BitmapInfoHeader::parse(&mut &bmi_src[..])
+        .and_then(|(header, _)| {
+            let (colors, _) = Colors::parse(
+                &mut &bmi_src[header.header_size() as usize..],
+                usage_src.into(),
+                &header,
+            )?;
+
+            Ok((header, colors))
+        });
+
+    match header_and_colors {
+        Ok((dib_header_info, colors)) => Some(DeviceIndependentBitmap {
+            dib_header_info,
+            colors,
+            bitmap_buffer: BitmapBuffer { a_data: bits_src },
+        }),
+        Err(err) => {
+            info!(%err, "a record has no usable bitmap");
+            None
+        }
+    }
 }
 
 /// Whether a transform of the source scales, moves or mirrors it without
@@ -118,21 +128,44 @@ pub(crate) fn transform_source(xform: &XForm, source: &RectL) -> RectL {
         return source.clone();
     }
 
+    transform_corners(xform, source)
+}
+
+/// Like [`transform_source`], but for the source of AlphaBlend, for which GDI
+/// does not ignore a transform that turns.
+#[allow(clippy::float_cmp)]
+pub(crate) fn transform_blended_source(xform: &XForm, source: &RectL) -> RectL {
+    // GDI does not accept a transform without an inverse. It compares the
+    // products, whose difference is not zero when both of them are infinite.
+    if xform.m11 * xform.m22 == xform.m12 * xform.m21 {
+        return source.clone();
+    }
+
+    transform_corners(xform, source)
+}
+
+/// Maps the top left and the bottom right corner of `source`. The result is
+/// the area between them, even if the transform turns.
+fn transform_corners(xform: &XForm, source: &RectL) -> RectL {
     // A scale such as 1/41 has no exact value, so cutting off the fraction
     // could lose a pixel.
-    let round = |v: i32, scale: f32, offset: f32| {
-        round_half_up(f64::from(v) * f64::from(scale) + f64::from(offset))
-            as i32
+    let round = |x: i32, y: i32, [scale_x, scale_y, offset]: [f32; 3]| {
+        round_half_up(
+            f64::from(x) * f64::from(scale_x)
+                + f64::from(y) * f64::from(scale_y)
+                + f64::from(offset),
+        ) as i32
     };
-    let x = |v: i32| round(v, xform.m11, xform.dx);
-    let y = |v: i32| round(v, xform.m22, xform.dy);
+    let corner = |x: i32, y: i32| {
+        (
+            round(x, y, [xform.m11, xform.m21, xform.dx]),
+            round(x, y, [xform.m12, xform.m22, xform.dy]),
+        )
+    };
+    let (left, top) = corner(source.left, source.top);
+    let (right, bottom) = corner(source.right, source.bottom);
 
-    RectL {
-        left: x(source.left),
-        top: y(source.top),
-        right: x(source.right),
-        bottom: y(source.bottom),
-    }
+    RectL { left, top, right, bottom }
 }
 
 fn whole_area(dib: &DeviceIndependentBitmap) -> Area {
@@ -144,6 +177,17 @@ fn whole_area(dib: &DeviceIndependentBitmap) -> Area {
         right: clamp(dib.dib_header_info.width()),
         bottom: clamp(dib.dib_header_info.height()),
     }
+}
+
+/// Whether `source`, which is in pixels from the top left corner, lies within
+/// `dib`. An empty or a mirrored one does not.
+pub(crate) fn contains(dib: &DeviceIndependentBitmap, source: &RectL) -> bool {
+    let whole = whole_area(dib);
+
+    (whole.left..source.right).contains(&source.left)
+        && (whole.top..source.bottom).contains(&source.top)
+        && source.right <= whole.right
+        && source.bottom <= whole.bottom
 }
 
 /// Returns the part of `dib` that `source` stands for: an empty one stands

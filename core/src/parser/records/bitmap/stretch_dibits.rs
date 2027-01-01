@@ -85,7 +85,9 @@ pub struct EMR_STRETCHDIBITS {
     /// If the raster operation specified by BitBltRasterOperation does not
     /// require a source bitmap, the source bitmap can be omitted.
     ///
-    /// BmiSrc (variable): The source bitmap header.
+    /// BmiSrc (variable): The source bitmap header. Like BitsSrc, it is empty
+    /// when the record leaves out the bitmap or has an unknown UsageSrc, which
+    /// then reads as `DIB_RGB_COLORS`.
     pub bmi_src: Vec<u8>,
     /// BitsSrc (variable): The source bitmap bits.
     pub bits_src: Vec<u8>,
@@ -104,8 +106,8 @@ impl EMR_STRETCHDIBITS {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            bitmap::read_optional_bytes, consume_remaining_bytes, read_field,
-            read_with,
+            bitmap::{read_color_usage, read_optional_bitmap},
+            consume_remaining_bytes, read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -125,8 +127,7 @@ impl EMR_STRETCHDIBITS {
         let cb_bmi_src: u32 = read_field(buf, &mut size)?;
         let off_bits_src = read_field(buf, &mut size)?;
         let cb_bits_src: u32 = read_field(buf, &mut size)?;
-        let usage_src =
-            read_with(buf, &mut size, crate::parser::DIBColors::parse)?;
+        let usage_src = read_color_usage(buf, &mut size)?;
         let bit_bt_raster_operation = read_with(
             buf,
             &mut size,
@@ -149,11 +150,13 @@ impl EMR_STRETCHDIBITS {
             crate::parser::MAX_RECORD_BYTES,
         )?;
 
-        let bmi_src =
-            read_optional_bytes(buf, &mut size, off_bmi_src, cb_bmi_src)?;
-
-        let bits_src =
-            read_optional_bytes(buf, &mut size, off_bits_src, cb_bits_src)?;
+        let (usage_src, bmi_src, bits_src) = read_optional_bitmap(
+            buf,
+            &mut size,
+            usage_src,
+            (off_bmi_src, cb_bmi_src),
+            (off_bits_src, cb_bits_src),
+        )?;
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 
