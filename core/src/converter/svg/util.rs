@@ -250,11 +250,13 @@ pub struct Stroke {
     opacity: f32,
     /// sets the shape of the end-lines for a line or open path
     line_cap: String,
-    /// sets the line to show as a dashed line: the lengths of the dashes
-    /// and gaps as multiples of the width, or empty for a solid line
-    dash_pattern: &'static [u32],
+    /// sets the line to show as a dashed line: the lengths of each dash and
+    /// the gap behind it as multiples of the width, or empty for a solid line
+    dash_pattern: &'static [(u32, u32)],
     /// sets the shape of the corners where two lines meet
     line_join: String,
+    /// sets the shape of these corners for lines of a single pixel
+    thin_line_join: &'static str,
 }
 
 impl Default for Stroke {
@@ -263,9 +265,10 @@ impl Default for Stroke {
             color: wmf_core::parser::ColorRef::black(),
             width: 1,
             opacity: 1_f32,
-            line_cap: "butt".to_owned(),
+            line_cap: "round".to_owned(),
             dash_pattern: &[],
-            line_join: "miter".to_owned(),
+            line_join: "round".to_owned(),
+            thin_line_join: Self::MITERED,
         }
     }
 }
@@ -290,17 +293,17 @@ impl From<&LogPenEx> for Stroke {
         stroke.width = v.width;
 
         // The line style is a number in the low bits, while the caps and
-        // the joins are flags.
+        // the joins are flags. Round ones are the default and have no flag.
         match LogPenEx::line_style(v.pen_style) {
-            Some(PenStyle::PS_DASH) => stroke.dash_pattern = &[10, 10],
+            Some(PenStyle::PS_DASH) => stroke.dash_pattern = &[(10, 10)],
             Some(PenStyle::PS_DOT | PenStyle::PS_ALTERNATE) => {
-                stroke.dash_pattern = &[1, 10];
+                stroke.dash_pattern = &[(1, 10)];
             }
             Some(PenStyle::PS_DASHDOT) => {
-                stroke.dash_pattern = &[10, 2, 1, 2];
+                stroke.dash_pattern = &[(10, 2), (1, 2)];
             }
             Some(PenStyle::PS_DASHDOTDOT) => {
-                stroke.dash_pattern = &[10, 2, 1, 2, 1, 2];
+                stroke.dash_pattern = &[(10, 2), (1, 2), (1, 2)];
             }
             Some(PenStyle::PS_NULL) => stroke.opacity = 0_f32,
             Some(
@@ -313,10 +316,15 @@ impl From<&LogPenEx> for Stroke {
 
         if v.pen_style.contains(PenStyle::PS_ENDCAP_SQUARE) {
             "square".clone_into(&mut stroke.line_cap);
+        } else if v.pen_style.contains(PenStyle::PS_ENDCAP_FLAT) {
+            Self::NO_CAP.clone_into(&mut stroke.line_cap);
         }
 
         if v.pen_style.contains(PenStyle::PS_JOIN_BEVEL) {
-            "bevel".clone_into(&mut stroke.line_join);
+            Self::BEVELED.clone_into(&mut stroke.line_join);
+            stroke.thin_line_join = Self::BEVELED;
+        } else if v.pen_style.contains(PenStyle::PS_JOIN_MITER) {
+            Self::MITERED.clone_into(&mut stroke.line_join);
         }
 
         stroke
@@ -324,18 +332,30 @@ impl From<&LogPenEx> for Stroke {
 }
 
 impl Stroke {
+    /// The value of `stroke-linejoin` for corners that are cut off.
+    const BEVELED: &'static str = "bevel";
+    /// The value of `stroke-linejoin` for sharp corners.
+    const MITERED: &'static str = "miter";
+    /// The value of `stroke-linecap` that adds nothing to the ends of a line.
+    const NO_CAP: &'static str = "butt";
+
     pub fn color(&self) -> String {
         color_from_color_ref(&self.color)
     }
 
-    /// The dashes and gaps of a line that is `width` wide.
-    fn dash_array(&self, width: u32) -> String {
+    /// The dashes and gaps of a line that is `width` wide and has `line_cap`
+    /// at the ends of its dashes. Like in GDI, the two caps, each of which is
+    /// half as long as the line is wide, are a part of the length of a dash.
+    fn dash_array(&self, width: u32, line_cap: &str) -> String {
         if self.dash_pattern.is_empty() {
             return "none".to_owned();
         }
 
+        let caps = u32::from(line_cap != Self::NO_CAP);
+
         self.dash_pattern
             .iter()
+            .flat_map(|(dash, gap)| [dash - caps, gap + caps])
             .map(|length| length.saturating_mul(width).to_string())
             .collect::<Vec<_>>()
             .join(" ")
@@ -369,11 +389,19 @@ impl Stroke {
             0.0
         };
         let width = (scaled as u32).max(1);
+        let (line_cap, line_join) = if width > 1 {
+            (self.line_cap(), self.line_join())
+        } else {
+            // GDI draws lines of a single pixel without caps and joins. A
+            // bevel comes closest to that, but cuts off the corners of
+            // rectangles, so only the pens that ask for it have one.
+            (Self::NO_CAP.to_owned(), self.thin_line_join.to_owned())
+        };
         let mut elem = elem
             .set("stroke", self.color())
-            .set("stroke-dasharray", self.dash_array(width))
-            .set("stroke-linecap", self.line_cap())
-            .set("stroke-linejoin", self.line_join())
+            .set("stroke-dasharray", self.dash_array(width, &line_cap))
+            .set("stroke-linecap", line_cap)
+            .set("stroke-linejoin", line_join)
             .set("stroke-opacity", self.opacity())
             .set("stroke-width", width.to_string());
 
@@ -541,9 +569,9 @@ mod tests {
         let cases = [
             (1_u32, 1.0_f32, "1", "10 10"),
             (1, 1.25, "1", "10 10"),
-            (1, 1.5, "2", "20 20"),
-            (2, 1.75, "4", "40 40"),
-            (3, 0.5, "2", "20 20"),
+            (1, 1.5, "2", "18 22"),
+            (2, 1.75, "4", "36 44"),
+            (3, 0.5, "2", "18 22"),
             (5, 0.25, "1", "10 10"),
             (1, 0.25, "1", "10 10"),
             (u32::MAX, 1.0, "4294967295", "4294967295 4294967295"),

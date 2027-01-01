@@ -205,7 +205,7 @@ impl Data {
     }
 
     /// Closes every figure that is still open. A figure without lines and
-    /// curves has nothing to close: with square line caps,
+    /// curves has nothing to close: with round or square line caps,
     /// closing it would make it visible as a dot.
     pub fn close_open_figures(&self) -> Self {
         self.0

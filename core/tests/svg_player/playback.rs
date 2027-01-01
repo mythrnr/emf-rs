@@ -2480,19 +2480,19 @@ fn pen_styles_determine_the_line() {
 
     // (description, style, width, stroke-linecap, stroke-dasharray)
     let cases = [
-        ("Solid", PS_SOLID, 3, "butt", "none"),
-        ("Inside of the frame", PS_INSIDEFRAME, 3, "butt", "none"),
-        ("Dash", PS_DASH, 3, "butt", "30 30"),
+        ("Solid", PS_SOLID, 3, "round", "none"),
+        ("Inside of the frame", PS_INSIDEFRAME, 3, "round", "none"),
+        ("Dash", PS_DASH, 3, "round", "27 33"),
         ("Dash of the thinnest pen", PS_DASH, 0, "butt", "10 10"),
-        ("Wide dash", PS_DASH, 4000, "butt", "40000 40000"),
-        ("Wide dot", PS_DOT, 4000, "butt", "4000 40000"),
-        ("Wide dash dot", PS_DASHDOT, 4000, "butt", "40000 8000 4000 8000"),
+        ("Wide dash", PS_DASH, 4000, "round", "36000 44000"),
+        ("Wide dot", PS_DOT, 4000, "round", "0 44000"),
+        ("Wide dash dot", PS_DASHDOT, 4000, "round", "36000 12000 0 12000"),
         (
             "Wide dash dot dot",
             PS_DASHDOTDOT,
             20_000,
-            "butt",
-            "200000 40000 20000 40000 20000 40000",
+            "round",
+            "180000 60000 0 60000 0 60000",
         ),
     ];
 
@@ -2567,12 +2567,15 @@ fn a_pen_that_draws_nothing_does_not_need_a_valid_brush() {
 fn styles_of_a_geometric_pen_are_independent() {
     // (ExtLogPen style, stroke, stroke-dasharray, linecap, linejoin)
     let cases = [
-        (0x0001_0000, "#0000FF", "none", "butt", "miter"),
-        (0x0001_1101, "#0000FF", "30 30", "square", "bevel"),
+        (0x0001_0000, "#0000FF", "none", "round", "round"),
+        (0x0001_0200, "#0000FF", "none", "butt", "round"),
+        (0x0001_2000, "#0000FF", "none", "round", "miter"),
+        // The caps are a part of the length of a dash.
+        (0x0001_1101, "#0000FF", "27 33", "square", "bevel"),
         (0x0001_2203, "#0000FF", "30 6 3 6", "butt", "miter"),
-        (0x0001_0006, "#0000FF", "none", "butt", "miter"),
-        (0x0001_0007, "#0000FF", "none", "butt", "miter"),
-        (0x0001_0008, "#0000FF", "3 30", "butt", "miter"),
+        (0x0001_0006, "#0000FF", "none", "round", "round"),
+        (0x0001_0007, "#0000FF", "none", "round", "round"),
+        (0x0001_0008, "#0000FF", "0 33", "round", "round"),
     ];
 
     for (style, stroke, dash_array, line_cap, line_join) in cases {
@@ -2606,9 +2609,43 @@ fn styles_of_a_geometric_pen_are_independent() {
 }
 
 #[test]
+fn lines_of_a_single_pixel_have_no_caps_and_no_round_joins() {
+    // (ExtLogPen style, width, extent of the viewport, stroke-width, linecap,
+    // linejoin)
+    let cases = [
+        (0x0001_0000, 1, 100, "1", "butt", "miter"),
+        (0x0001_2200, 1, 100, "1", "butt", "miter"),
+        (0x0001_1100, 1, 100, "1", "butt", "bevel"),
+        (0x0001_1100, 4, 25, "1", "butt", "bevel"),
+        (0x0001_0000, 2, 100, "2", "round", "round"),
+        (0x0001_1100, 1, 200, "2", "square", "bevel"),
+    ];
+
+    for (style, width, extent, line_width, line_cap, line_join) in cases {
+        let svg = draw(vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETVIEWPORTEXTEX, &[extent, extent]),
+            record(EMR_EXTCREATEPEN, &[
+                1, 0, 0, 0, 0, style, width, 0, 0, 0, 0,
+            ]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_LINETO, &[3, 4]),
+        ]);
+
+        for (name, expected) in [
+            ("stroke-width", line_width),
+            ("stroke-linecap", line_cap),
+            ("stroke-linejoin", line_join),
+        ] {
+            assert_eq!(attributes(&svg, name), [expected], "{style:#X}: {svg}");
+        }
+    }
+}
+
+#[test]
 fn dashes_are_scaled_with_the_width_of_the_pen() {
     // (extent of the viewport, stroke-width, stroke-dasharray)
-    let cases = [(200, "6", "60 60"), (100, "3", "30 30"), (10, "1", "10 10")];
+    let cases = [(200, "6", "54 66"), (100, "3", "27 33"), (10, "1", "10 10")];
 
     for (extent, width, dash_array) in cases {
         let svg = draw(vec![
@@ -5907,6 +5944,81 @@ fn flat_arcs_draw_nothing() {
             assert!(!svg.contains("<path"), "{record_type}: {svg}");
         }
     }
+}
+
+#[test]
+fn shapes_that_vanish_on_the_device_leave_no_dot() {
+    const RADIALS: &[i32] = &[5000, 0, 0, 5000];
+    const UPRIGHT: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+    // A hundredth of the size, and a pen that is wider than a pixel
+    let reduced = |transform| {
+        vec![
+            set_world(transform),
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[10_000, 10_000]),
+            record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+            record(EMR_CREATEPEN, &[1, 0, 2000, 0, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+        ]
+    };
+    let shape = |record_type, size: [i32; 2], rest: &[i32]| {
+        record(record_type, &[&[0, 0][..], &size, rest].concat())
+    };
+    let turned = |angle: f32| {
+        let (sin, cos) = angle.sin_cos();
+
+        [cos, sin, -sin, cos, 0.0, 0.0]
+    };
+    let quarter = turned(core::f32::consts::FRAC_PI_2);
+    let eighth = turned(core::f32::consts::FRAC_PI_4);
+    // (transform, size of the shape, whether it is drawn)
+    let cases = [
+        (UPRIGHT, [30, 30], false),
+        (UPRIGHT, [5000, 30], false),
+        (UPRIGHT, [30, 5000], false),
+        (UPRIGHT, [5000, 60], true),
+        (UPRIGHT, [60, 5000], true),
+        (UPRIGHT, [5000, 5000], true),
+        // The cosine is not exactly zero.
+        (quarter, [30, 30], false),
+        (quarter, [5000, 30], false),
+        (quarter, [30, 5000], false),
+        (quarter, [5000, 5000], true),
+        (ROTATION, [30, 30], false),
+        (ROTATION, [0, 5000], false),
+        (ROTATION, [5000, 0], false),
+        // A line that is at an angle to both axes
+        (ROTATION, [5000, 30], true),
+        (ROTATION, [5000, 5000], true),
+        // Two of the corners lie above each other.
+        (eighth, [5000, 5000], true),
+    ];
+
+    for (transform, size, is_drawn) in cases {
+        for (record_type, rest) in [
+            (EMR_ARC, RADIALS),
+            (EMR_CHORD, RADIALS),
+            (EMR_PIE, RADIALS),
+            (EMR_ROUNDRECT, &[10, 10]),
+            (EMR_ELLIPSE, &[]),
+        ] {
+            let mut records = reduced(transform);
+            records.push(shape(record_type, size, rest));
+            let svg = draw(records);
+
+            assert_eq!(
+                attributes(&svg, "stroke").len(),
+                usize::from(is_drawn),
+                "{record_type}, {transform:?}, {size:?}: {svg}",
+            );
+        }
+    }
+
+    // A path takes such an arc.
+    let mut records = reduced(UPRIGHT);
+    records.extend(stroked_path(&[shape(EMR_ARC, [30, 30], RADIALS)]));
+    assert_eq!(path_data(records).len(), 1);
 }
 
 const MOVE: u8 = 6;
