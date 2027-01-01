@@ -18,7 +18,7 @@
 use crate::{
     converter::PlayError,
     parser::{
-        Size,
+        ParseError, Size,
         emf_plus::{objects::EmfPlusObjectData, *},
     },
 };
@@ -172,6 +172,22 @@ impl EmfPlusDispatcher {
         }
     }
 
+    /// Whether a record failed because it lacks some of its data. A length or
+    /// a count that exceeds the data fails before the data is read.
+    fn is_data_missing(err: &ParseError) -> bool {
+        match err {
+            ParseError::FailedReadBuffer { .. }
+            | ParseError::WMFParseError {
+                cause: wmf_core::parser::ParseError::FailedReadBuffer { .. },
+            } => true,
+            // The contrast is the only field with a limit that is neither.
+            ParseError::FieldOutOfRange { field, .. } => {
+                *field != "TextContrast"
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the EMF records from here on belong to the drawing of a
     /// metafile that is EMF+ Only: an EmfPlusGetDC record announces them,
     /// and the next EMF+ record ends them.
@@ -187,7 +203,9 @@ impl EmfPlusDispatcher {
     ///
     /// Only the records between the first EmfPlusHeader and its
     /// EmfPlusEndOfFile are played. The header and the end of a metafile
-    /// nested in between are skipped.
+    /// nested in between are skipped. Records whose DataSize is too small for
+    /// their fields are skipped as well, except for EmfPlusHeader and
+    /// EmfPlusObject, which fail.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -230,6 +248,7 @@ impl EmfPlusDispatcher {
 
             // Missing fields would otherwise come from the record behind.
             let mut record_data = advance(&mut buf, header.data_size as usize)?;
+            advance(&mut buf, header.padding_bytes())?;
 
             // Parses the matched record, logs it the way the EMF
             // converter logs each record, and folds the player through
@@ -237,13 +256,31 @@ impl EmfPlusDispatcher {
             // per-iteration locals (`record_data`, `header`, ...).
             macro_rules! deliver {
                 ($record:ty, $method:ident) => {{
-                    let record = <$record>::parse(
+                    let record = match <$record>::parse(
                         &mut record_data,
                         record_type,
                         flags,
                         header.size,
                         data_size,
-                    )?;
+                    ) {
+                        Ok(record) => record,
+                        // GDI+ ignores a record that lacks some of its data
+                        // and continues with the next one. The header has to
+                        // tell what kind of metafile this is.
+                        Err(err)
+                            if record_type != RecordType::EmfPlusHeader
+                                && Self::is_data_missing(&err) =>
+                        {
+                            info!(
+                                ?record_type,
+                                %err,
+                                "EMF+ record without all of its data is skipped",
+                            );
+
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.$method(record_number, record)?;
@@ -508,8 +545,6 @@ impl EmfPlusDispatcher {
                     )));
                 }
             }
-
-            advance(&mut buf, header.padding_bytes())?;
 
             if self.has_ended {
                 break;
@@ -776,12 +811,19 @@ mod tests {
         let clear = || record(0x4009, 0, &0_u32.to_le_bytes());
         let unknown = || record(0x40FF, 0, &[0; 4]);
         let padded = || record(0x4009, 0, &[0; 5]);
+        let short = || record(0x4009, 0, &[0; 3]);
 
         // (description, records, number of bytes missing at the end)
         let cases = [
             ("An unknown record", [header(), unknown()].concat(), 4),
             ("A record before the header", clear(), 4),
             ("The padding of a record", [header(), padded()].concat(), 3),
+            // It would be skipped if it were not cut off.
+            (
+                "The padding of a record that lacks data",
+                [header(), short()].concat(),
+                1,
+            ),
         ];
 
         for (desc, records, missing) in cases {
@@ -802,23 +844,90 @@ mod tests {
     }
 
     #[test]
-    fn a_record_does_not_read_the_data_behind_it() {
-        let data = [
-            b"EMF+".to_vec(),
-            record(0x4001, 0, &header_data()),
-            // EmfPlusSetClipRect without its rectangle, for which the next
-            // record could pass.
-            record(0x4032, 0, &[]),
-            record(0x4009, 0, &0_u32.to_le_bytes()),
-        ]
-        .concat();
-        let result = EmfPlusDispatcher::new().play_comment(
-            Recorder::default(),
-            1,
-            &data,
-        );
+    fn records_that_lack_data_are_skipped() {
+        const TOO_MANY: u32 = 16 * 1024 * 1024 + 1;
 
-        assert!(result.is_err());
+        let of_words = |record_type, words: &[u32]| {
+            let data: Vec<_> =
+                words.iter().flat_map(|v| v.to_le_bytes()).collect();
+            record(record_type, 0, &data)
+        };
+        let effect = |guid: [u32; 4], buffer_size, buffer| {
+            of_words(0x4038, &[&guid[..], &[buffer_size, buffer]].concat())
+        };
+        let blur = [0x633C_80A4, 0x482B_1843, 0x28BE_F29E, 0xD4FD_C534];
+        let red_eye = [0x74D2_9D05, 0x4266_69A4, 0xC53C_4995, 0x32B6_3628];
+
+        // (description, record)
+        let cases = [
+            // The next record could pass for its rectangle.
+            ("EmfPlusSetClipRect", record(0x4032, 0, &[])),
+            ("EmfPlusSetPageTransform", record(0x4030, 1, &[])),
+            ("EmfPlusClear", record(0x4009, 0, &[0; 3])),
+            // The length or the count in the others exceeds the data.
+            ("EmfPlusDrawLines", record(0x400D, 0, &[2, 0, 0, 0, 1, 0])),
+            ("Points beyond the limit", of_words(0x400D, &[TOO_MANY])),
+            ("Rectangles beyond the limit", of_words(0x400A, &[0, TOO_MANY])),
+            ("EmfPlusDrawString", of_words(0x401C, &[0, 0, 5, 0, 0, 0, 0, 0])),
+            ("EmfPlusDrawDriverString", of_words(0x4036, &[0, 0, 0, 2, 0])),
+            (
+                "Glyphs beyond the limit",
+                of_words(0x4036, &[0, 0, 0, TOO_MANY, 0]),
+            ),
+            ("EmfPlusSerializableObject", effect(blur, 8, 0)),
+            ("An effect without its areas", effect(red_eye, 4, 1)),
+        ];
+
+        for (desc, short) in cases {
+            let data = [
+                b"EMF+".to_vec(),
+                record(0x4001, 0, &header_data()),
+                short,
+                record(0x4009, 0, &0_u32.to_le_bytes()),
+            ]
+            .concat();
+            let player = EmfPlusDispatcher::new()
+                .play_comment(Recorder::default(), 1, &data)
+                .unwrap_or_else(|err| panic!("{desc}: {err}"));
+
+            assert_eq!(player.events, ["header:dual=false", "clear"], "{desc}");
+        }
+    }
+
+    #[test]
+    fn broken_records_are_rejected() {
+        let header = || record(0x4001, 0, &header_data());
+        // The highest contrast is 12.
+        let mut graphics = [0; 36];
+        graphics[8] = 13;
+
+        // (description, records)
+        let cases = [
+            (
+                "A header that lacks data",
+                record(0x4001, 0, &header_data()[..12]),
+            ),
+            (
+                "An unknown unit of the page",
+                [header(), record(0x4030, 0xFF, &1.0_f32.to_le_bytes())]
+                    .concat(),
+            ),
+            (
+                "A contrast out of range",
+                [header(), record(0x4039, 0, &graphics)].concat(),
+            ),
+        ];
+
+        for (desc, records) in cases {
+            let data = [b"EMF+".to_vec(), records].concat();
+            let result = EmfPlusDispatcher::new().play_comment(
+                Recorder::default(),
+                1,
+                &data,
+            );
+
+            assert!(result.is_err(), "{desc}");
+        }
     }
 
     #[test]
