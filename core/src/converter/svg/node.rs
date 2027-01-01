@@ -139,6 +139,11 @@ impl Data {
         self.0.is_empty()
     }
 
+    /// The length of the path data in bytes.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     fn push_command(&mut self, cmd: char, param: &Parameters) {
         if !self.0.is_empty() {
             self.0.push(' ');

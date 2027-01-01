@@ -49,6 +49,8 @@ When adding or changing a parser or a player method:
 - The time and memory that `SVGPlayer` spends on a record must be
   proportional to the size of that record, or to state that the record
   consumes: the records that draw a path emit it once and clear it.
+  `EMR_SAVEDC` has to copy the path, so `MAX_SAVED_PATH_BYTES` bounds all
+  copies of a metafile together.
   Share objects of variable length via `Arc` instead of copying them on
   selection, append path data in place, write repeated patterns and
   bitmaps once, and emit no element for sub-shapes that draw nothing.

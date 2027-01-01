@@ -809,6 +809,80 @@ fn a_context_that_is_saved_by_a_skipped_record_is_not_restored() {
 }
 
 #[test]
+fn a_saved_device_context_keeps_its_path() {
+    let start = || {
+        vec![
+            record(EMR_BEGINPATH, &[]),
+            record(EMR_MOVETOEX, &[1, 0]),
+            record(EMR_LINETO, &[1, 9]),
+        ]
+    };
+    let line = |x: i32| record(EMR_LINETO, &[x, 5]);
+    let end = || record(EMR_ENDPATH, &[]);
+    let stroke = || record(EMR_STROKEPATH, &[0, 0, 9, 9]);
+    let save = || record(EMR_SAVEDC, &[]);
+    let restore = |count: i32| record(EMR_RESTOREDC, &[-count]);
+
+    // (description, records, the path of each element)
+    let cases = [
+        (
+            "Drawn before and after",
+            [start(), vec![end(), save(), stroke(), restore(1), stroke()]]
+                .concat(),
+            vec!["M 1 0 L 1 9"; 2],
+        ),
+        (
+            "Drawn once",
+            [start(), vec![end(), save(), stroke(), stroke()]].concat(),
+            vec!["M 1 0 L 1 9"],
+        ),
+        (
+            "Without a path",
+            [vec![save()], start(), vec![end(), restore(1), stroke()]].concat(),
+            vec![],
+        ),
+        (
+            "Path that is under construction",
+            [start(), vec![
+                save(),
+                line(2),
+                restore(1),
+                line(3),
+                end(),
+                stroke(),
+            ]]
+            .concat(),
+            vec!["M 1 0 L 1 9 L 3 5"],
+        ),
+        (
+            "Path that is ended in between",
+            [start(), vec![save(), end(), stroke(), restore(1), line(3)]]
+                .concat()
+                .into_iter()
+                .chain([end(), stroke()])
+                .collect(),
+            vec!["M 1 0 L 1 9", "M 1 0 L 1 9 L 3 5"],
+        ),
+        (
+            "Several contexts",
+            [
+                start(),
+                vec![save(), line(2), save(), line(3), restore(2)],
+                vec![end(), stroke()],
+            ]
+            .concat(),
+            vec!["M 1 0 L 1 9"],
+        ),
+    ];
+
+    for (desc, records, expected) in cases {
+        let svg = draw(records);
+
+        assert_eq!(attributes(&svg, "d"), expected, "{desc}: {svg}");
+    }
+}
+
+#[test]
 fn a_path_whose_end_is_skipped_starts_over() {
     let get_dc = || emf_plus_comment(0x4004, 0, &[]);
     let path = |x| {
