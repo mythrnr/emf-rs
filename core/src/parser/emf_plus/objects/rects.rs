@@ -86,6 +86,17 @@ impl EmfPlusRectF {
     pub(crate) fn is_finite(&self) -> bool {
         [self.x, self.y, self.width, self.height].iter().all(|v| v.is_finite())
     }
+
+    /// Returns the same area from its upper-left corner, with a size that is
+    /// not negative.
+    pub(crate) fn normalized(&self) -> Self {
+        Self {
+            x: self.x + self.width.min(0.0),
+            y: self.y + self.height.min(0.0),
+            width: self.width.abs(),
+            height: self.height.abs(),
+        }
+    }
 }
 
 /// Rectangle data read from a record, keeping the encoding that was

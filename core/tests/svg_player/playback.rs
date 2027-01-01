@@ -661,6 +661,49 @@ fn emf_plus_comment(record_type: u16, flags: u16, data: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+fn a_negative_size_mirrors_an_emf_plus_image() {
+    const VERSION: u32 = 0xDBC0_1002;
+    const UNIT_TYPE_PIXEL: u32 = 2;
+
+    let draw_to = |destination: [f32; 4]| {
+        let mut params = vec![u32::MAX, UNIT_TYPE_PIXEL];
+        params.extend([0.0, 0.0, 2.0, 1.0].map(f32::to_bits));
+        params.extend(destination.map(f32::to_bits));
+
+        draw(vec![
+            emf_plus_comment(0x4001, 0, &[VERSION, 0, 96, 96]),
+            // A bitmap of 2 x 1 pixels in PixelFormat32bppARGB
+            emf_plus_comment(0x4008, 5 << 8, &[
+                VERSION,
+                1,
+                2,
+                1,
+                8,
+                0x0026_200A,
+                0,
+                0xFFFF_0000,
+                0xFF00_FF00,
+            ]),
+            emf_plus_comment(0x401A, 0, &params),
+        ])
+    };
+    let upright = draw_to([10.0, 20.0, 40.0, 30.0]);
+    let (start, picture) = upright
+        .split_once(r#"<svg height="30" id="elem3""#)
+        .expect("the picture is missing");
+
+    // The opposite corner comes first.
+    let mirrored = draw_to([50.0, 50.0, -40.0, -30.0]);
+    let picture = picture.strip_suffix("</svg>").expect("no root element");
+    let expected = format!(
+        "{start}<g id=\"elem3\" transform=\"matrix(-1 0 0 -1 60 70)\"><svg \
+         height=\"30\"{picture}</g></svg>",
+    );
+
+    assert_eq!(mirrored, expected);
+}
+
+#[test]
 fn emf_records_of_an_emf_plus_only_file_need_to_be_announced() {
     const DUAL: u16 = 1;
 

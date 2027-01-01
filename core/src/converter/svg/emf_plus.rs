@@ -35,8 +35,36 @@ pub(crate) struct DrawImage {
     /// already contains it. The caller has to insert it: later draws of
     /// the same bitmap refer to it.
     pub image: Node,
+    /// The part of the image to draw. Its size is not negative.
     pub source: EmfPlusRectF,
+    /// The area that the part covers. Its size is not negative.
     pub destination: EmfPlusRectF,
+    /// Whether the part is mirrored from left to right, and upside down.
+    is_mirrored: (bool, bool),
+}
+
+impl DrawImage {
+    /// Returns the transform that mirrors the destination at its center, or
+    /// `None` if it is not mirrored.
+    pub fn mirror(&self) -> Option<String> {
+        if self.is_mirrored == (false, false) {
+            return None;
+        }
+
+        // The sum of two large numbers can exceed the range of f32.
+        let axis = |is_mirrored: bool, start: f32, length: f32| {
+            if is_mirrored {
+                (-1, 2.0 * f64::from(start) + f64::from(length))
+            } else {
+                (1, 0.0)
+            }
+        };
+        let EmfPlusRectF { x, y, width, height } = self.destination;
+        let (m11, dx) = axis(self.is_mirrored.0, x, width);
+        let (m22, dy) = axis(self.is_mirrored.1, y, height);
+
+        Some(format!("matrix({m11} 0 0 {m22} {dx} {dy})"))
+    }
 }
 
 /// The EMF+ bitmaps the SVG player has tracked so far.
@@ -83,8 +111,14 @@ impl State {
             return None;
         }
 
-        let source = record.src_rect;
-        let destination = record.rect_data.as_rect_f();
+        // A negative size mirrors the image, which the other rectangle can
+        // revert.
+        let (from, to) = (record.src_rect, record.rect_data.as_rect_f());
+        let is_mirrored = (
+            (from.width < 0.0) != (to.width < 0.0),
+            (from.height < 0.0) != (to.height < 0.0),
+        );
+        let (source, destination) = (from.normalized(), to.normalized());
 
         if !source.is_finite() || !destination.is_finite() {
             info!(
@@ -96,7 +130,12 @@ impl State {
             return None;
         }
 
-        Some(DrawImage { image: bitmap.draw(document), source, destination })
+        Some(DrawImage {
+            image: bitmap.draw(document),
+            source,
+            destination,
+            is_mirrored,
+        })
     }
 
     /// Records what the metafile contains, from the EmfPlusHeader: whether
@@ -434,6 +473,76 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_size_mirrors_the_image() {
+        let rect = |[x, y, width, height]: [f32; 4]| EmfPlusRectF {
+            x,
+            y,
+            width,
+            height,
+        };
+        let from = [1.0, 2.0, 3.0, 4.0];
+        let to = [5.0, 6.0, 7.0, 8.0];
+        // The same areas from their other corners
+        let from_right = [4.0, 2.0, -3.0, 4.0];
+        let from_bottom = [1.0, 6.0, 3.0, -4.0];
+        let to_right = [12.0, 6.0, -7.0, 8.0];
+        let to_bottom = [5.0, 14.0, 7.0, -8.0];
+        let to_both = [12.0, 14.0, -7.0, -8.0];
+
+        // (source, destination, transform)
+        let cases = [
+            (from, to, None),
+            (from, to_right, Some("matrix(-1 0 0 1 17 0)")),
+            (from, to_bottom, Some("matrix(1 0 0 -1 0 20)")),
+            (from, to_both, Some("matrix(-1 0 0 -1 17 20)")),
+            (from_right, to, Some("matrix(-1 0 0 1 17 0)")),
+            (from_right, to_right, None),
+            (from_right, to_both, Some("matrix(1 0 0 -1 0 20)")),
+            (from_bottom, to, Some("matrix(1 0 0 -1 0 20)")),
+            (from_bottom, to_bottom, None),
+        ];
+
+        for (source, destination, mirror) in cases {
+            let mut state = State::default();
+            state.store_object(
+                3,
+                bitmap_object(PixelFormat::PixelFormat32bppARGB),
+            );
+            let record = EmfPlusDrawImage {
+                src_rect: rect(source),
+                rect_data: EmfPlusRectData::Float(rect(destination)),
+                ..draw_image_record(3, UnitType::UnitTypePixel)
+            };
+            let draw = state
+                .resolve_draw_image(&record, &mut Document::default())
+                .unwrap();
+            let desc = format!("{source:?} to {destination:?}");
+
+            assert_eq!(draw.source, rect(from), "{desc}");
+            assert_eq!(draw.destination, rect(to), "{desc}");
+            assert_eq!(draw.mirror().as_deref(), mirror, "{desc}");
+        }
+    }
+
+    #[test]
+    fn an_image_far_away_is_mirrored_at_a_finite_position() {
+        let mut state = State::default();
+        state.store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB));
+        let far =
+            EmfPlusRectF { x: f32::MAX, y: 0.0, width: -1.0e38, height: 1.0 };
+        let record = EmfPlusDrawImage {
+            rect_data: EmfPlusRectData::Float(far),
+            ..draw_image_record(3, UnitType::UnitTypePixel)
+        };
+        let draw = state
+            .resolve_draw_image(&record, &mut Document::default())
+            .unwrap();
+        let mirror = draw.mirror().unwrap();
+
+        assert!(!mirror.contains("inf"), "{mirror}");
+    }
+
+    #[test]
     fn skips_draws_of_areas_that_are_not_finite() {
         let mut state = State::default();
         let mut document = Document::default();
@@ -447,6 +556,8 @@ mod tests {
                 EmfPlusRectF { y: value, ..rect },
                 EmfPlusRectF { width: value, ..rect },
                 EmfPlusRectF { height: value, ..rect },
+                // The left border is out of range.
+                EmfPlusRectF { x: f32::MIN, width: f32::MIN, ..rect },
             ];
 
             for rect in rects {
