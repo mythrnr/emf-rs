@@ -3639,12 +3639,27 @@ fn a_brush_without_a_usable_bitmap_is_not_created() {
 fn a_brush_that_is_not_created_replaces_the_object_with_its_index() {
     const GRAY_BRUSH: i32 = i32::MIN + 2;
 
-    for record_type in [EMR_CREATEDIBPATTERNBRUSHPT, EMR_CREATEMONOBRUSH] {
-        let create = create_pattern(record_type, 0, &[0x00FF_0000, 0xFF]);
+    let pattern = |record_type| {
+        with_param(create_pattern(record_type, 0, &[0x00FF_0000, 0xFF]), 1, 3)
+    };
+    let indirect = |style, hatch| {
+        record(EMR_CREATEBRUSHINDIRECT, &[1, style, 0x00FF_0000, hatch])
+    };
+    let cases = [
+        ("DIB with an unknown Usage", pattern(EMR_CREATEDIBPATTERNBRUSHPT)),
+        ("Bitmap with an unknown Usage", pattern(EMR_CREATEMONOBRUSH)),
+        ("Unknown style", indirect(12, 0)),
+        // The lower half is BS_SOLID.
+        ("Unknown style of 4 bytes", indirect(0x0001_0000, 0)),
+        ("BS_PATTERN without a pattern", indirect(3, 0)),
+        ("Unknown hatch", indirect(2, 12)),
+    ];
+
+    for (desc, create) in cases {
         let svg = draw(vec![
             record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0x00FF_0000, 0]),
             record(EMR_SELECTOBJECT, &[GRAY_BRUSH]),
-            with_param(create, 1, 3), // Unknown Usage
+            create,
             record(EMR_SELECTOBJECT, &[1]),
             record(EMR_RECTANGLE, &[10, 10, 50, 50]),
         ]);
@@ -3652,8 +3667,65 @@ fn a_brush_that_is_not_created_replaces_the_object_with_its_index() {
         assert_eq!(
             attributes(&svg, "fill").last(),
             Some(&"#808080"),
-            "{record_type:#X}: {svg}",
+            "{desc}: {svg}",
         );
+    }
+}
+
+#[test]
+fn a_record_that_sets_an_unknown_mode_is_ignored() {
+    const EMR_SETBKMODE: u32 = 0x0000_0012;
+    const EMR_SETSTRETCHBLTMODE: u32 = 0x0000_0015;
+    const EMR_SETICMMODE: u32 = 0x0000_0062;
+    const EMR_SETLAYOUT: u32 = 0x0000_0073;
+    const R2_MASKPEN: i32 = 9;
+
+    // (record type, a known mode, unknown modes)
+    let modes = [
+        (EMR_SETARCDIRECTION, 2, [0, 3]),
+        (EMR_SETBKMODE, 1, [0, 3]),
+        (EMR_SETICMMODE, 1, [0, 5]),
+        // The latter is LAYOUT_RTL and LAYOUT_BITMAPORIENTATIONPRESERVED.
+        (EMR_SETLAYOUT, 1, [2, 9]),
+        (EMR_SETMAPMODE, MM_ANISOTROPIC, [0, 9]),
+        (EMR_SETPOLYFILLMODE, 2, [0, 3]),
+        (EMR_SETROP2, R2_MASKPEN, [0, 17]),
+        (EMR_SETSTRETCHBLTMODE, 4, [0, 5]),
+    ];
+    let mut ignored = vec![
+        modify_world([2.0, 0.0, 0.0, 2.0, 0.0, 0.0], 0),
+        modify_world([2.0, 0.0, 0.0, 2.0, 0.0, 0.0], 5),
+        // The lower half is R2_COPYPEN.
+        record(EMR_SETROP2, &[0x0001_000D]),
+    ];
+    for (record_type, _, unknown) in modes {
+        ignored.extend(unknown.map(|mode| record(record_type, &[mode])));
+    }
+
+    let draw_behind = |ignored: Vec<u8>| {
+        let mut records: Vec<_> = modes
+            .iter()
+            .map(|(record_type, known, _)| record(*record_type, &[*known]))
+            .collect();
+        records.push(record(EMR_SETWINDOWEXTEX, &[200, 200]));
+        records.push(set_world(ROTATION));
+        records.push(ignored);
+        records.extend([
+            // R2_MASKPEN makes this brush translucent.
+            create_pattern(EMR_CREATEDIBPATTERNBRUSHPT, 0, &[0, 0x00FF_FFFF]),
+            record(EMR_SELECTOBJECT, &[1]),
+            arc(EMR_CHORD, [50, 0], [0, 50]),
+            text(1, 2),
+            record(EMR_POLYGON, &[0, 0, 90, 90, 3, 0, 0, 90, 0, 0, 90]),
+        ]);
+
+        draw(records)
+    };
+    // The position does not matter to the shapes.
+    let expected = draw_behind(record(EMR_MOVETOEX, &[0, 0]));
+
+    for record in ignored {
+        assert_eq!(draw_behind(record.clone()), expected, "{record:?}");
     }
 }
 

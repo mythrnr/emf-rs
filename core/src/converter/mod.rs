@@ -670,8 +670,18 @@ where
                 }
                 // object creation record
                 RecordType::EMR_CREATEBRUSHINDIRECT => {
-                    let record =
-                        EMR_CREATEBRUSHINDIRECT::parse(buf, record_type, size)?;
+                    let parsed =
+                        EMR_CREATEBRUSHINDIRECT::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(parsed)? else {
+                        player = Self::delete_uncreated(
+                            player,
+                            record_number,
+                            record,
+                            size,
+                        )?;
+
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player =
@@ -948,7 +958,10 @@ where
                 }
                 RecordType::EMR_SETARCDIRECTION => {
                     let record =
-                        EMR_SETARCDIRECTION::parse(buf, record_type, size)?;
+                        EMR_SETARCDIRECTION::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.set_arc_direction(record_number, record)?;
@@ -960,7 +973,10 @@ where
                     player = player.set_bk_color(record_number, record)?;
                 }
                 RecordType::EMR_SETBKMODE => {
-                    let record = EMR_SETBKMODE::parse(buf, record_type, size)?;
+                    let record = EMR_SETBKMODE::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.set_bk_mode(record_number, record)?;
@@ -981,7 +997,10 @@ where
                         player.set_color_adjustment(record_number, record)?;
                 }
                 RecordType::EMR_SETICMMODE => {
-                    let record = EMR_SETICMMODE::parse(buf, record_type, size)?;
+                    let record = EMR_SETICMMODE::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.set_icm_mode(record_number, record)?;
@@ -1001,7 +1020,12 @@ where
                     player = player.set_icm_profile_w(record_number, record)?;
                 }
                 RecordType::EMR_SETLAYOUT => {
-                    let record = EMR_SETLAYOUT::parse(buf, record_type, size)?;
+                    // GDI accepts a combination of the flags as well, which
+                    // `LayoutMode` cannot represent.
+                    let record = EMR_SETLAYOUT::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.set_layout(record_number, record)?;
@@ -1014,7 +1038,10 @@ where
                     player = player.set_linked_ufis(record_number, record)?;
                 }
                 RecordType::EMR_SETMAPMODE => {
-                    let record = EMR_SETMAPMODE::parse(buf, record_type, size)?;
+                    let record = EMR_SETMAPMODE::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.set_map_mode(record_number, record)?;
@@ -1035,20 +1062,29 @@ where
                 }
                 RecordType::EMR_SETPOLYFILLMODE => {
                     let record =
-                        EMR_SETPOLYFILLMODE::parse(buf, record_type, size)?;
+                        EMR_SETPOLYFILLMODE::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.set_polyfill_mode(record_number, record)?;
                 }
                 RecordType::EMR_SETROP2 => {
-                    let record = EMR_SETROP2::parse(buf, record_type, size)?;
+                    let record = EMR_SETROP2::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.set_rop2(record_number, record)?;
                 }
                 RecordType::EMR_SETSTRETCHBLTMODE => {
                     let record =
-                        EMR_SETSTRETCHBLTMODE::parse(buf, record_type, size)?;
+                        EMR_SETSTRETCHBLTMODE::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player =
@@ -1111,11 +1147,11 @@ where
                 }
                 // transform record
                 RecordType::EMR_MODIFYWORLDTRANSFORM => {
-                    let record = EMR_MODIFYWORLDTRANSFORM::parse(
-                        buf,
-                        record_type,
-                        size,
-                    )?;
+                    let record =
+                        EMR_MODIFYWORLDTRANSFORM::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player =
@@ -1136,15 +1172,18 @@ where
     }
 
     /// Returns the parsed record, or `None` for one that GDI ignores: one
-    /// with an unknown escape for a printer driver, or one that creates a
-    /// brush from a DIB with an unknown usage of the colors or a header that
-    /// is invalid or cut short.
+    /// that sets an unknown mode, one with an unknown escape for a printer
+    /// driver, or one of a brush that GDI cannot create. The style or the
+    /// hatch of such a brush is unknown or not possible in the record, or it
+    /// repeats a DIB with an unknown usage of the colors or a header that is
+    /// invalid or cut short.
     fn skip_ignored<T>(
         parsed: Result<T, ParseError>,
     ) -> Result<Option<T>, ParseError> {
         match parsed {
             Err(
-                err @ (ParseError::UnexpectedEnumValue { .. }
+                err @ (ParseError::NotSupported { .. }
+                | ParseError::UnexpectedEnumValue { .. }
                 | ParseError::WMFParseError { .. }),
             ) => {
                 info!(%err, "a record that GDI ignores is skipped");

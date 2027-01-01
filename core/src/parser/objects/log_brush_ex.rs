@@ -32,17 +32,17 @@ impl LogBrushEx {
     pub fn parse<R: crate::Read>(
         buf: &mut R,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
-        use crate::parser::records::{read_array_field, read_with};
+        use crate::parser::records::{
+            read_array_field, read_wide_enum, read_with,
+        };
 
         let mut consumed_bytes: usize = 0;
-        let brush_style = read_with(
+        let brush_style = read_wide_enum(
             buf,
             &mut consumed_bytes,
-            wmf_core::parser::BrushStyle::parse,
+            "BrushStyle",
+            wmf_core::parser::BrushStyle::from_repr,
         )?;
-        // Skip 2 bytes; wmf_core::parser::BrushStyle is 2 bytes wide
-        // and the on-disk layout pads the field to 4 bytes.
-        let _: [u8; 2] = read_array_field(buf, &mut consumed_bytes)?;
 
         let v = match brush_style {
             wmf_core::parser::BrushStyle::BS_SOLID => {

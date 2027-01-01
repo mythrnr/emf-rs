@@ -326,13 +326,19 @@ fn convert_drives_player_default_handlers() {
 
 #[test]
 fn a_brush_that_gdi_cannot_create_deletes_the_object_with_its_index() {
+    const EMR_CREATEBRUSHINDIRECT: u32 = 0x0000_0027;
     const EMR_CREATEMONOBRUSH: u32 = 0x0000_005D;
     const EMR_CREATEDIBPATTERNBRUSHPT: u32 = 0x0000_005E;
+    const BS_PATTERN: i32 = 3;
     const UNKNOWN_USAGE: i32 = 3;
 
-    for record_type in [EMR_CREATEMONOBRUSH, EMR_CREATEDIBPATTERNBRUSHPT] {
+    for (record_type, value) in [
+        (EMR_CREATEBRUSHINDIRECT, BS_PATTERN),
+        (EMR_CREATEMONOBRUSH, UNKNOWN_USAGE),
+        (EMR_CREATEDIBPATTERNBRUSHPT, UNKNOWN_USAGE),
+    ] {
         let data = emf_binary(100, 100, &[
-            crate::support::record(record_type, &[7, UNKNOWN_USAGE]),
+            crate::support::record(record_type, &[7, value, 0, 0]),
             crate::support::record(crate::support::EMR_EOF, &[0, 0]),
         ]);
 
@@ -345,7 +351,7 @@ fn a_brush_that_gdi_cannot_create_deletes_the_object_with_its_index() {
 
         assert_eq!(
             String::from_utf8(output).expect("output is not UTF-8"),
-            "delete:1 EMR_DELETEOBJECT of 16 bytes, index 7",
+            "delete:1 EMR_DELETEOBJECT of 24 bytes, index 7",
             "{record_type:#X}",
         );
     }

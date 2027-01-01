@@ -175,6 +175,12 @@ fn malformed_records_are_rejected_without_a_panic() {
             expected: Expected::PlayError,
         },
         TestCase {
+            desc: "Unusable EMR_CREATEBRUSHINDIRECT past the object table",
+            // The style is BS_PATTERN.
+            records: vec![record(EMR_CREATEBRUSHINDIRECT, &[2, 3, 0, 0])],
+            expected: Expected::PlayError,
+        },
+        TestCase {
             desc: "Unusable EMR_CREATEMONOBRUSH past the object table",
             records: vec![{
                 let mut params = pattern_brush_params(2);
