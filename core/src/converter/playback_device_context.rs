@@ -54,6 +54,16 @@ impl PlaybackDeviceContext {
         (page.m11 < 0.0) != (page.m22 < 0.0)
     }
 
+    /// Returns -1 for each axis that the mapping of the window to the
+    /// viewport flips, and 1 for another. Text of the compatible graphics
+    /// mode is scaled by it, so that it stays readable.
+    pub fn page_signs(&self) -> (f32, f32) {
+        let page = self.page_transform();
+        let sign = |scale: f32| if scale < 0.0 { -1.0 } else { 1.0 };
+
+        (sign(page.m11), sign(page.m22))
+    }
+
     /// Returns M11, M12, M21 and M22 of the transform that turns, mirrors
     /// or shears text, or `None` for upright text. It leaves out the scale,
     /// which the font size already contains.
@@ -68,11 +78,11 @@ impl PlaybackDeviceContext {
         let xform = match mode {
             crate::parser::GraphicsMode::GM_ADVANCED => self.xform.clone(),
             crate::parser::GraphicsMode::GM_COMPATIBLE => {
-                let page = self.page_transform();
+                let (m11, m22) = self.page_signs();
 
                 crate::parser::XForm {
-                    m11: if page.m11 < 0.0 { -1.0 } else { 1.0 },
-                    m22: if page.m22 < 0.0 { -1.0 } else { 1.0 },
+                    m11,
+                    m22,
                     ..crate::parser::XForm::default()
                 }
                 .then(&self.xform)

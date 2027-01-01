@@ -31,6 +31,30 @@ impl LogFont {
         }
     }
 
+    /// Returns the offset in logical units that leads `along` the baseline,
+    /// and then to a position `above` it.
+    pub(crate) fn offset_from_baseline(
+        &self,
+        ctx: &PlaybackDeviceContext,
+        graphics_mode: GraphicsMode,
+        along: f64,
+        above: f64,
+    ) -> (f64, f64) {
+        let (escapement, _) = self.angles(ctx, graphics_mode);
+        let (sin, cos) = (f64::from(escapement) / Self::TENTHS_PER_DEGREE)
+            .to_radians()
+            .sin_cos();
+        let (x_sign, y_sign) = match graphics_mode {
+            GraphicsMode::GM_ADVANCED => (1.0, 1.0),
+            GraphicsMode::GM_COMPATIBLE => ctx.page_signs(),
+        };
+
+        (
+            f64::from(x_sign) * (along * cos - above * sin),
+            f64::from(y_sign) * (-along * sin - above * cos),
+        )
+    }
+
     /// Applies the font to a `text` element at `point`. `placement` is the
     /// transform of the text as a whole, around the turn of the font.
     pub fn set_props(
@@ -369,12 +393,41 @@ impl Stroke {
 // `TA_CENTER` (0x0006) shares its low bit with `TA_RIGHT` (0x0002),
 // so the horizontal portion must be masked against 0x0006 and matched
 // as a whole instead of probing for individual flags.
+fn horizontal_alignment(value: u32) -> wmf_core::parser::TextAlignmentMode {
+    match value & 0x0000_0006 {
+        0x0000_0006 => wmf_core::parser::TextAlignmentMode::TA_CENTER,
+        0x0000_0002 => wmf_core::parser::TextAlignmentMode::TA_RIGHT,
+        _ => wmf_core::parser::TextAlignmentMode::TA_LEFT,
+    }
+}
+
 #[inline]
 pub fn text_align(value: u32) -> String {
-    match value & 0x0000_0006 {
-        0x0000_0006 => "middle".to_owned(),
-        0x0000_0002 => "end".to_owned(),
+    match horizontal_alignment(value) {
+        wmf_core::parser::TextAlignmentMode::TA_CENTER => "middle".to_owned(),
+        wmf_core::parser::TextAlignmentMode::TA_RIGHT => "end".to_owned(),
         _ => "start".to_owned(),
+    }
+}
+
+/// Whether text is drawn at the current position instead of the reference
+/// point of its record.
+#[inline]
+pub fn is_at_current_position(value: u32) -> bool {
+    value & wmf_core::parser::TextAlignmentMode::TA_UPDATECP as u32 != 0
+}
+
+/// Returns the direction in which text moves the current position along its
+/// baseline, or `None` when the position stays.
+pub fn direction_of_move(value: u32) -> Option<f64> {
+    if !is_at_current_position(value) {
+        return None;
+    }
+
+    match horizontal_alignment(value) {
+        wmf_core::parser::TextAlignmentMode::TA_CENTER => None,
+        wmf_core::parser::TextAlignmentMode::TA_RIGHT => Some(-1.0),
+        _ => Some(1.0),
     }
 }
 

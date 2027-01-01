@@ -33,6 +33,7 @@ const EMR_DELETEOBJECT: u32 = 0x0000_0028;
 const EMR_SETTEXTCOLOR: u32 = 0x0000_0018;
 const EMR_SETBKCOLOR: u32 = 0x0000_0019;
 const EMR_SETROP2: u32 = 0x0000_0014;
+const EMR_SETTEXTALIGN: u32 = 0x0000_0016;
 const EMR_SETBRUSHORGEX: u32 = 0x0000_000D;
 const EMR_CREATEMONOBRUSH: u32 = 0x0000_005D;
 const EMR_CREATEDIBPATTERNBRUSHPT: u32 = 0x0000_005E;
@@ -2920,6 +2921,222 @@ fn text_follows_the_transform() {
         let svg = draw(vec![set_world(world), text(10, 20)]);
 
         assert!(attributes(&svg, "transform").is_empty(), "{world:?}: {svg}");
+    }
+}
+
+#[test]
+fn the_text_alignment_determines_the_anchor() {
+    // (alignment, text-anchor, dominant-baseline)
+    let cases = [
+        (0x00, "start", "text-before-edge"),
+        (0x01, "start", "text-before-edge"),
+        (0x02, "end", "text-before-edge"),
+        (0x03, "end", "text-before-edge"),
+        (0x06, "middle", "text-before-edge"),
+        (0x07, "middle", "text-before-edge"),
+        (0x08, "start", "text-after-edge"),
+        (0x0A, "end", "text-after-edge"),
+        (0x18, "start", "alphabetic"),
+        (0x1E, "middle", "alphabetic"),
+    ];
+
+    for (alignment, anchor, baseline) in cases {
+        let svg =
+            draw(vec![record(EMR_SETTEXTALIGN, &[alignment]), text(7, 9)]);
+
+        assert_eq!(attributes(&svg, "text-anchor"), [anchor], "{alignment}");
+        assert_eq!(
+            attributes(&svg, "dominant-baseline"),
+            [baseline],
+            "{alignment}",
+        );
+    }
+}
+
+/// Draws "Hi" like `text_in_mode`, but with other options and spacing.
+fn text_with_spacing(mode: i32, options: i32, spacing: &[i32]) -> Vec<u8> {
+    let off_dx = if spacing.is_empty() { 0 } else { 64 };
+    let mut params = vec![0, 0, 0, 0, mode, 0, 0, 7, 9, 2, 60, options];
+    params.extend([off_dx, 0x0069_0048]);
+    params.extend(spacing);
+    record(EMR_EXTTEXTOUTW, &params)
+}
+
+#[test]
+fn text_moves_the_current_position_when_its_alignment_asks_for_it() {
+    const ETO_PDY: i32 = 0x2000;
+    const TA_UPDATECP: i32 = 0x01;
+    const TA_RIGHT: i32 = 0x02;
+    const TA_CENTER: i32 = 0x06;
+    const TA_BASELINE: i32 = 0x18;
+    const SPACING: &[i32] = &[5, 6];
+    // Each character goes to the right, and then up.
+    const SPACING_UP: &[i32] = &[5, 1, 6, 2];
+
+    let flipped = |x, y| {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[100 * x, 100 * y]),
+            record(EMR_SETVIEWPORTORGEX, &[50 - 50 * x, 50 - 50 * y]),
+        ]
+    };
+    let x_left = || flipped(-1, 1);
+    let y_up = || flipped(1, -1);
+    let scaled = || vec![set_world([2.0, 0.0, 0.0, 2.0, 0.0, 0.0])];
+    let draw = |mapping, alignment, (escapement, orientation), text| {
+        let mut records: Vec<Vec<u8>> = mapping;
+        records.extend([
+            create_font(-20, escapement, orientation),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_SETTEXTALIGN, &[alignment]),
+            record(EMR_MOVETOEX, &[40, 30]),
+            text,
+            record(EMR_LINETO, &[40, 30]),
+        ]);
+        draw(records)
+    };
+
+    // (description, alignment, escapement, options, spacing, position behind
+    // the text)
+    let alignments = [
+        ("Left", TA_UPDATECP, 0, 0, SPACING, "51 30"),
+        ("Baseline", TA_UPDATECP | TA_BASELINE, 0, 0, SPACING, "51 30"),
+        ("Right", TA_UPDATECP | TA_RIGHT, 0, 0, SPACING, "29 30"),
+        ("Center", TA_UPDATECP | TA_CENTER, 0, 0, SPACING, "40 30"),
+        ("Backwards", TA_UPDATECP, 0, 0, &[5, -6], "39 30"),
+        ("Without spacing", TA_UPDATECP, 0, 0, &[], "40 30"),
+        ("Upwards", TA_UPDATECP, 0, ETO_PDY, SPACING_UP, "51 27"),
+        ("Right, upwards", 0x03, 0, ETO_PDY, SPACING_UP, "29 33"),
+        ("Quarter turn", TA_UPDATECP, 900, 0, SPACING, "40 19"),
+        ("Turned, upwards", TA_UPDATECP, 900, ETO_PDY, SPACING_UP, "37 19"),
+        // The strings end at (47.78, 22.22) and (47.78, 37.78).
+        ("Rounded", TA_UPDATECP, 450, 0, SPACING, "48 22"),
+        ("Rounded, down", TA_UPDATECP, -450, 0, SPACING, "48 38"),
+    ];
+
+    for (desc, alignment, escapement, options, spacing, end) in alignments {
+        for (mode, orientation) in [
+            (GM_COMPATIBLE, escapement),
+            (GM_ADVANCED, escapement),
+            // Upright characters on a turned baseline.
+            (GM_ADVANCED, 0),
+        ] {
+            let text = text_with_spacing(mode, options, spacing);
+            let angles = (escapement, orientation);
+            let svg = draw(vec![], alignment, angles, text);
+
+            assert_eq!(texts(&svg), [("40", "30", "Hi")], "{desc}: {svg}");
+            assert_eq!(
+                attributes(&svg, "d"),
+                [format!("M {end} L 40 30")],
+                "{desc}",
+            );
+        }
+    }
+
+    // (description, mapping, escapement, position behind the text in the
+    // compatible and in the advanced graphics mode)
+    let mappings = [
+        ("Scaled", scaled(), 0, "M 102 54", "M 102 54"),
+        ("x axis to the left", x_left(), 0, "M 71 27", "M 49 27"),
+        ("x axis to the left, turned", x_left(), 900, "M 63 41", "M 63 19"),
+        ("y axis pointing up", y_up(), 0, "M 51 67", "M 51 73"),
+        ("y axis pointing up, turned", y_up(), 900, "M 43 81", "M 37 81"),
+    ];
+
+    for (desc, mapping, escapement, compatible, advanced) in mappings {
+        for (mode, end) in
+            [(GM_COMPATIBLE, compatible), (GM_ADVANCED, advanced)]
+        {
+            let text = text_with_spacing(mode, ETO_PDY, SPACING_UP);
+            let angles = (escapement, escapement);
+            let svg = draw(mapping.clone(), TA_UPDATECP, angles, text);
+            let data = attributes(&svg, "d");
+
+            assert!(data[0].starts_with(end), "{desc}, mode {mode}: {svg}");
+        }
+    }
+
+    // Without the flag, the record has the position of the text.
+    let svg = draw(vec![], TA_BASELINE, (0, 0), text(1, 2));
+
+    assert_eq!(texts(&svg), [("1", "2", "Hi")], "{svg}");
+    assert_eq!(attributes(&svg, "d"), ["M 40 30 L 40 30"]);
+}
+
+#[test]
+fn an_axis_without_an_extent_does_not_reverse_text() {
+    const ETO_PDY: i32 = 0x2000;
+
+    let svg = draw(vec![
+        record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+        record(EMR_SETTEXTALIGN, &[1]),
+        record(EMR_MOVETOEX, &[40, 30]),
+        record(EMR_SETVIEWPORTEXTEX, &[0, 0]),
+        text_with_spacing(GM_COMPATIBLE, ETO_PDY, &[5, 1, 6, 2]),
+        record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+        record(EMR_LINETO, &[40, 30]),
+    ]);
+
+    assert_eq!(attributes(&svg, "d"), ["M 51 27 L 40 30"], "{svg}");
+}
+
+#[test]
+fn every_text_record_starts_at_the_current_position() {
+    let hi = utf16("Hi");
+    let mut small = vec![7, 9, 2, 0x0100, GM_COMPATIBLE, 0, 0];
+    small.extend(packed(&hi));
+
+    // EMR_SMALLTEXTOUT has no spacing that tells the width of its text.
+    let cases = [
+        (text(7, 9), vec![("40", "30", "Hi")], "M 50 30 L 0 0"),
+        (
+            poly_text(EMR_POLYTEXTOUTW, &[(7, 9, 2, &hi), (1, 2, 2, &hi)]),
+            vec![("40", "30", "Hi"), ("50", "30", "Hi")],
+            "M 60 30 L 0 0",
+        ),
+        (
+            record(EMR_SMALLTEXTOUT, &small),
+            vec![("40", "30", "Hi")],
+            "M 40 30 L 0 0",
+        ),
+    ];
+
+    for (record_of_text, expected, line) in cases {
+        let svg = draw(vec![
+            record(EMR_SETTEXTALIGN, &[1]),
+            record(EMR_MOVETOEX, &[40, 30]),
+            record_of_text,
+            record(EMR_LINETO, &[0, 0]),
+        ]);
+
+        assert_eq!(texts(&svg), expected, "{svg}");
+        assert_eq!(attributes(&svg, "d"), [line], "{svg}");
+    }
+}
+
+#[test]
+fn a_path_continues_behind_the_text_that_moves_the_current_position() {
+    // (text, path)
+    let cases = [
+        (text(7, 9), "M 40 30 L 40 50 M 50 50 L 0 0 Z"),
+        // Without characters, the text moves nothing.
+        (with_param(text(7, 9), 9, 0), "M 40 30 L 40 50 L 0 0 Z"),
+        // A blank has no outline, but a width.
+        (blank_text(), "M 40 30 L 40 50 M 50 50 L 0 0 Z"),
+    ];
+
+    for (text, expected) in cases {
+        let data = path_data(stroked_path(&[
+            record(EMR_SETTEXTALIGN, &[1]),
+            record(EMR_MOVETOEX, &[40, 30]),
+            record(EMR_LINETO, &[40, 50]),
+            text,
+            record(EMR_LINETO, &[0, 0]),
+            record(EMR_CLOSEFIGURE, &[]),
+        ]));
+
+        assert_eq!(data, [expected]);
     }
 }
 
