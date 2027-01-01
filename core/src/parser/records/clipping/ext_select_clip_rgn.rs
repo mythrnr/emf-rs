@@ -21,8 +21,9 @@ pub struct EMR_EXTSELECTCLIPRGN {
     /// omitted and the clipping region SHOULD be set to the default clipping
     /// region.
     ///
-    /// It holds one object, or none when RgnDataSize is zero. GDI records the
-    /// region in device units, although the specification calls them logical.
+    /// It holds one object, or none when RgnDataSize is zero, or when the
+    /// Size field of its RegionDataHeader is too small. GDI records the region
+    /// in device units, although the specification calls them logical.
     pub rgn_data: Vec<crate::parser::RegionData>,
 }
 

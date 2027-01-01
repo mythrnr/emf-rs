@@ -64,9 +64,10 @@ pub(crate) use default_record_handlers;
 ///
 /// [`EMFConverter`](crate::converter::EMFConverter) drives the trait: it
 /// parses the record stream and calls the method matching each record. A
-/// record with an unknown mode or an unknown escape is skipped. For a record
-/// of a brush that GDI cannot create, it calls [`delete_object`] with the
-/// index of the brush instead.
+/// record that GDI ignores, because it does not know or accept a value, is
+/// skipped. If it would create an object, [`delete_object`] is called with the
+/// index of the object instead. Where GDI uses another value, the record has
+/// that one, such as `GM_ADVANCED` for an unknown graphics mode.
 ///
 /// [`delete_object`]: Player::delete_object
 /// [`generate`]: Player::generate

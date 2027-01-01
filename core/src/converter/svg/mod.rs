@@ -2053,10 +2053,13 @@ impl crate::converter::Player for SVGPlayer {
             record;
 
         if !start_angle.is_finite() || !sweep_angle.is_finite() {
-            return Err(PlayError::invalid_record(format!(
-                "angles of EMR_ANGLEARC are not finite: start={start_angle}, \
-                 sweep={sweep_angle}",
-            )));
+            info!(
+                %start_angle,
+                %sweep_angle,
+                "EMR_ANGLEARC is skipped because its angles are not finite.",
+            );
+
+            return Ok(self);
         }
 
         // Every turn after the first one covers it again.

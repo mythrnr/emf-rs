@@ -43,11 +43,7 @@ impl EMR_SETARCDIRECTION {
             record_type as u32,
             crate::parser::RecordType::EMR_SETARCDIRECTION as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size",
-            size.byte_count(),
-            0x0000000C,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x000C)?;
 
         let arc_direction =
             read_with(buf, &mut size, crate::parser::ArcDirection::parse)?;

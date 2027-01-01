@@ -6,6 +6,7 @@ use emf_core::converter::{ConvertError, convert_to_svg};
 
 use crate::support::{EMR_EOF, emf_binary, record};
 
+const EMR_POLYLINE: u32 = 0x0000_0004;
 const EMR_POLYLINETO16: u32 = 0x0000_0059;
 const EMR_POLYPOLYLINE: u32 = 0x0000_0007;
 const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
@@ -15,6 +16,8 @@ const EMR_MOVETOEX: u32 = 0x0000_001B;
 const EMR_SCALEVIEWPORTEXTEX: u32 = 0x0000_001F;
 const EMR_SCALEWINDOWEXTEX: u32 = 0x0000_0020;
 const EMR_SAVEDC: u32 = 0x0000_0021;
+const EMR_SETCOLORADJUSTMENT: u32 = 0x0000_0017;
+const EMR_SETARCDIRECTION: u32 = 0x0000_0039;
 const EMR_SELECTOBJECT: u32 = 0x0000_0025;
 const EMR_CREATEPEN: u32 = 0x0000_0026;
 const EMR_CREATEBRUSHINDIRECT: u32 = 0x0000_0027;
@@ -315,15 +318,6 @@ fn malformed_records_are_rejected_without_a_panic() {
             expected: Expected::ParseError,
         },
         TestCase {
-            desc: "EMR_POLYTEXTOUTW with half of a surrogate pair",
-            records: vec![record(EMR_POLYTEXTOUTW, &[
-                0, 0, 0, 0, 1, 0, 0, 1, // up to cStrings
-                0, 0, 1, 80, 0, 0, 0, 0, 0, 84, // one entry
-                0xD800, 5,
-            ])],
-            expected: Expected::ParseError,
-        },
-        TestCase {
             desc: "EMR_POLYTEXTOUTA with offString before the strings",
             records: vec![record(
                 EMR_POLYTEXTOUTA,
@@ -359,12 +353,24 @@ fn malformed_records_are_rejected_without_a_panic() {
             expected: Expected::ParseError,
         },
         TestCase {
-            desc: "EMR_BITBLT with an unknown raster operation",
-            records: vec![{
-                let mut params = vec![0, 0, 0, 0, 0, 0, 1, 1, 0x00CC_0021];
-                params.resize(23, 0);
-                record(0x0000_004C, &params)
-            }],
+            desc: "EMR_SETCOLORADJUSTMENT without most of its fields",
+            records: vec![record(EMR_SETCOLORADJUSTMENT, &[24])],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "EMR_SETARCDIRECTION without its field",
+            records: vec![record(EMR_SETARCDIRECTION, &[])],
+            expected: Expected::ParseError,
+        },
+        TestCase {
+            desc: "EMR_POLYLINE with more points than the limit",
+            records: vec![record(EMR_POLYLINE, &[
+                0,
+                0,
+                9,
+                9,
+                16 * 1024 * 1024 + 1,
+            ])],
             expected: Expected::ParseError,
         },
         TestCase {

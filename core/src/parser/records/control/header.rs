@@ -730,9 +730,11 @@ mod tests {
             );
         }
 
-        // A high surrogate without its counterpart is not valid UTF-16.
+        // A high surrogate without its counterpart is replaced.
         let mut data = data;
         data[102..106].copy_from_slice(&[0x00, 0xD8, b'i', 0]);
-        assert!(EMR_HEADER::parse(&mut data.as_slice()).is_err());
+        let header = EMR_HEADER::parse(&mut data.as_slice()).unwrap();
+        let (_, description, _) = summarize(header.emf_header_record_buffer);
+        assert_eq!(description.as_deref(), Some("\u{FFFD}i"));
     }
 }

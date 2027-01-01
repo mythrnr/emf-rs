@@ -52,3 +52,17 @@ pub use self::{
     polyline_to::*, polyline_to_16::*, rectangle::*, round_rect::*,
     set_pixel_v::*, small_text_out::*, stroke_and_fill_path::*, stroke_path::*,
 };
+
+/// Reads the field with the graphics mode of a text record.
+///
+/// GDI keeps its own mode when the one of the record is unknown. That is
+/// `GM_ADVANCED` while it plays a metafile.
+fn read_graphics_mode<R: crate::Read>(
+    buf: &mut R,
+    size: &mut crate::parser::Size,
+) -> Result<crate::parser::GraphicsMode, crate::parser::ParseError> {
+    let value: u32 = crate::parser::records::read_field(buf, size)?;
+
+    Ok(crate::parser::GraphicsMode::from_repr(value)
+        .unwrap_or(crate::parser::GraphicsMode::GM_ADVANCED))
+}

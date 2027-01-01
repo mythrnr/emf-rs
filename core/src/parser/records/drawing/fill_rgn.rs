@@ -29,7 +29,8 @@ pub struct EMR_FILLRGN {
     /// rectangles specified by the RegionData object in the RgnData field.) be
     /// used as the bounding region when this record is processed.
     ///
-    /// It holds one object, or none when RgnDataSize is zero.
+    /// It holds one object, or none when RgnDataSize is zero, or when the
+    /// Size field of its RegionDataHeader is too small.
     pub rgn_data: Vec<crate::parser::RegionData>,
 }
 

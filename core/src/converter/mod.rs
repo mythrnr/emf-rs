@@ -81,6 +81,23 @@ where
     P: crate::converter::Player,
     WP: wmf_core::converter::Player,
 {
+    /// Whether a record of the type `record_type` creates an object, whose
+    /// index is the first of its fields.
+    const fn creates_object(record_type: RecordType) -> bool {
+        matches!(
+            record_type,
+            RecordType::EMR_CREATEBRUSHINDIRECT
+                | RecordType::EMR_CREATECOLORSPACE
+                | RecordType::EMR_CREATECOLORSPACEW
+                | RecordType::EMR_CREATEDIBPATTERNBRUSHPT
+                | RecordType::EMR_CREATEMONOBRUSH
+                | RecordType::EMR_CREATEPALETTE
+                | RecordType::EMR_CREATEPEN
+                | RecordType::EMR_EXTCREATEFONTINDIRECTW
+                | RecordType::EMR_EXTCREATEPEN
+        )
+    }
+
     /// Empties the entry of the object table for the object that `record`
     /// would create, whose fields start with its index. GDI does the same
     /// when it fails to create the object.
@@ -108,25 +125,67 @@ where
     /// part of the metafile that creates it: selecting an object that is
     /// missing would leave the former one in its place.
     const fn is_always_played(record_type: RecordType) -> bool {
-        matches!(
-            record_type,
-            RecordType::EMR_COMMENT
-                | RecordType::EMR_EOF
-                | RecordType::EMR_CREATEBRUSHINDIRECT
-                | RecordType::EMR_CREATECOLORSPACE
-                | RecordType::EMR_CREATECOLORSPACEW
-                | RecordType::EMR_CREATEDIBPATTERNBRUSHPT
-                | RecordType::EMR_CREATEMONOBRUSH
-                | RecordType::EMR_CREATEPALETTE
-                | RecordType::EMR_CREATEPEN
-                | RecordType::EMR_EXTCREATEFONTINDIRECTW
-                | RecordType::EMR_EXTCREATEPEN
-                | RecordType::EMR_COLORCORRECTPALETTE
-                | RecordType::EMR_DELETECOLORSPACE
-                | RecordType::EMR_DELETEOBJECT
-                | RecordType::EMR_RESIZEPALETTE
-                | RecordType::EMR_SETPALETTEENTRIES
-        )
+        Self::creates_object(record_type)
+            || matches!(
+                record_type,
+                RecordType::EMR_COMMENT
+                    | RecordType::EMR_EOF
+                    | RecordType::EMR_COLORCORRECTPALETTE
+                    | RecordType::EMR_DELETECOLORSPACE
+                    | RecordType::EMR_DELETEOBJECT
+                    | RecordType::EMR_RESIZEPALETTE
+                    | RecordType::EMR_SETPALETTEENTRIES
+            )
+    }
+
+    /// Whether GDI ignores a record of the type `record_type` that fails with
+    /// `err`, or fails to create its object. It does so for a value that it
+    /// does not know or accept, and plays the next record. A record that lacks
+    /// some of its data is broken instead.
+    fn is_ignored(record_type: RecordType, err: &ParseError) -> bool {
+        use wmf_core::parser::ParseError as Cause;
+
+        match err {
+            ParseError::FieldOutOfInclusiveRange { .. }
+            | ParseError::ForbiddenField { .. }
+            | ParseError::NotSupported { .. }
+            | ParseError::UnexpectedEnumValue { .. } => true,
+            ParseError::WMFParseError { cause } => {
+                matches!(
+                    cause,
+                    Cause::MismatchedField { .. }
+                        | Cause::UnexpectedEnumValue { .. }
+                )
+                // The name of a file is no valid text.
+                || matches!(
+                    (record_type, cause),
+                    (
+                        RecordType::EMR_CREATECOLORSPACEW,
+                        Cause::UnexpectedPattern { .. }
+                    )
+                )
+                // The header of a DIB is invalid or cut short.
+                || matches!(
+                    record_type,
+                    RecordType::EMR_CREATEDIBPATTERNBRUSHPT
+                        | RecordType::EMR_CREATEMONOBRUSH
+                )
+            }
+            // The state to restore is not one of those that are saved.
+            ParseError::UnexpectedPattern { .. } => {
+                matches!(record_type, RecordType::EMR_RESTOREDC)
+            }
+            ParseError::FieldOutOfRange { .. } => matches!(
+                record_type,
+                RecordType::EMR_RESIZEPALETTE
+                    | RecordType::EMR_SETCOLORADJUSTMENT
+            ),
+            // The size of the object is unknown, and not the one of the record.
+            ParseError::MismatchedField { field, .. } => {
+                *field == "size (ColorAdjustment)"
+            }
+            _ => false,
+        }
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(
@@ -273,39 +332,27 @@ where
             // Parses the record and hands it to the method of the player.
             macro_rules! deliver {
                 ($record:ident, $method:ident) => {{
-                    let record = $record::parse(buf, record_type, size)?;
+                    let record = match $record::parse(buf, record_type, size) {
+                        Err(err) if Self::is_ignored(record_type, &err) => {
+                            info!(
+                                %record_number,
+                                ?record_type,
+                                %err,
+                                "a record that GDI ignores is skipped",
+                            );
 
-                    debug!(%record_number, ?record);
-                    player = player.$method(record_number, record)?;
-                }};
-            }
+                            if Self::creates_object(record_type) {
+                                player = Self::delete_uncreated(
+                                    player,
+                                    record_number,
+                                    record,
+                                    size,
+                                )?;
+                            }
 
-            // Skips a record that GDI ignores.
-            macro_rules! deliver_known {
-                ($record:ident, $method:ident) => {{
-                    let parsed = $record::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(parsed)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.$method(record_number, record)?;
-                }};
-            }
-
-            // Empties the entry of an object that GDI cannot create.
-            macro_rules! deliver_created {
-                ($record:ident, $method:ident) => {{
-                    let parsed = $record::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(parsed)? else {
-                        player = Self::delete_uncreated(
-                            player,
-                            record_number,
-                            record,
-                            size,
-                        )?;
-
-                        continue;
+                            continue;
+                        }
+                        parsed => parsed?,
                     };
 
                     debug!(%record_number, ?record);
@@ -491,20 +538,17 @@ where
                 }
                 // escape record
                 RecordType::EMR_DRAWESCAPE => {
-                    deliver_known!(EMR_DRAWESCAPE, draw_escape);
+                    deliver!(EMR_DRAWESCAPE, draw_escape);
                 }
                 RecordType::EMR_EXTESCAPE => {
-                    deliver_known!(EMR_EXTESCAPE, ext_escape);
+                    deliver!(EMR_EXTESCAPE, ext_escape);
                 }
                 RecordType::EMR_NAMEDESCAPE => {
-                    deliver_known!(EMR_NAMEDESCAPE, named_escape);
+                    deliver!(EMR_NAMEDESCAPE, named_escape);
                 }
                 // object creation record
                 RecordType::EMR_CREATEBRUSHINDIRECT => {
-                    deliver_created!(
-                        EMR_CREATEBRUSHINDIRECT,
-                        create_brush_indirect
-                    );
+                    deliver!(EMR_CREATEBRUSHINDIRECT, create_brush_indirect);
                 }
                 RecordType::EMR_CREATECOLORSPACE => {
                     deliver!(EMR_CREATECOLORSPACE, create_color_space);
@@ -513,13 +557,13 @@ where
                     deliver!(EMR_CREATECOLORSPACEW, create_color_space_w);
                 }
                 RecordType::EMR_CREATEDIBPATTERNBRUSHPT => {
-                    deliver_created!(
+                    deliver!(
                         EMR_CREATEDIBPATTERNBRUSHPT,
                         create_dib_pattern_brush_pt
                     );
                 }
                 RecordType::EMR_CREATEMONOBRUSH => {
-                    deliver_created!(EMR_CREATEMONOBRUSH, create_mono_brush);
+                    deliver!(EMR_CREATEMONOBRUSH, create_mono_brush);
                 }
                 RecordType::EMR_CREATEPALETTE => {
                     deliver!(EMR_CREATEPALETTE, create_palette);
@@ -619,13 +663,13 @@ where
                     deliver!(EMR_SCALEWINDOWEXTEX, scale_window_ext_ex);
                 }
                 RecordType::EMR_SETARCDIRECTION => {
-                    deliver_known!(EMR_SETARCDIRECTION, set_arc_direction);
+                    deliver!(EMR_SETARCDIRECTION, set_arc_direction);
                 }
                 RecordType::EMR_SETBKCOLOR => {
                     deliver!(EMR_SETBKCOLOR, set_bk_color);
                 }
                 RecordType::EMR_SETBKMODE => {
-                    deliver_known!(EMR_SETBKMODE, set_bk_mode);
+                    deliver!(EMR_SETBKMODE, set_bk_mode);
                 }
                 RecordType::EMR_SETBRUSHORGEX => {
                     deliver!(EMR_SETBRUSHORGEX, set_brush_org_ex);
@@ -634,7 +678,7 @@ where
                     deliver!(EMR_SETCOLORADJUSTMENT, set_color_adjustment);
                 }
                 RecordType::EMR_SETICMMODE => {
-                    deliver_known!(EMR_SETICMMODE, set_icm_mode);
+                    deliver!(EMR_SETICMMODE, set_icm_mode);
                 }
                 RecordType::EMR_SETICMPROFILEA => {
                     deliver!(EMR_SETICMPROFILEA, set_icm_profile_a);
@@ -645,13 +689,13 @@ where
                 // GDI accepts a combination of the flags as well, which
                 // `LayoutMode` cannot represent.
                 RecordType::EMR_SETLAYOUT => {
-                    deliver_known!(EMR_SETLAYOUT, set_layout);
+                    deliver!(EMR_SETLAYOUT, set_layout);
                 }
                 RecordType::EMR_SETLINKEDUFIS => {
                     deliver!(EMR_SETLINKEDUFIS, set_linked_ufis);
                 }
                 RecordType::EMR_SETMAPMODE => {
-                    deliver_known!(EMR_SETMAPMODE, set_map_mode);
+                    deliver!(EMR_SETMAPMODE, set_map_mode);
                 }
                 RecordType::EMR_SETMAPPERFLAGS => {
                     deliver!(EMR_SETMAPPERFLAGS, set_mapper_flags);
@@ -660,13 +704,13 @@ where
                     deliver!(EMR_SETMITERLIMIT, set_miter_limit);
                 }
                 RecordType::EMR_SETPOLYFILLMODE => {
-                    deliver_known!(EMR_SETPOLYFILLMODE, set_polyfill_mode);
+                    deliver!(EMR_SETPOLYFILLMODE, set_polyfill_mode);
                 }
                 RecordType::EMR_SETROP2 => {
-                    deliver_known!(EMR_SETROP2, set_rop2);
+                    deliver!(EMR_SETROP2, set_rop2);
                 }
                 RecordType::EMR_SETSTRETCHBLTMODE => {
-                    deliver_known!(EMR_SETSTRETCHBLTMODE, set_stretch_blt_mode);
+                    deliver!(EMR_SETSTRETCHBLTMODE, set_stretch_blt_mode);
                 }
                 RecordType::EMR_SETTEXTALIGN => {
                     deliver!(EMR_SETTEXTALIGN, set_text_align);
@@ -691,10 +735,7 @@ where
                 }
                 // transform record
                 RecordType::EMR_MODIFYWORLDTRANSFORM => {
-                    deliver_known!(
-                        EMR_MODIFYWORLDTRANSFORM,
-                        modify_world_transform
-                    );
+                    deliver!(EMR_MODIFYWORLDTRANSFORM, modify_world_transform);
                 }
                 RecordType::EMR_SETWORLDTRANSFORM => {
                     deliver!(EMR_SETWORLDTRANSFORM, set_world_transform);
@@ -703,28 +744,5 @@ where
         }
 
         Ok(player.generate()?)
-    }
-
-    /// Returns the parsed record, or `None` for one that GDI ignores: one
-    /// that sets an unknown mode, one with an unknown escape for a printer
-    /// driver, or one of a brush that GDI cannot create. The style or the
-    /// hatch of such a brush is unknown or not possible in the record, or it
-    /// repeats a DIB with an unknown usage of the colors or a header that is
-    /// invalid or cut short.
-    fn skip_ignored<T>(
-        parsed: Result<T, ParseError>,
-    ) -> Result<Option<T>, ParseError> {
-        match parsed {
-            Err(
-                err @ (ParseError::NotSupported { .. }
-                | ParseError::UnexpectedEnumValue { .. }
-                | ParseError::WMFParseError { .. }),
-            ) => {
-                info!(%err, "a record that GDI ignores is skipped");
-
-                Ok(None)
-            }
-            parsed => parsed.map(Some),
-        }
     }
 }

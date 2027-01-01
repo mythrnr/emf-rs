@@ -486,29 +486,10 @@ fn fill<R: crate::Read>(
     Ok(())
 }
 
-/// Convert UTF16-LE bytes to String.
-///
-/// Streams `u16` code units straight into `char::decode_utf16` so the
-/// output `String` is built in a single pass.
+/// Converts UTF-16LE bytes to a String. GDI draws text with half of a
+/// surrogate pair as well, so that half is replaced.
 fn utf16le_bytes_to_string(bytes: &[u8]) -> Result<String, ParseError> {
-    let units = utf16le_units(bytes)?;
-
-    // Worst-case: every BMP code unit yields a 1-3 byte UTF-8 char,
-    // surrogate pairs collapse two units into one 4-byte char. Reserving
-    // `bytes.len() / 2` chars (i.e. units count) is a safe lower bound.
-    let mut out = String::with_capacity(bytes.len() / 2);
-    for c in core::char::decode_utf16(units) {
-        match c {
-            Ok(ch) => out.push(ch),
-            Err(err) => {
-                return Err(ParseError::UnexpectedPattern {
-                    cause: err.to_string().into(),
-                });
-            }
-        }
-    }
-
-    Ok(out)
+    utf16le_units(bytes).map(utf16_to_string_lossy)
 }
 
 /// Converts the UTF-16LE bytes ahead of the first NULL to a String.

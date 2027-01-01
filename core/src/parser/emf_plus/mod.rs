@@ -71,9 +71,7 @@ pub(crate) fn read_utf16_field<R: crate::Read>(
         (char_count as usize) * 2,
     )?;
 
-    Ok(crate::parser::utf16_to_string_lossy(crate::parser::utf16le_units(
-        &bytes,
-    )?))
+    crate::parser::utf16le_bytes_to_string(&bytes)
 }
 
 /// Whether an EMR_COMMENT payload carries EMF+ records.

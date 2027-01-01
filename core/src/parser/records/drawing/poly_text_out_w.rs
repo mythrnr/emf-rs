@@ -60,8 +60,7 @@ impl EMR_POLYTEXTOUTW {
         )?;
 
         let bounds = read_with(buf, &mut size, wmf_core::parser::RectL::parse)?;
-        let i_graphics_mode =
-            read_with(buf, &mut size, crate::parser::GraphicsMode::parse)?;
+        let i_graphics_mode = super::read_graphics_mode(buf, &mut size)?;
         let ex_scale: f32 = read_field(buf, &mut size)?;
         let ey_scale: f32 = read_field(buf, &mut size)?;
         let c_strings: u32 = read_field(buf, &mut size)?;

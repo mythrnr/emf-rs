@@ -33,12 +33,6 @@ impl LogPalette {
         let version = read_field(buf, &mut consumed_bytes)?;
         let number_of_entries: u16 = read_field(buf, &mut consumed_bytes)?;
 
-        crate::parser::ParseError::expect_eq(
-            "version (LogPalette)",
-            version,
-            0x0300_u16,
-        )?;
-
         let palette_entries = {
             let mut entries = bounded_vec(number_of_entries as usize);
 

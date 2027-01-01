@@ -43,11 +43,7 @@ impl EMR_COLORCORRECTPALETTE {
             record_type as u32,
             crate::parser::RecordType::EMR_COLORCORRECTPALETTE as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size field",
-            size.byte_count() as u32,
-            0x00000018_u32,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x0018)?;
 
         let ih_palette = read_field(buf, &mut size)?;
         let n_first_entry = read_field(buf, &mut size)?;

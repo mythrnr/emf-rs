@@ -16,25 +16,30 @@ pub use self::{
     transparent_blt::*,
 };
 
-/// Parses a raster operation without the flags that GDI accepts along with
-/// it: `CAPTUREBLT` and `NOMIRRORBITMAP` decide how a window is copied, not
-/// how the pixels are combined, and the enumeration does not know them.
+/// Parses a raster operation by the index in its third byte, which is all that
+/// GDI looks at. The two bytes below hold a code that follows from the index,
+/// and the one above holds flags that decide how a window is copied, not how
+/// the pixels are combined.
 fn parse_raster_operation<R: crate::Read>(
     buf: &mut R,
 ) -> Result<
     (wmf_core::parser::TernaryRasterOperation, usize),
     crate::parser::ParseError,
 > {
-    const CAPTUREBLT: u32 = 0x4000_0000;
-    const NOMIRRORBITMAP: u32 = 0x8000_0000;
+    use strum::IntoEnumIterator;
 
+    let index_of = |value: u32| value.to_le_bytes()[2];
     let mut consumed_bytes: usize = 0;
     let value: u32 =
         crate::parser::records::read_field(buf, &mut consumed_bytes)?;
-    let value = value & !(CAPTUREBLT | NOMIRRORBITMAP);
-    let (operation, _) = wmf_core::parser::TernaryRasterOperation::parse(
-        &mut &value.to_le_bytes()[..],
-    )?;
+    let operation = wmf_core::parser::TernaryRasterOperation::iter()
+        .find(|operation| index_of(*operation as u32) == index_of(value))
+        .ok_or_else(|| crate::parser::ParseError::UnexpectedEnumValue {
+            cause: format!(
+                "unexpected value as TernaryRasterOperation: {value:#010X}",
+            )
+            .into(),
+        })?;
 
     Ok((operation, consumed_bytes))
 }

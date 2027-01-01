@@ -26,7 +26,8 @@ pub struct EMR_INVERTRGN {
     /// sum of all the rectangles specified by the RegionData object.) be used
     /// as the bounding rectangle of the region when this record is processed.
     ///
-    /// It holds one object, or none when RgnDataSize is zero.
+    /// It holds one object, or none when RgnDataSize is zero, or when the
+    /// Size field of its RegionDataHeader is too small.
     pub rgn_data: Vec<crate::parser::RegionData>,
 }
 

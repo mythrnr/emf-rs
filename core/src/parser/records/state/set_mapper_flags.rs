@@ -41,11 +41,7 @@ impl EMR_SETMAPPERFLAGS {
             record_type as u32,
             crate::parser::RecordType::EMR_SETMAPPERFLAGS as u32,
         )?;
-        crate::parser::ParseError::expect_eq(
-            "size",
-            size.byte_count(),
-            0x0000000C,
-        )?;
+        crate::parser::records::check_fixed_size(&size, 0x000C)?;
 
         let flags = read_field(buf, &mut size)?;
 
