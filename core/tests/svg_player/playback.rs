@@ -2029,6 +2029,7 @@ fn a_font_turns_the_baseline_and_the_characters() {
         (0, 0, &[][..], &[][..]),
         (900, 900, &["rotate(-90, 1 2)"], &[]),
         (900, 0, &["rotate(-90, 1 2)"], &["90"]),
+        (0, 900, &[], &["-90"]),
         (300, 450, &["rotate(-30, 1 2)"], &["-15"]),
         // The angles are in tenths of degrees.
         (905, 905, &["rotate(-90.5, 1 2)"], &[]),
@@ -2039,11 +2040,69 @@ fn a_font_turns_the_baseline_and_the_characters() {
         let svg = draw(vec![
             create_font(-20, escapement, orientation),
             record(EMR_SELECTOBJECT, &[1]),
-            text(1, 2),
+            text_in_mode(GM_ADVANCED, 1, 2),
         ]);
 
         assert_eq!(attributes(&svg, "transform"), transform, "{svg}");
         assert_eq!(attributes(&svg, "rotate"), rotate, "{svg}");
+    }
+}
+
+#[test]
+fn characters_follow_the_baseline_in_the_compatible_graphics_mode() {
+    // (extent of the window, escapement, orientation, transform)
+    let cases = [
+        ([100, 100], 0, 900, &[][..]),
+        ([100, 100], 900, 0, &["rotate(-90, 10 20)"]),
+        ([100, 100], 300, 450, &["rotate(-30, 10 20)"]),
+        // Text is not mirrored along with one of the axes, but its angle is
+        // reversed.
+        ([100, -100], 0, 900, &[]),
+        ([100, -100], 900, 900, &["rotate(90, 10 -20)"]),
+        ([-100, 100], 900, 0, &["rotate(90, -10 20)"]),
+        ([-100, -100], 900, 900, &["rotate(-90, -10 -20)"]),
+    ];
+
+    for (window, escapement, orientation, transform) in cases {
+        let svg = draw(vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &window),
+            record(EMR_SETVIEWPORTEXTEX, &[100, 100]),
+            create_font(-20, escapement, orientation),
+            record(EMR_SELECTOBJECT, &[1]),
+            text(10, 20),
+        ]);
+
+        assert_eq!(attributes(&svg, "transform"), transform, "{svg}");
+        assert!(attributes(&svg, "rotate").is_empty(), "{svg}");
+    }
+}
+
+#[test]
+fn a_font_sets_the_style_of_the_text() {
+    // (Italic, Underline and StrikeOut, style of the text)
+    let cases = [
+        ([0, 0, 0], ""),
+        ([1, 0, 0], "font-style: italic;"),
+        ([0, 1, 0], "text-decoration: underline;"),
+        ([0, 0, 1], "text-decoration: line-through;"),
+        (
+            [1, 1, 1],
+            "font-style: italic;text-decoration: underline line-through;",
+        ),
+    ];
+
+    for ([italic, underline, strike_out], style) in cases {
+        let mut params = vec![1, -20, 0, 0, 0, 400];
+        params.extend(packed(&[italic, underline, strike_out, 0]));
+        params.resize(81, 0);
+        let svg = draw(vec![
+            record(EMR_EXTCREATEFONTINDIRECTW, &params),
+            record(EMR_SELECTOBJECT, &[1]),
+            text(1, 2),
+        ]);
+
+        assert_eq!(attributes(&svg, "style"), [style], "{svg}");
     }
 }
 
@@ -2067,7 +2126,8 @@ fn text_follows_the_transform() {
     // Text at (10, 20) in a font of 20 units.
     // Device coordinates are truncated: 79 stands for 79.99.
     // (description, records, transform in the compatible and in the
-    // advanced graphics mode, font size)
+    // advanced graphics mode, font size, turn of a font with an escapement
+    // of 90 degrees in the compatible mode)
     let cases = [
         (
             "Moved",
@@ -2075,6 +2135,7 @@ fn text_follows_the_transform() {
             None,
             None,
             "20",
+            -90,
         ),
         (
             "Scaled",
@@ -2082,6 +2143,7 @@ fn text_follows_the_transform() {
             None,
             None,
             "40",
+            -90,
         ),
         (
             "Rotated",
@@ -2089,6 +2151,7 @@ fn text_follows_the_transform() {
             Some("matrix(0.6 0.8 -0.8 0.6 -10 20)"),
             Some("matrix(0.6 0.8 -0.8 0.6 -10 20)"),
             "20",
+            -90,
         ),
         (
             "Quarter turn, scaled",
@@ -2096,6 +2159,7 @@ fn text_follows_the_transform() {
             Some("matrix(0 1 -1 0 -40 20)"),
             Some("matrix(0 1 -1 0 -40 20)"),
             "40",
+            -90,
         ),
         (
             "Mirrored",
@@ -2103,6 +2167,7 @@ fn text_follows_the_transform() {
             Some("matrix(1 0 0 -1 10 80)"),
             Some("matrix(1 0 0 -1 10 80)"),
             "20",
+            -90,
         ),
         // Only the advanced mode mirrors text along with the mapping.
         (
@@ -2111,6 +2176,7 @@ fn text_follows_the_transform() {
             None,
             Some("matrix(1 0 0 -1 10 80)"),
             "20",
+            90,
         ),
         (
             "Rotated on a y axis pointing up",
@@ -2118,6 +2184,7 @@ fn text_follows_the_transform() {
             Some("matrix(0.6 -0.8 0.8 0.6 -10 79)"),
             Some("matrix(0.6 -0.8 -0.8 -0.6 -10 79)"),
             "20",
+            90,
         ),
         (
             "Mirrored back on a y axis pointing up",
@@ -2125,15 +2192,19 @@ fn text_follows_the_transform() {
             Some("matrix(1 0 0 -1 10 20)"),
             None,
             "20",
+            90,
         ),
     ];
 
-    for (desc, records, compatible, advanced, size) in cases {
-        for (mode, matrix) in
-            [(GM_COMPATIBLE, compatible), (GM_ADVANCED, advanced)]
-        {
+    for (desc, records, compatible, advanced, size, compatible_turn) in cases {
+        for (mode, matrix, turn) in [
+            (GM_COMPATIBLE, compatible, compatible_turn),
+            (GM_ADVANCED, advanced, -90),
+        ] {
             // (escapement, turn of the font)
-            for (escapement, turn) in [(0, ""), (900, "rotate(-90, 0 0)")] {
+            for (escapement, turn) in
+                [(0, String::new()), (900, format!("rotate({turn}, 0 0)"))]
+            {
                 let mut records = records.clone();
                 records.push(create_font(-20, escapement, escapement));
                 records.push(record(EMR_SELECTOBJECT, &[1]));
@@ -2234,16 +2305,27 @@ fn extreme_coordinates_are_clamped() {
     assert_eq!(attributes(&svg, "rx"), [highest], "{svg}");
     assert_eq!(attributes(&svg, "ry"), [highest], "{svg}");
 
-    for (height, escapement, orientation) in
-        [(MIN, MIN, MAX), (MAX, MAX, MIN), (MIN, 0, MIN)]
-    {
-        let svg = draw(vec![
-            create_font(height, escapement, orientation),
-            record(EMR_SELECTOBJECT, &[1]),
-            text(1, 2),
-        ]);
+    // The angles are subtracted in the advanced graphics mode, and negated in
+    // the compatible one when the page is mirrored.
+    for (graphics_mode, window_height) in [
+        (GM_COMPATIBLE, 100),
+        (GM_COMPATIBLE, -100),
+        (GM_ADVANCED, 100),
+        (GM_ADVANCED, -100),
+    ] {
+        for (height, escapement, orientation) in
+            [(MIN, MIN, MAX), (MAX, MAX, MIN), (MIN, 0, MIN)]
+        {
+            let svg = draw(vec![
+                record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+                record(EMR_SETWINDOWEXTEX, &[100, window_height]),
+                create_font(height, escapement, orientation),
+                record(EMR_SELECTOBJECT, &[1]),
+                text_in_mode(graphics_mode, 1, 2),
+            ]);
 
-        assert_eq!(svg.matches("<text ").count(), 1, "{svg}");
+            assert_eq!(svg.matches("<text ").count(), 1, "{svg}");
+        }
     }
 }
 
