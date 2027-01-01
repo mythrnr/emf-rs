@@ -127,7 +127,7 @@ impl core::fmt::Display for Node {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Data(String);
 
 impl Data {
@@ -173,6 +173,25 @@ impl Data {
         self
     }
 
+    /// Adds the lines and curves of `other`, but not the positions behind them,
+    /// at which no figure starts. Returns the moveto to the last of those.
+    pub fn append_figures(&mut self, other: &Self) -> Option<Self> {
+        let behind = other.0.rsplit(Self::SEGMENTS).next()?;
+        let (figures, positions) = match behind.find('M') {
+            Some(at) => other.0.split_at(other.0.len() - behind.len() + at),
+            None => (other.0.as_str(), ""),
+        };
+        let figures = figures.trim_end();
+
+        if !self.0.is_empty() && !figures.is_empty() {
+            self.0.push(' ');
+        }
+
+        self.0.push_str(figures);
+
+        Self(positions.to_owned()).last_start()
+    }
+
     /// Closes the current figure. Empty path data has none, and a
     /// close command at its start would make it invalid.
     ///
@@ -200,6 +219,27 @@ impl Data {
 
                 if is_open { data.close() } else { data }
             })
+    }
+
+    /// Returns a moveto to the last point, or `None` if the last figure is
+    /// closed.
+    pub fn last_point(&self) -> Option<Self> {
+        if self.0.ends_with('Z') {
+            return None;
+        }
+
+        let mut values = self.0.rsplit(' ');
+        let (y, x) = (values.next()?, values.next()?);
+
+        Some(Self::new().move_to(format!("{x} {y}")))
+    }
+
+    /// Returns the moveto of the last figure.
+    pub fn last_start(&self) -> Option<Self> {
+        let (_, figure) = self.0.rsplit_once('M')?;
+        let position = figure.split(Self::SEGMENTS).next()?;
+
+        Some(Self::new().move_to(position.trim()))
     }
 
     /// https://www.w3.org/TR/SVG/paths.html#PathDataCubicBezierCommands

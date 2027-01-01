@@ -70,11 +70,7 @@ impl EMR_POLYDRAW {
             let mut entries = bounded_vec(count as usize);
 
             for _ in 0..count {
-                entries.push(read_with(
-                    buf,
-                    &mut size,
-                    crate::parser::Point::parse,
-                )?);
+                entries.push(super::read_point_type(buf, &mut size)?);
             }
 
             entries

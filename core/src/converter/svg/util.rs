@@ -409,6 +409,13 @@ pub fn url_string(link: &str) -> String {
     format!("url({link})")
 }
 
+/// Whether `fill`, the value of a `fill` attribute, refers to a pattern
+/// instead of a color.
+#[inline]
+pub fn is_pattern(fill: &str) -> bool {
+    fill.starts_with("url(")
+}
+
 #[inline]
 pub fn polygon_fill_rule(polyfill_mode: PolygonFillMode) -> String {
     match polyfill_mode {

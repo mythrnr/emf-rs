@@ -66,3 +66,18 @@ fn read_graphics_mode<R: crate::Read>(
     Ok(crate::parser::GraphicsMode::from_repr(value)
         .unwrap_or(crate::parser::GraphicsMode::GM_ADVANCED))
 }
+
+/// Reads the type of a point of EMR_POLYDRAW and EMR_POLYDRAW16.
+///
+/// A path keeps the points ahead of one with an unknown type, so that type is
+/// no reason to skip the record. It is read as `PT_CLOSEFIGURE`, which makes
+/// no sense on its own either.
+fn read_point_type<R: crate::Read>(
+    buf: &mut R,
+    size: &mut crate::parser::Size,
+) -> Result<crate::parser::Point, crate::parser::ParseError> {
+    let value: u8 = crate::parser::records::read_field(buf, size)?;
+
+    Ok(crate::parser::Point::from_repr(value)
+        .unwrap_or(crate::parser::Point::PT_CLOSEFIGURE))
+}
