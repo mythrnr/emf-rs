@@ -32,7 +32,7 @@ impl EMR_SETROP2 {
         record_type: crate::parser::RecordType,
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
-        use crate::parser::{read_with, records::consume_remaining_bytes};
+        use crate::parser::records::{consume_remaining_bytes, read_wide_enum};
 
         crate::parser::ParseError::expect_eq(
             "record_type",
@@ -40,10 +40,11 @@ impl EMR_SETROP2 {
             crate::parser::RecordType::EMR_SETROP2 as u32,
         )?;
 
-        let rop2_mode = read_with(
+        let rop2_mode = read_wide_enum(
             buf,
             &mut size,
-            wmf_core::parser::BinaryRasterOperation::parse,
+            "BinaryRasterOperation",
+            wmf_core::parser::BinaryRasterOperation::from_repr,
         )?;
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
