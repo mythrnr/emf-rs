@@ -810,6 +810,23 @@ impl SVGPlayer {
         Some((ellipse, start, sweep_between(start, end, direction)))
     }
 
+    /// Whether GDI draws no figure within `rect`, because it has no width or
+    /// no height on the device. An SVG would show the caps of its lines. A
+    /// path takes the figure nevertheless.
+    fn is_too_flat_to_draw(&self, rect: &RectL) -> bool {
+        if self.context.graphics_environment.drawing.path_bracket {
+            return false;
+        }
+
+        // Two corners of a rectangle that is turned can lie above each other
+        // although it has an extent.
+        let [start, others @ ..] = self.context.transform_corners(rect);
+
+        Ellipse::within(rect).is_none()
+            || others.iter().all(|corner| corner.x == start.x)
+            || others.iter().all(|corner| corner.y == start.y)
+    }
+
     /// Draws a line from the current position to the start of an arc and the
     /// arc itself, whose end becomes the current position.
     fn draw_arc_to(
@@ -2212,8 +2229,9 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_ARC,
     ) -> Result<Self, PlayError> {
-        let Some((ellipse, start, sweep)) =
-            self.arc_between(&record.bx, &record.start, &record.end)
+        let Some((ellipse, start, sweep)) = self
+            .arc_between(&record.bx, &record.start, &record.end)
+            .filter(|_| !self.is_too_flat_to_draw(&record.bx))
         else {
             info!("EMR_ARC is skipped because it has no extent.");
 
@@ -2262,8 +2280,9 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_CHORD,
     ) -> Result<Self, PlayError> {
-        let Some((ellipse, start, sweep)) =
-            self.arc_between(&record.bx, &record.start, &record.end)
+        let Some((ellipse, start, sweep)) = self
+            .arc_between(&record.bx, &record.start, &record.end)
+            .filter(|_| !self.is_too_flat_to_draw(&record.bx))
         else {
             info!("EMR_CHORD is skipped because it has no extent.");
 
@@ -2298,12 +2317,12 @@ impl crate::converter::Player for SVGPlayer {
 
             RectL { left, top, right, bottom }
         } else {
-            // The outline is transformed as a whole, so only an ellipse
-            // that is flat to begin with has nothing to draw.
+            // The outline is transformed as a whole.
             record.bx.clone()
         };
         let Some(Ellipse { center: (cx, cy), radii: (rx, ry) }) =
             Ellipse::within(&bounds)
+                .filter(|_| !self.is_too_flat_to_draw(&record.bx))
         else {
             info!("EMR_ELLIPSE is skipped because it is flat.");
 
@@ -2520,8 +2539,9 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_PIE,
     ) -> Result<Self, PlayError> {
-        let Some((ellipse, start, sweep)) =
-            self.arc_between(&record.bx, &record.start, &record.end)
+        let Some((ellipse, start, sweep)) = self
+            .arc_between(&record.bx, &record.start, &record.end)
+            .filter(|_| !self.is_too_flat_to_draw(&record.bx))
         else {
             info!("EMR_PIE is skipped because it has no extent.");
 
@@ -3280,6 +3300,12 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_ROUNDRECT,
     ) -> Result<Self, PlayError> {
+        if self.is_too_flat_to_draw(&record.bx) {
+            info!("EMR_ROUNDRECT is skipped because it is flat.");
+
+            return Ok(self);
+        }
+
         let outline = self.round_rectangle_outline(&record.bx, &record.corner);
 
         self.draw_closed_figure(record_number, &outline);

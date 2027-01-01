@@ -680,7 +680,7 @@ fn drawing_records_use_the_selected_brush_and_pen() {
     const PATCOPY: i32 = 0x00F0_0021;
     const STROKE: &str = concat!(
         r##" stroke="#0000FF" stroke-dasharray="none""##,
-        r#" stroke-linecap="butt" stroke-linejoin="miter""#,
+        r#" stroke-linecap="round" stroke-linejoin="round""#,
         r#" stroke-opacity="1.00" stroke-width="3""#,
     );
     const FILL: &str = r##"fill="#FF0000" fill-rule="evenodd""##;
