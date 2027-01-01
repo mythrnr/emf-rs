@@ -444,6 +444,33 @@ fn a_player_that_skips_emf_records_receives_objects_comments_and_the_end() {
     ]);
 }
 
+#[test]
+fn every_record_is_parsed_as_its_own_type() {
+    use strum::IntoEnumIterator;
+
+    for record_type in emf_core::parser::RecordType::iter() {
+        // Each parser checks the type before it reads any field.
+        let data = emf_binary(100, 100, &[
+            crate::support::record(record_type as u32, &[]),
+            crate::support::record(crate::support::EMR_EOF, &[0, 0]),
+        ]);
+        let result = emf_core::converter::convert_to_svg(data.as_slice());
+
+        assert!(
+            !matches!(
+                result,
+                Err(ConvertError::ParseError {
+                    source: emf_core::parser::ParseError::MismatchedField {
+                        field: "record_type",
+                        ..
+                    },
+                }),
+            ),
+            "{record_type:?}: {result:?}",
+        );
+    }
+}
+
 /// Hands out at most `chunk` bytes per call, as pipes and sockets do.
 struct ChunkedReader<'a> {
     data: &'a [u8],
