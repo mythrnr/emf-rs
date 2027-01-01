@@ -123,16 +123,10 @@ impl PlaybackDeviceContext {
         })
     }
 
-    /// Transforms a position between the integer coordinates of a file.
+    /// Transforms a position, which can lie between the integer coordinates
+    /// of a file, to device coordinates.
     pub fn transform(&self, x: f64, y: f64) -> (f64, f64) {
-        (
-            f64::from(self.xform.m11) * x
-                + f64::from(self.xform.m21) * y
-                + f64::from(self.xform.dx),
-            f64::from(self.xform.m12) * x
-                + f64::from(self.xform.m22) * y
-                + f64::from(self.xform.dy),
-        )
+        self.xform.transform(x, y)
     }
 
     pub fn transform_point_l(

@@ -70,12 +70,10 @@ pub(crate) fn read_utf16_field<R: crate::Read>(
         tracker,
         (char_count as usize) * 2,
     )?;
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
 
-    Ok(String::from_utf16_lossy(&units))
+    Ok(crate::parser::utf16_to_string_lossy(crate::parser::utf16le_units(
+        &bytes,
+    )?))
 }
 
 /// Whether an EMR_COMMENT payload carries EMF+ records.
@@ -93,5 +91,24 @@ mod tests {
         assert!(is_emf_plus_comment(b"EMF+ anything"));
         assert!(!is_emf_plus_comment(b"EMF"));
         assert!(!is_emf_plus_comment(b"GDIC"));
+    }
+
+    #[test]
+    fn half_of_a_surrogate_pair_in_a_string_is_replaced() {
+        let units = [0x0041_u16, 0xD83D, 0x0042];
+        let bytes: Vec<u8> =
+            units.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut consumed_bytes = 0_usize;
+
+        let string = read_utf16_field(
+            &mut bytes.as_slice(),
+            &mut consumed_bytes,
+            3,
+            "String",
+        )
+        .unwrap();
+
+        assert_eq!(string, "A\u{FFFD}B");
+        assert_eq!(consumed_bytes, 6);
     }
 }

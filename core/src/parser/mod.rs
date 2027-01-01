@@ -519,9 +519,14 @@ fn utf16le_bytes_to_string(bytes: &[u8]) -> Result<String, ParseError> {
 fn null_terminated_utf16le_string(bytes: &[u8]) -> Result<String, ParseError> {
     let units = utf16le_units(bytes)?.take_while(|unit| *unit != 0);
 
-    Ok(core::char::decode_utf16(units)
+    Ok(utf16_to_string_lossy(units))
+}
+
+/// Decodes UTF-16 code units, replacing half of a surrogate pair.
+fn utf16_to_string_lossy(units: impl Iterator<Item = u16>) -> String {
+    core::char::decode_utf16(units)
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect())
+        .collect()
 }
 
 /// Splits UTF-16LE bytes into their code units.
@@ -883,19 +888,18 @@ mod tests {
     }
 
     #[test]
-    fn null_terminated_utf16le_string_truncates_at_null() {
-        // UTF-16LE encoded bytes for "AB\0CD"; bytes after NUL must be dropped.
-        let bytes =
-            [0x41_u8, 0x00, 0x42, 0x00, 0x00, 0x00, 0x43, 0x00, 0x44, 0x00];
-        let s = null_terminated_utf16le_string(&bytes).unwrap();
-        assert_eq!(s, "AB");
-    }
+    fn a_null_terminated_string_ends_at_the_first_null() {
+        // The UTF-16LE encoded bytes of each string.
+        let cases: [(&str, &[u8]); 2] = [
+            ("AB\0CD", &[0x41, 0, 0x42, 0, 0, 0, 0x43, 0, 0x44, 0]),
+            ("AB", &[0x41, 0, 0x42, 0]),
+        ];
 
-    #[test]
-    fn null_terminated_utf16le_string_without_null_uses_full_input() {
-        let bytes = [0x41_u8, 0x00, 0x42, 0x00];
-        let s = null_terminated_utf16le_string(&bytes).unwrap();
-        assert_eq!(s, "AB");
+        for (desc, bytes) in cases {
+            let string = null_terminated_utf16le_string(bytes).unwrap();
+
+            assert_eq!(string, "AB", "{desc:?}");
+        }
     }
 
     /// `read_exact` must succeed even when the underlying `embedded_io::Read`
