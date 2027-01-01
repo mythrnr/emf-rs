@@ -125,6 +125,31 @@ impl ParseError {
         })
     }
 
+    /// Returns `Ok(())` when `min <= actual <= max`, otherwise produces
+    /// `FieldOutOfInclusiveRange`. Used for spec-mandated inclusive
+    /// range invariants (`Gamma` ∈ `[2500, 65000]`, `Adjustment` ∈
+    /// `[-100, 100]`).
+    pub(crate) fn expect_in_range<T>(
+        field: &'static str,
+        actual: T,
+        min: T,
+        max: T,
+    ) -> Result<(), Self>
+    where
+        T: Copy + PartialOrd + Into<i64>,
+    {
+        if actual >= min && actual <= max {
+            return Ok(());
+        }
+
+        Err(Self::FieldOutOfInclusiveRange {
+            field,
+            actual: actual.into(),
+            min: min.into(),
+            max: max.into(),
+        })
+    }
+
     /// Returns `Ok(())` when `actual <= max`, otherwise produces
     /// `FieldOutOfRange`. Used for spec-defined upper bounds and for
     /// internal allocation guards alike.
@@ -167,31 +192,6 @@ impl ParseError {
             field,
             forbidden: forbidden.into_u64_bits(),
             width_bits: bits_of::<T>(),
-        })
-    }
-
-    /// Returns `Ok(())` when `min <= actual <= max`, otherwise produces
-    /// `FieldOutOfInclusiveRange`. Used for spec-mandated inclusive
-    /// range invariants (`Gamma` ∈ `[2500, 65000]`, `Adjustment` ∈
-    /// `[-100, 100]`).
-    pub(crate) fn expect_in_range<T>(
-        field: &'static str,
-        actual: T,
-        min: T,
-        max: T,
-    ) -> Result<(), Self>
-    where
-        T: Copy + PartialOrd + Into<i64>,
-    {
-        if actual >= min && actual <= max {
-            return Ok(());
-        }
-
-        Err(Self::FieldOutOfInclusiveRange {
-            field,
-            actual: actual.into(),
-            min: min.into(),
-            max: max.into(),
         })
     }
 }

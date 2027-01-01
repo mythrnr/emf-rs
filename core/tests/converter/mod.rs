@@ -124,8 +124,8 @@ fn convert_to_svg_rejects_broken_input() {
         },
         TestCase {
             desc: "First record is not EMR_HEADER",
-            data: emf_binary(100, 100, &[])[88..].to_vec(),
-            expected: Expected::WmfConvertError,
+            data: crate::support::record(EMR_RECTANGLE, &[10, 20, 150, 120]),
+            expected: Expected::ParseError,
         },
         TestCase {
             desc: "Truncated EMR_HEADER",

@@ -292,9 +292,6 @@ mod gamma_adjustment_tests {
 
     #[test]
     fn gamma_rejects_above_upper_bound() {
-        // value 65_001 cannot be represented in u16, so use the next
-        // edge: 65_001 wraps to ... actually we can't test above 65_535.
-        // The bound is 65_000, so 65_001 fits in u16.
         assert!(read_gamma(65_001).is_err());
     }
 
