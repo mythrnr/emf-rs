@@ -121,7 +121,7 @@ impl EMR_MASKBLT {
         level = tracing::Level::TRACE,
         skip_all,
         fields(record_type = ?record_type),
-        err(level = tracing::Level::ERROR, Display),
+        err(level = tracing::Level::DEBUG, Display),
     ))]
     pub fn parse<R: crate::Read>(
         buf: &mut R,
@@ -252,7 +252,7 @@ impl ROP4 {
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
-        err(level = tracing::Level::ERROR, Display),
+        err(level = tracing::Level::DEBUG, Display),
     ))]
     pub fn parse<R: crate::Read>(
         buf: &mut R,

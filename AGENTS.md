@@ -23,6 +23,8 @@
   another 0.x version, whose `Player` trait is a different type.
 - Rustdoc of EMF+ records is transcribed verbatim from the MS-EMFPLUS
   record sections.
+- Parsers log their errors with the level `DEBUG`, because a caller can skip
+  the record. The converter logs those that fail the conversion as `ERROR`.
 - Window and viewport extents are signed values that `SizeL` stores as
   `u32`: a negative one flips the axis.
 

@@ -22,7 +22,7 @@ impl EMR_EXCLUDECLIPRECT {
         level = tracing::Level::TRACE,
         skip_all,
         fields(record_type = ?record_type),
-        err(level = tracing::Level::ERROR, Display),
+        err(level = tracing::Level::DEBUG, Display),
     ))]
     pub fn parse<R: crate::Read>(
         buf: &mut R,
