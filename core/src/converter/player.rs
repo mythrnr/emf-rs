@@ -63,8 +63,11 @@ pub(crate) use default_record_handlers;
 /// records it renders.
 ///
 /// [`EMFConverter`](crate::converter::EMFConverter) drives the trait: it
-/// parses the record stream and calls the method matching each record.
+/// parses the record stream and calls the method matching each record. For a
+/// record of a pattern brush that GDI cannot create, it calls
+/// [`delete_object`] with the index of the brush instead.
 ///
+/// [`delete_object`]: Player::delete_object
 /// [`generate`]: Player::generate
 pub trait Player: Sized {
     /// Call after converting to write output.

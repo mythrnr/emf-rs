@@ -40,7 +40,8 @@ pub struct EMR_EXTCREATEPEN {
     /// portion of this record.
     ///
     /// BmiSrc (variable): The DIB header, which is the DibHeaderInfo field of
-    /// a DeviceIndependentBitmap object.
+    /// a DeviceIndependentBitmap object. Like BitsSrc, it is `None` also when
+    /// the header is invalid.
     pub bmi_src: Option<wmf_core::parser::BitmapInfoHeader>,
     /// BitsSrc (variable): The DIB bits, which is the aData field of a
     /// DeviceIndependentBitmap object.
@@ -59,8 +60,11 @@ impl EMR_EXTCREATEPEN {
         record_type: crate::parser::RecordType,
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
-        use crate::parser::records::{
-            consume_remaining_bytes, read_dib, read_field, read_with,
+        use crate::parser::{
+            ParseError,
+            records::{
+                consume_remaining_bytes, read_dib, read_field, read_with,
+            },
         };
 
         crate::parser::ParseError::expect_eq(
@@ -77,10 +81,25 @@ impl EMR_EXTCREATEPEN {
         let elp = read_with(buf, &mut size, crate::parser::LogPenEx::parse)?;
 
         let (bmi_src, bits_src) = if off_bmi > 0 && cb_bmi > 0 {
-            let (bmi_src, _, bits_src) =
-                read_dib(buf, &mut size, off_bmi, off_bits, cb_bits)?;
+            let mut dib_size = size;
+            let mut reader =
+                RecordReader { remaining_bytes: size.remaining_bytes(), buf };
+            let dib = read_dib(
+                &mut reader,
+                &mut dib_size,
+                off_bmi,
+                off_bits,
+                cb_bits,
+            );
+            // `dib_size` lacks what has been read of an unusable header.
+            size.consume(size.remaining_bytes() - reader.remaining_bytes);
 
-            (Some(bmi_src), Some(bits_src))
+            match dib {
+                Ok((bmi_src, _, bits_src)) => (Some(bmi_src), Some(bits_src)),
+                // GDI creates the pen all the same.
+                Err(ParseError::WMFParseError { .. }) => (None, None),
+                Err(err) => return Err(err),
+            }
         } else {
             (None, None)
         };
@@ -99,5 +118,89 @@ impl EMR_EXTCREATEPEN {
             bmi_src,
             bits_src,
         })
+    }
+}
+
+/// Reads no further than to the end of the record, and keeps track of what
+/// is left of it even if a parser fails.
+struct RecordReader<'a, R> {
+    remaining_bytes: usize,
+    buf: &'a mut R,
+}
+
+impl<R: crate::Read> embedded_io::ErrorType for RecordReader<'_, R> {
+    type Error = R::Error;
+}
+
+impl<R: crate::Read> crate::Read for RecordReader<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Self::Error> {
+        let len = out.len().min(self.remaining_bytes);
+        let read_bytes = self.buf.read(&mut out[..len])?;
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(read_bytes);
+
+        Ok(read_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns the fields of a solid pen up to the size of the header of its
+    /// bitmap. The header starts at offset 52, and the bits at 92.
+    fn fields(header_size: u32) -> Vec<u8> {
+        [1, 52, 40, 92, 0, 0, 1, 0, 0, 0, 0, header_size]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn a_pen_that_ends_ahead_of_its_size_is_rejected() {
+        let mut size = crate::parser::Size::from(92);
+        size.consume(8);
+
+        // Within the fields, and within and behind the size of the header.
+        for len in [20, 46, 52, 83] {
+            let mut bytes = fields(40);
+            bytes.resize(84, 0);
+
+            let result = EMR_EXTCREATEPEN::parse(
+                &mut &bytes[..len],
+                crate::parser::RecordType::EMR_EXTCREATEPEN,
+                size,
+            );
+
+            assert!(result.is_err(), "{len} bytes: {result:?}");
+        }
+    }
+
+    #[test]
+    fn an_unusable_header_does_not_affect_the_next_record() {
+        // (description, size that the header declares, bytes of the header)
+        let cases = [
+            ("Cut off by the end of the record", 40, 8),
+            ("Of an unknown size", 7, 40),
+        ];
+
+        for (desc, header_size, header_bytes) in cases {
+            let mut bytes = fields(header_size);
+            bytes.resize(44 + header_bytes, 0);
+            let mut size = crate::parser::Size::from(8 + bytes.len() as u32);
+            size.consume(8);
+            bytes.extend([0xEE; 64]);
+
+            let mut buf = bytes.as_slice();
+            let pen = EMR_EXTCREATEPEN::parse(
+                &mut buf,
+                crate::parser::RecordType::EMR_EXTCREATEPEN,
+                size,
+            )
+            .unwrap_or_else(|err| panic!("{desc}: {err}"));
+
+            assert!(pen.bmi_src.is_none(), "{desc}");
+            assert!(pen.bits_src.is_none(), "{desc}");
+            assert_eq!(buf, [0xEE; 64], "{desc}");
+        }
     }
 }
