@@ -129,28 +129,42 @@ impl PlaybackDeviceContext {
         self.xform.transform(x, y)
     }
 
+    /// Transforms a point to device coordinates, and rounds it like GDI.
     pub fn transform_point_l(
         &self,
         p: &wmf_core::parser::PointL,
     ) -> wmf_core::parser::PointL {
         let (x, y) = self.transform(p.x.into(), p.y.into());
 
-        wmf_core::parser::PointL { x: x as i32, y: y as i32 }
+        wmf_core::parser::PointL {
+            x: round_half_up(x) as i32,
+            y: round_half_up(y) as i32,
+        }
     }
 
     pub fn transform_point_s(
         &self,
         p: &wmf_core::parser::PointS,
     ) -> wmf_core::parser::PointL {
-        wmf_core::parser::PointL {
-            x: (self.xform.m11 * f32::from(p.x)
-                + self.xform.m21 * f32::from(p.y)
-                + self.xform.dx) as i32,
-            y: (self.xform.m12 * f32::from(p.x)
-                + self.xform.m22 * f32::from(p.y)
-                + self.xform.dy) as i32,
-        }
+        self.transform_point_l(&point_s_to_point_l(p))
     }
+}
+
+/// Rounds a coordinate to a pixel like GDI, which rounds halves up, even
+/// negative ones.
+pub fn round_half_up(v: f64) -> f64 {
+    (v + 0.5).floor()
+}
+
+/// Returns `value * num / denom` like the function MulDiv of Windows, which
+/// rounds halves away from zero. A result out of range is clamped. `denom`
+/// must not be zero.
+pub fn mul_div(value: i32, num: i32, denom: i32) -> i32 {
+    let product = i64::from(value) * i64::from(num);
+    let half = i64::from(denom.unsigned_abs() / 2);
+    let product = if product < 0 { product - half } else { product + half };
+
+    (product / i64::from(denom)).clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
 /// An axis-aligned area.
@@ -225,7 +239,7 @@ impl ReferenceDevice {
         use crate::parser::MapMode;
 
         // Units per 254 millimeters, which are ten inches.
-        let units: i64 = match mode {
+        let units = match mode {
             MapMode::MM_LOMETRIC => 2_540,
             MapMode::MM_HIMETRIC => 25_400,
             MapMode::MM_LOENGLISH => 1_000,
@@ -238,9 +252,8 @@ impl ReferenceDevice {
         let positive =
             |value: u32| i32::try_from(value).ok().filter(|v| *v > 0);
         let window = |millimeters: u32| {
-            let extent = i64::from(positive(millimeters)?) * units / 254;
-
-            u32::try_from(extent.clamp(1, i32::MAX.into())).ok()
+            positive(millimeters)
+                .map(|extent| mul_div(extent, units, 254).cast_unsigned())
         };
 
         Some((
@@ -749,6 +762,53 @@ impl Default for PlaybackStateDrawing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_without_a_usable_size_has_no_extents() {
+        let size = |(cx, cy): (u32, u32)| wmf_core::parser::SizeL { cx, cy };
+        let usable = (100, 50);
+
+        for unusable in [(0, 50), (100, 0), (1 << 31, 50), (100, 1 << 31)] {
+            for (pixels, millimeters) in
+                [(usable, unusable), (unusable, usable)]
+            {
+                let device = ReferenceDevice {
+                    pixels: size(pixels),
+                    millimeters: size(millimeters),
+                };
+                let extents =
+                    device.fixed_extents(crate::parser::MapMode::MM_LOMETRIC);
+
+                assert!(extents.is_none(), "{pixels:?}, {millimeters:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn extents_of_a_physical_unit_are_rounded() {
+        let device = ReferenceDevice {
+            pixels: wmf_core::parser::SizeL { cx: 400, cy: 200 },
+            millimeters: wmf_core::parser::SizeL { cx: 100, cy: 50 },
+        };
+        let cases = [
+            (crate::parser::MapMode::MM_LOMETRIC, (1_000, 500)),
+            (crate::parser::MapMode::MM_HIMETRIC, (10_000, 5_000)),
+            (crate::parser::MapMode::MM_LOENGLISH, (394, 197)),
+            (crate::parser::MapMode::MM_HIENGLISH, (3_937, 1_969)),
+            (crate::parser::MapMode::MM_TWIPS, (5_669, 2_835)),
+        ];
+
+        for (mode, expected) in cases {
+            let (window, viewport) = device.fixed_extents(mode).unwrap();
+
+            assert_eq!((window.cx, window.cy), expected, "{mode:?}");
+            assert_eq!(
+                (viewport.cx, viewport.cy.cast_signed()),
+                (400, -200),
+                "{mode:?}",
+            );
+        }
+    }
 
     #[test]
     fn object_table_ignores_indexes_outside_the_table() {

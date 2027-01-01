@@ -19,8 +19,8 @@ use crate::{
             Area, Brush, EmfObjectTable, GraphicsEnvironment, GraphicsObject,
             PatternBrush, PlaybackDeviceContext, PlaybackStateColors,
             PlaybackStateDrawing, PlaybackStateRegions, PlaybackStateText,
-            ReferenceDevice, SelectedObject, Viewport, Window,
-            point_s_to_point_l,
+            ReferenceDevice, SelectedObject, Viewport, Window, mul_div,
+            point_s_to_point_l, round_half_up,
         },
         svg::{
             arc::{Ellipse, Position, sweep_between},
@@ -731,11 +731,8 @@ impl SVGPlayer {
             ArcDirection::AD_CLOCKWISE => ry,
             ArcDirection::AD_COUNTERCLOCKWISE => -ry,
         };
-        let point = |x: f64, y: f64| {
-            let (x, y) = self.context.transform(cx + x * rx, cy + y * ry);
-
-            format!("{} {}", x as i32, y as i32)
-        };
+        let point =
+            |x: f64, y: f64| self.path_position((cx + x * rx, cy + y * ry));
 
         // The starts of the quarters. The next one is a quarter turn away.
         [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
@@ -750,12 +747,11 @@ impl SVGPlayer {
             .close()
     }
 
-    /// Returns the coordinates of `position` in path data. They are rounded
-    /// instead of cut off, because the ends of an arc rarely are integers.
+    /// Returns the coordinates of `position` in path data.
     fn path_position(&self, (x, y): Position) -> String {
         let (x, y) = self.context.transform(x, y);
 
-        format!("{} {}", x.round() as i32, y.round() as i32)
+        format!("{} {}", round_half_up(x) as i32, round_half_up(y) as i32)
     }
 
     /// Adds an arc of `ellipse` to `data`, which ends at the start of it.
@@ -816,7 +812,7 @@ impl SVGPlayer {
         let (x, y) = ellipse.point(start + sweep);
 
         self.context.graphics_environment.drawing.current_position =
-            PointL { x: x.round() as i32, y: y.round() as i32 };
+            PointL { x: round_half_up(x) as i32, y: round_half_up(y) as i32 };
         self.draw_figures(record_number, &figures);
     }
 
@@ -1449,11 +1445,10 @@ impl SVGPlayer {
         )
     }
 
-    /// Scales `extent` by `x_num / x_denom` and `y_num / y_denom`.
+    /// Scales `extent` by `x_num / x_denom` and `y_num / y_denom`. Like in
+    /// GDI, an extent of zero becomes one.
     ///
-    /// The factors come straight from the file, so the product is computed
-    /// in i64 and the result is clamped to the range of i32. The
-    /// denominators must not be zero; the record parsers reject such
+    /// The denominators must not be zero; the record parsers reject such
     /// records.
     fn scale_extent(
         extent: &SizeL,
@@ -1462,10 +1457,10 @@ impl SVGPlayer {
     ) -> SizeL {
         let scale = |value: u32, num: i32, denom: i32| {
             // `SizeL` stores negative extents as their u32 bit pattern.
-            let scaled =
-                i64::from(value as i32) * i64::from(num) / i64::from(denom);
-
-            scaled.clamp(i32::MIN.into(), i32::MAX.into()) as i32 as u32
+            match mul_div(value.cast_signed(), num, denom) {
+                0 => 1,
+                scaled => scaled.cast_unsigned(),
+            }
         };
 
         SizeL {
@@ -2244,25 +2239,23 @@ impl crate::converter::Player for SVGPlayer {
         // apply the translation twice. Derive them from the transformed
         // bounding box instead.
         let is_axis_aligned = self.context.xform.is_axis_aligned();
-        let area = self.context.transform_rect(&record.bx);
-        let (rx, ry) = if is_axis_aligned {
-            (area.width() / 2, area.height() / 2)
+        let bounds = if is_axis_aligned {
+            let Area { left, top, right, bottom } =
+                self.context.transform_rect(&record.bx);
+
+            RectL { left, top, right, bottom }
         } else {
             // The outline is transformed as a whole, so only an ellipse
             // that is flat to begin with has nothing to draw.
-            let area = Area::from(&record.bx);
-
-            (area.width(), area.height())
+            record.bx.clone()
         };
-
-        if rx == 0 || ry == 0 {
-            info!(
-                %rx, %ry,
-                "EMR_ELLIPSE is skipped because rx or ry is zero.",
-            );
+        let Some(Ellipse { center: (cx, cy), radii: (rx, ry) }) =
+            Ellipse::within(&bounds)
+        else {
+            info!("EMR_ELLIPSE is skipped because it is flat.");
 
             return Ok(self);
-        }
+        };
 
         let drawing = &self.context.graphics_environment.drawing;
 
@@ -2277,8 +2270,8 @@ impl crate::converter::Player for SVGPlayer {
 
         let ellipse = if is_axis_aligned {
             Node::new("ellipse")
-                .set("cx", i32::midpoint(area.left, area.right).to_string())
-                .set("cy", i32::midpoint(area.top, area.bottom).to_string())
+                .set("cx", cx.to_string())
+                .set("cy", cy.to_string())
                 .set("rx", rx.to_string())
                 .set("ry", ry.to_string())
         } else {
@@ -4741,9 +4734,18 @@ mod tests {
             (100, -1, 2, -50),
             (-100, 2, 1, -200),
             (-100, -2, 1, 200),
-            (0, i32::MAX, 1, 0),
+            // Halves are rounded away from zero.
+            (100, 1, 6, 17),
+            (5, 1, 2, 3),
+            (-5, 1, 2, -3),
+            (5, 1, -2, -3),
+            (7, 1, 5, 1),
+            // An extent cannot be zero.
+            (0, i32::MAX, 1, 1),
+            (1, 1, 3, 1),
+            (-1, 1, 3, 1),
             (1, i32::MIN, -1, i32::MAX),
-            (1, 1, i32::MIN, 0),
+            (1, 1, i32::MIN, 1),
             // The product exceeds i32 but the result does not.
             (100_000, 100_000, 100_000, 100_000),
             (1, i32::MAX, 1, i32::MAX),

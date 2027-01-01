@@ -11,7 +11,7 @@ use crate::{
 /// A position between the integer coordinates of a file.
 pub(crate) type Position = (f64, f64);
 
-/// An ellipse in logical coordinates.
+/// An ellipse in logical or in device coordinates.
 ///
 /// Angles are in radians and start at the positive x axis. They grow towards
 /// the positive y axis, which is clockwise on a y axis that points down.
