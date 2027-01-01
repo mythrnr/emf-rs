@@ -17,7 +17,20 @@ pub struct DesignVector {
     pub values: Vec<i32>,
 }
 
+impl Default for DesignVector {
+    /// Returns the design vector of a font without axes.
+    fn default() -> Self {
+        Self { signature: Self::SIGNATURE, num_axes: 0, values: vec![] }
+    }
+}
+
 impl DesignVector {
+    const MAX_AXES: u32 = 16;
+    /// The size of a DesignVector object with the largest number of axes.
+    /// Signature and NumAxes precede them, and all of them take 4 bytes.
+    pub(crate) const MAX_BYTES: usize = 4 * (2 + Self::MAX_AXES as usize);
+    const SIGNATURE: u32 = 0x0800_7664;
+
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -34,7 +47,7 @@ impl DesignVector {
         crate::parser::ParseError::expect_eq(
             "signature (DesignVector)",
             signature,
-            0x08007664_u32,
+            Self::SIGNATURE,
         )?;
 
         let num_axes = read_field(buf, &mut consumed_bytes)?;
@@ -42,7 +55,7 @@ impl DesignVector {
         crate::parser::ParseError::expect_le(
             "num_axes (DesignVector)",
             num_axes,
-            16_u32,
+            Self::MAX_AXES,
         )?;
 
         let mut values: Vec<i32> = vec![];

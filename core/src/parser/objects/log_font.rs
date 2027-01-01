@@ -75,6 +75,8 @@ pub struct LogFont {
     ///
     /// If a typeface name is specified in the Facename field, the CharSet
     /// field value MUST match the character set of that typeface.
+    ///
+    /// An unknown value is read as `DEFAULT_CHARSET`.
     pub charset: wmf_core::parser::CharacterSet,
     /// OutPrecision (1 byte): An unsigned integer that specifies the output
     /// precision. The output precision defines how closely the font is
@@ -90,6 +92,8 @@ pub struct LogFont {
     /// choose the TrueType version. A value of OUT_TT_ONLY_PRECIS forces the
     /// font mapper to choose a TrueType font, even if it is necessary to
     /// substitute a TrueType font with another name.
+    ///
+    /// An unknown value is read as `OUT_DEFAULT_PRECIS`.
     pub out_precision: wmf_core::parser::OutPrecision,
     /// ClipPrecision (1 byte): An unsigned integer that specifies the clipping
     /// precision. The clipping precision defines how to clip characters that
@@ -101,12 +105,16 @@ pub struct LogFont {
     /// logical-font attributes to those of an actual physical font. It MUST be
     /// one of the values in the FontQuality enumeration ([MS-WMF] section
     /// 2.1.1.10).
+    ///
+    /// An unknown value is read as `DEFAULT_QUALITY`.
     pub quality: wmf_core::parser::FontQuality,
     /// PitchAndFamily (1 byte): A PitchAndFamily object ([MS-WMF] section
     /// 2.2.2.14) that specifies the pitch and family of the font. Font
     /// families describe the look of a font in a general way. They are
     /// intended for specifying a font when the specified typeface is not
     /// available.
+    ///
+    /// Unknown values are read as `FF_DONTCARE` and `DEFAULT_PITCH`.
     pub pitch_and_family: wmf_core::parser::PitchAndFamily,
     /// Facename (64 bytes): A string of no more than 32 Unicode characters
     /// that specifies the typeface name of the font. If the length of this
@@ -125,8 +133,12 @@ impl LogFont {
         buf: &mut R,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
         use strum::IntoEnumIterator;
+        use wmf_core::parser::{
+            CharacterSet, FamilyFont, FontQuality, OutPrecision,
+            PitchAndFamily, PitchFont,
+        };
 
-        use crate::parser::records::{read_array_field, read_field, read_with};
+        use crate::parser::records::{read_array_field, read_field};
 
         let mut consumed_bytes: usize = 0;
         let height = read_field(buf, &mut consumed_bytes)?;
@@ -137,16 +149,14 @@ impl LogFont {
         // GDI takes every value but zero for a set flag.
         let flags: [u8; 3] = read_array_field(buf, &mut consumed_bytes)?;
         let [italic, underline, strike_out] = flags.map(|v| v != 0x00);
-        let charset = read_with(
-            buf,
-            &mut consumed_bytes,
-            wmf_core::parser::CharacterSet::parse,
-        )?;
-        let out_precision = read_with(
-            buf,
-            &mut consumed_bytes,
-            wmf_core::parser::OutPrecision::parse,
-        )?;
+        // GDI chooses a physical font also for the values that it does not
+        // know.
+        let charset =
+            CharacterSet::from_repr(read_field(buf, &mut consumed_bytes)?)
+                .unwrap_or(CharacterSet::DEFAULT_CHARSET);
+        let out_precision =
+            OutPrecision::from_repr(read_field(buf, &mut consumed_bytes)?)
+                .unwrap_or(OutPrecision::OUT_DEFAULT_PRECIS);
 
         let clip_precision = {
             let v: u8 = read_field(buf, &mut consumed_bytes)?;
@@ -156,16 +166,19 @@ impl LogFont {
                 .collect()
         };
 
-        let quality = read_with(
-            buf,
-            &mut consumed_bytes,
-            wmf_core::parser::FontQuality::parse,
-        )?;
-        let pitch_and_family = read_with(
-            buf,
-            &mut consumed_bytes,
-            wmf_core::parser::PitchAndFamily::parse,
-        )?;
+        let quality =
+            FontQuality::from_repr(read_field(buf, &mut consumed_bytes)?)
+                .unwrap_or(FontQuality::DEFAULT_QUALITY);
+        let pitch_and_family = {
+            let v: u8 = read_field(buf, &mut consumed_bytes)?;
+
+            PitchAndFamily {
+                family: FamilyFont::from_repr(v >> 4)
+                    .unwrap_or(FamilyFont::FF_DONTCARE),
+                pitch: PitchFont::from_repr(v & 0x03)
+                    .unwrap_or(PitchFont::DEFAULT_PITCH),
+            }
+        };
 
         let facename = {
             let v: [u8; 64] = read_array_field(buf, &mut consumed_bytes)?;
@@ -197,6 +210,59 @@ impl LogFont {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_value_stands_for_the_default() {
+        // (CharSet, OutPrecision, Quality and PitchAndFamily, font)
+        let cases = [
+            (
+                [0x80, 7, 5, 0x31],
+                (
+                    wmf_core::parser::CharacterSet::SHIFTJIS_CHARSET,
+                    wmf_core::parser::OutPrecision::OUT_TT_ONLY_PRECIS,
+                    wmf_core::parser::FontQuality::CLEARTYPE_QUALITY,
+                    wmf_core::parser::FamilyFont::FF_MODERN,
+                    wmf_core::parser::PitchFont::FIXED_PITCH,
+                ),
+            ),
+            // Windows defines CLEARTYPE_NATURAL_QUALITY as 6.
+            (
+                [3, 11, 6, 0x63],
+                (
+                    wmf_core::parser::CharacterSet::DEFAULT_CHARSET,
+                    wmf_core::parser::OutPrecision::OUT_DEFAULT_PRECIS,
+                    wmf_core::parser::FontQuality::DEFAULT_QUALITY,
+                    wmf_core::parser::FamilyFont::FF_DONTCARE,
+                    wmf_core::parser::PitchFont::DEFAULT_PITCH,
+                ),
+            ),
+        ];
+
+        for ([charset, out_precision, quality, pitch_and_family], expected) in
+            cases
+        {
+            let mut data = [0; 92];
+            data[23] = charset;
+            data[24] = out_precision;
+            data[26] = quality;
+            data[27] = pitch_and_family;
+
+            let (font, consumed_bytes) =
+                LogFont::parse(&mut &data[..]).unwrap();
+
+            assert_eq!(
+                (
+                    font.charset,
+                    font.out_precision,
+                    font.quality,
+                    font.pitch_and_family.family,
+                    font.pitch_and_family.pitch,
+                ),
+                expected,
+            );
+            assert_eq!(consumed_bytes, 92);
+        }
+    }
 
     #[test]
     fn every_value_but_zero_sets_a_flag() {
