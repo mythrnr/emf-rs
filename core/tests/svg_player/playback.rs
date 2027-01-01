@@ -3601,6 +3601,226 @@ fn a_path_continues_behind_the_text_that_moves_the_current_position() {
     }
 }
 
+const ETO_OPAQUE: i32 = 0x0002;
+const ETO_CLIPPED: i32 = 0x0004;
+const ETO_NO_RECT: i32 = 0x0100;
+
+/// Draws `chars` characters of "Hi" at (7, 9) with a rectangle.
+fn text_in_rectangle(chars: i32, options: i32, rectangle: [i32; 4]) -> Vec<u8> {
+    let [left, top, right, bottom] = rectangle;
+
+    record(EMR_EXTTEXTOUTW, &[
+        0,
+        0,
+        0,
+        0,
+        GM_COMPATIBLE,
+        0,
+        0,
+        7,
+        9,
+        chars,
+        76,
+        options,
+        left,
+        top,
+        right,
+        bottom,
+        80,
+        0x0069_0048,
+        5,
+        5,
+    ])
+}
+
+#[test]
+fn text_fills_its_rectangle_with_the_background_color() {
+    const RECTANGLE: [i32; 4] = [10, 20, 40, 60];
+
+    let opaque = |records: Vec<Vec<u8>>| {
+        let mut all = vec![record(EMR_SETBKCOLOR, &[0x0000_00FF])];
+        all.extend(records);
+        draw(all)
+    };
+    let in_rectangle = || text_in_rectangle(2, ETO_OPAQUE, RECTANGLE);
+    let ansi = || {
+        let mut text = in_rectangle();
+        text[..4].copy_from_slice(&EMR_EXTTEXTOUTA.to_le_bytes());
+        text
+    };
+    let small = |options: i32, rectangle: &[i32]| {
+        let mut params = vec![7, 9, 2, options, GM_COMPATIBLE, 0, 0];
+        params.extend(rectangle);
+        params.push(0x0069_0048);
+        record(EMR_SMALLTEXTOUT, &params)
+    };
+    let poly = || {
+        let hi = utf16("Hi");
+        let mut text =
+            poly_text(EMR_POLYTEXTOUTW, &[(7, 9, 2, &hi), (1, 2, 2, &hi)]);
+        // Options and Rectangle of the second string
+        for (i, value) in [ETO_OPAQUE, 10, 20, 40, 60].into_iter().enumerate() {
+            text = with_param(text, 8 + 10 + 4 + i, value);
+        }
+        text
+    };
+
+    for (desc, text) in [
+        ("EMR_EXTTEXTOUTW", in_rectangle()),
+        ("EMR_EXTTEXTOUTA", ansi()),
+        ("EMR_SMALLTEXTOUT", small(ETO_OPAQUE, &RECTANGLE)),
+        ("EMR_POLYTEXTOUTW", poly()),
+        ("Edges the other way around", {
+            text_in_rectangle(2, ETO_OPAQUE, [40, 60, 10, 20])
+        }),
+        ("No characters", text_in_rectangle(0, ETO_OPAQUE, RECTANGLE)),
+    ] {
+        let svg = opaque(vec![text]);
+        let (_, drawing) = svg.split_once("<rect").expect("no rectangle");
+        let (tag, above) = drawing.split_once('>').expect("broken element");
+
+        assert_eq!(area(tag), ["10", "20", "30", "40"], "{desc}: {svg}");
+        assert_eq!(attributes(tag, "fill"), ["#FF0000"], "{desc}: {svg}");
+        assert!(!above.contains("<rect"), "{desc}: {svg}");
+        // The string is on top of the rectangle that belongs to it.
+        assert_eq!(
+            above.contains("<text "),
+            desc != "No characters",
+            "{desc}: {svg}",
+        );
+    }
+
+    for (desc, text) in [
+        ("No option", text_in_rectangle(2, 0, RECTANGLE)),
+        ("Clipped only", text_in_rectangle(2, ETO_CLIPPED, RECTANGLE)),
+        (
+            "No rectangle",
+            text_in_rectangle(2, ETO_OPAQUE | ETO_NO_RECT, RECTANGLE),
+        ),
+        ("No space for it", text_with_spacing(1, ETO_OPAQUE, &[5, 5])),
+        ("No small one", small(ETO_OPAQUE | ETO_NO_RECT, &[])),
+        ("No width", text_in_rectangle(2, ETO_OPAQUE, [10, 20, 10, 60])),
+        ("No height", text_in_rectangle(2, ETO_OPAQUE, [10, 20, 40, 20])),
+    ] {
+        let svg = opaque(vec![text]);
+
+        assert!(!svg.contains("#FF0000"), "{desc}: {svg}");
+        assert_eq!(svg.matches("<text ").count(), 1, "{desc}: {svg}");
+    }
+
+    // The background is white until a record sets another color.
+    let svg = draw(vec![in_rectangle()]);
+
+    assert_eq!(attributes(&svg, "fill"), ["#FFFFFF", "#000000"], "{svg}");
+
+    // The rectangle follows the transform.
+    for (rectangle, outline) in [
+        (RECTANGLE, Some("-10,20 8,44 -24,68 -42,44")),
+        ([10, 20, 10, 60], None),
+        ([10, 20, 40, 20], None),
+    ] {
+        let svg = opaque(vec![
+            set_world(ROTATION),
+            text_in_rectangle(2, ETO_OPAQUE, rectangle),
+        ]);
+
+        assert_eq!(
+            attributes(&svg, "points"),
+            Vec::from_iter(outline),
+            "{svg}",
+        );
+    }
+}
+
+#[test]
+fn text_is_clipped_to_its_rectangle() {
+    const RECTANGLE: [i32; 4] = [10, 20, 40, 60];
+
+    let clipped = || text_in_rectangle(2, ETO_CLIPPED, RECTANGLE);
+    let area = || Some(vec![shape("10 20 30 40")]);
+    // The clip path of the group around an element
+    let clip_of = |svg: &str, tag: &str| {
+        let (before, _) = svg.split_once(tag)?;
+        let (_, group) = before.rsplit_once("<g ")?;
+        let (attributes_of_group, content) = group.split_once('>')?;
+
+        (!content.contains("</g>"))
+            .then(|| clip_path(svg, attributes_of_group))
+            .flatten()
+            .map(|clip_path| clip_path.shapes)
+    };
+    let small = {
+        let mut params = vec![7, 9, 2, ETO_CLIPPED, GM_COMPATIBLE, 0, 0];
+        params.extend(RECTANGLE);
+        params.push(0x0069_0048);
+        record(EMR_SMALLTEXTOUT, &params)
+    };
+    let cases = [
+        ("Clipped", vec![clipped()], area()),
+        ("Small", vec![small], area()),
+        (
+            "Opaque as well",
+            vec![text_in_rectangle(2, ETO_CLIPPED | ETO_OPAQUE, RECTANGLE)],
+            area(),
+        ),
+        ("No option", vec![text_in_rectangle(2, 0, RECTANGLE)], None),
+        (
+            "Opaque only",
+            vec![text_in_rectangle(2, ETO_OPAQUE, RECTANGLE)],
+            None,
+        ),
+        (
+            "No rectangle",
+            vec![text_in_rectangle(2, ETO_CLIPPED | ETO_NO_RECT, RECTANGLE)],
+            None,
+        ),
+        (
+            "Within the clipping region",
+            vec![record(EMR_INTERSECTCLIPRECT, &[0, 0, 20, 30]), clipped()],
+            Some(vec![shape("10 20 10 10")]),
+        ),
+        (
+            "Rotated",
+            vec![set_world(ROTATION), clipped()],
+            Some(vec![shape("M -10 20 L 8 44 L -24 68 L -42 44 Z nonzero")]),
+        ),
+    ];
+
+    for (desc, mut records, expected) in cases {
+        records.push(record(EMR_ELLIPSE, &[0, 0, 100, 100]));
+        let svg = draw(records);
+
+        assert_eq!(clip_of(&svg, "<text "), expected, "{desc}: {svg}");
+
+        // The rectangle does not limit what comes behind the text.
+        let region = (desc == "Within the clipping region")
+            .then(|| vec![shape("0 0 20 30")]);
+
+        assert_eq!(clip_of(&svg, "<ellipse "), region, "{desc}: {svg}");
+    }
+
+    // Nothing would refer to a clip path for an empty string.
+    let svg = draw(vec![
+        set_world(ROTATION),
+        text_in_rectangle(0, ETO_CLIPPED, RECTANGLE),
+    ]);
+
+    assert!(!svg.contains("clipPath"), "{svg}");
+}
+
+#[test]
+fn a_path_takes_the_characters_without_their_rectangle() {
+    let svg = draw(stroked_path(&[text_in_rectangle(
+        2,
+        ETO_OPAQUE | ETO_CLIPPED,
+        [10, 20, 40, 60],
+    )]));
+
+    assert_eq!(texts(&svg), [("7", "9", "Hi")], "{svg}");
+    assert!(!svg.contains("<rect "), "{svg}");
+    assert!(!svg.contains("clip-path"), "{svg}");
+}
+
 #[test]
 fn extreme_coordinates_are_clamped() {
     const PATCOPY: i32 = 0x00F0_0021;
