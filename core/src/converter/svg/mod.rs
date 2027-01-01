@@ -986,7 +986,8 @@ impl SVGPlayer {
         };
         let xform = origin.then(&self.context.xform);
 
-        if xform.is_upright() {
+        // The area has integer coordinates, whatever the transform is.
+        if xform.is_upright() || !xform.is_finite() {
             Self::place(picture, &self.block_area(block))
         } else {
             let XForm { m11, m12, m21, m22, dx, dy } = xform;

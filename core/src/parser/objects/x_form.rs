@@ -61,6 +61,13 @@ impl XForm {
             || (self.m11 == 0.0 && self.m22 == 0.0)
     }
 
+    /// Whether all the components are numbers that an SVG can hold.
+    pub(crate) fn is_finite(&self) -> bool {
+        [self.m11, self.m12, self.m21, self.m22, self.dx, self.dy]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+
     /// Whether the transform neither turns, mirrors nor shears.
     pub(crate) fn is_upright(&self) -> bool {
         self.m11 > 0.0 && self.m12 == 0.0 && self.m21 == 0.0 && self.m22 > 0.0

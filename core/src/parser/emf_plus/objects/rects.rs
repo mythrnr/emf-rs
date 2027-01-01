@@ -81,6 +81,11 @@ impl EmfPlusRectF {
 
         Ok((Self { x, y, width, height }, consumed_bytes))
     }
+
+    /// Whether all the components are numbers that an SVG can hold.
+    pub(crate) fn is_finite(&self) -> bool {
+        [self.x, self.y, self.width, self.height].iter().all(|v| v.is_finite())
+    }
 }
 
 /// Rectangle data read from a record, keeping the encoding that was
