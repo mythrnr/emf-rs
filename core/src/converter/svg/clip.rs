@@ -41,7 +41,12 @@ enum Region {
 #[derive(Clone, Debug)]
 pub(crate) enum Shape {
     Area(Area),
-    Path { data: Data, fill_rule: String },
+    Path {
+        data: Data,
+        fill_rule: String,
+        /// The `text` elements whose characters belong to the shape as well.
+        texts: String,
+    },
 }
 
 impl Shape {
@@ -65,15 +70,32 @@ impl Shape {
                 data.append(&outline(&Area::from(rect)))
             }),
             fill_rule: "nonzero".to_owned(),
+            texts: String::new(),
         }
     }
 
-    fn into_node(self) -> Node {
+    /// Adds the shape to `clip_path`, which shows what lies within any of
+    /// its elements.
+    fn add_to(self, clip_path: Node) -> Node {
         match self {
-            Self::Area(area) => area_node(&area),
-            Self::Path { data, fill_rule } => Node::new("path")
-                .set("clip-rule", fill_rule)
-                .set("d", data.to_string()),
+            Self::Area(area) => clip_path.add(area_node(&area)),
+            Self::Path { data, fill_rule, texts } => {
+                let clip_path = if data.has_segments() {
+                    clip_path.add(
+                        Node::new("path")
+                            .set("clip-rule", fill_rule)
+                            .set("d", data.to_string()),
+                    )
+                } else {
+                    clip_path
+                };
+
+                if texts.is_empty() {
+                    clip_path
+                } else {
+                    clip_path.add(Node::new_raw(texts))
+                }
+            }
         }
     }
 }
@@ -131,11 +153,9 @@ impl Region {
     fn new(shape: Shape, document: &mut Document) -> Self {
         match shape {
             Shape::Area(area) => Self::Area(area),
-            shape @ Shape::Path { .. } => Self::define(
-                Node::new("clipPath").add(shape.into_node()),
-                1,
-                document,
-            ),
+            shape @ Shape::Path { .. } => {
+                Self::define(shape.add_to(Node::new("clipPath")), 1, document)
+            }
         }
     }
 
@@ -167,9 +187,7 @@ impl Region {
         let (reference, depth) = self.reference(document);
 
         Self::define(
-            Node::new("clipPath")
-                .set("clip-path", reference)
-                .add(shape.into_node()),
+            shape.add_to(Node::new("clipPath").set("clip-path", reference)),
             depth + 1,
             document,
         )
@@ -183,10 +201,10 @@ impl Region {
     ) -> Self {
         let (reference, depth) = self.reference(document);
 
+        let region = area_node(&everything(window)).set("clip-path", reference);
+
         Self::define(
-            Node::new("clipPath")
-                .add(area_node(&everything(window)).set("clip-path", reference))
-                .add(shape.into_node()),
+            shape.add_to(Node::new("clipPath").add(region)),
             depth + 1,
             document,
         )
@@ -197,11 +215,18 @@ impl Region {
     }
 }
 
-/// Returns what is left of the whole drawing without `shape`.
+/// Returns what is left of the whole drawing without `shape`. The characters
+/// of text stay, as a clip path cannot leave them out.
 fn complement(shape: Shape, window: &Window) -> Shape {
     let data = match shape {
         Shape::Area(area) => outline(&area),
-        Shape::Path { data, .. } => data,
+        Shape::Path { data, texts, .. } => {
+            if !texts.is_empty() {
+                info!("text is not removed from the clipping region");
+            }
+
+            data
+        }
     };
 
     // The outline around everything turns the inside of the shape into the
@@ -209,6 +234,7 @@ fn complement(shape: Shape, window: &Window) -> Shape {
     Shape::Path {
         data: outline(&everything(window)).append(&data),
         fill_rule: "evenodd".to_owned(),
+        texts: String::new(),
     }
 }
 

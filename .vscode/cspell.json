@@ -202,6 +202,7 @@
     "restoredc",
     "rightmultiply",
     "roundrect",
+    "rsplit",
     "rtlreading",
     "RUSTDOCFLAGS",
     "savedc",

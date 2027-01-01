@@ -67,7 +67,9 @@ pub(crate) use default_record_handlers;
 /// record that GDI ignores, because it does not know or accept a value, is
 /// skipped. If it would create an object, [`delete_object`] is called with the
 /// index of the object instead. Where GDI uses another value, the record has
-/// that one, such as `GM_ADVANCED` for an unknown graphics mode.
+/// that one, such as `GM_ADVANCED` for an unknown graphics mode. An unknown
+/// type of a point is `PT_CLOSEFIGURE`, which makes no sense on its own
+/// either: GDI stops there, but a path keeps the points ahead of it.
 ///
 /// [`delete_object`]: Player::delete_object
 /// [`generate`]: Player::generate

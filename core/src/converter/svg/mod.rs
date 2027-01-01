@@ -5,11 +5,12 @@ mod clip;
 mod document;
 mod emf_plus;
 mod node;
+mod path;
 mod util;
 
 use alloc::sync::Arc;
 
-use wmf_core::parser::{PointL, RectL, SizeL};
+use wmf_core::parser::{CharacterSet, PointL, RectL, SizeL};
 
 use crate::{
     converter::{
@@ -26,10 +27,11 @@ use crate::{
             block::Block,
             clip::{Clip, Shape, everything},
             node::{Data, Node},
+            path::Path,
             util::{
                 Fill, Stroke, as_point_string_from_point_l,
-                color_from_color_ref, polygon_fill_rule, text_align,
-                text_baseline, url_string,
+                color_from_color_ref, is_pattern, polygon_fill_rule,
+                text_align, text_baseline, url_string,
             },
         },
     },
@@ -75,9 +77,7 @@ where
 struct SavedContext {
     clip: Clip,
     context: PlaybackDeviceContext,
-    path: Data,
-    path_end: Option<PointL>,
-    path_lacks_figures: bool,
+    path: Path,
     selected_emf_object: SelectedObject,
 }
 
@@ -94,13 +94,7 @@ pub struct SVGPlayer {
     // assembler must persist across comment records.
     emf_plus_dispatcher: EmfPlusDispatcher,
     selected_emf_object: SelectedObject,
-    path: Data,
-    // Where `path` ends, in logical coordinates. Nothing continues the path
-    // from there once its figure is closed.
-    path_end: Option<PointL>,
-    // Whether the path that GDI would have holds more than `path`, such as
-    // the outlines of characters.
-    path_lacks_figures: bool,
+    path: Path,
     // How many pattern brushes the metafile has created.
     pattern_brush_count: usize,
     // The definitions of the pattern brushes that have been used, by the id
@@ -127,9 +121,7 @@ impl Default for SVGPlayer {
             emf_plus: emf_plus::State::default(),
             emf_plus_dispatcher: EmfPlusDispatcher::new(),
             selected_emf_object: SelectedObject::default(),
-            path: Data::new(),
-            path_end: None,
-            path_lacks_figures: false,
+            path: Path::default(),
             pattern_brush_count: 0,
             pattern_tiles: BTreeMap::new(),
             inversion: None,
@@ -216,6 +208,7 @@ impl SVGPlayer {
         Shape::Path {
             data: Self::polygon_outline(&self.context.transform_corners(rect)),
             fill_rule: "nonzero".to_owned(),
+            texts: String::new(),
         }
     }
 
@@ -347,26 +340,39 @@ impl SVGPlayer {
         Stroke::from(self.selected_emf_object.pen.as_ref())
     }
 
-    /// Draws the figures of a line or curve record, the last of which ends
-    /// at `end`: they extend the path that is under construction, or are
-    /// stroked right away outside of a path bracket.
-    fn draw_figures(
-        &mut self,
-        record_number: usize,
-        figures: &Data,
-        end: Option<PointL>,
-    ) {
+    /// Draws the figures of a record that moves the current position to their
+    /// end: they extend the path that is under construction, or are stroked
+    /// right away outside of a path bracket.
+    fn draw_figures(&mut self, record_number: usize, figures: &Data) {
         if self.context.graphics_environment.drawing.path_bracket {
-            self.path = core::mem::take(&mut self.path).append(figures);
-            self.path_end = end;
-            return;
+            self.path.add_figures(figures);
+        } else {
+            self.stroke_figures(record_number, figures);
         }
+    }
 
-        let path =
-            Node::new("path").set("fill", "none").set("d", figures.to_string());
-        let path = self.current_stroke().set_props(&self.context, path);
+    /// Draws the figures of a record like `draw_figures`, but leaves the
+    /// current position as it is.
+    fn draw_separate_figures(&mut self, record_number: usize, figures: &Data) {
+        if self.context.graphics_environment.drawing.path_bracket {
+            self.path.add_separate_figures(figures);
+        } else {
+            self.stroke_figures(record_number, figures);
+        }
+    }
 
-        self.push_element(record_number, path);
+    fn stroke_figures(&mut self, record_number: usize, figures: &Data) {
+        let path = Node::new("path").set("d", figures.to_string());
+
+        self.stroke_shape(record_number, path);
+    }
+
+    /// Strokes `shape` with the selected pen.
+    fn stroke_shape(&mut self, record_number: usize, shape: Node) {
+        let shape = shape.set("fill", "none");
+        let shape = self.current_stroke().set_props(&self.context, shape);
+
+        self.push_element(record_number, shape);
     }
 
     /// Draws polygons, given by their corners in device coordinates: they
@@ -416,6 +422,36 @@ impl SVGPlayer {
         self.push_element(record_number, shape);
     }
 
+    /// Fills the figures and the characters of `path` with the selected brush.
+    fn fill_outlines(&mut self, record_number: usize, mut path: Path) {
+        let fill = self.current_fill();
+
+        // Text can have a transform, which would apply to a pattern as well,
+        // while GDI aligns its brushes with the device.
+        if is_pattern(&fill) && path.has_texts() {
+            let texts = Node::new_raw(path.take_texts());
+            let id = self.document.define(Node::new("clipPath").add(texts));
+            let area = everything(&self.window);
+            let node = Self::place(Node::new("rect"), &area)
+                .set("clip-path", url_string(&format!("#{id}")))
+                .set("fill", fill.as_str());
+
+            self.push_element(record_number, node);
+        }
+
+        let fill_rule = polygon_fill_rule(
+            self.context.graphics_environment.drawing.polyfill_mode,
+        );
+
+        for node in path.into_nodes() {
+            let node = node
+                .set("fill", fill.as_str())
+                .set("fill-rule", fill_rule.as_str());
+
+            self.push_element(record_number, node);
+        }
+    }
+
     /// Splits the corners of a record into its polygons. An empty polygon
     /// draws nothing, so it is left out.
     fn split_polygons(
@@ -460,147 +496,148 @@ impl SVGPlayer {
     /// Draws lines and curves from points in logical and in device
     /// coordinates, each of which has a type that tells what it is for.
     ///
-    /// GDI draws nothing at all when the types make no sense.
+    /// When a type makes no sense, GDI draws nothing, and the current position
+    /// stays. Only a path still gets the figures ahead of that type.
     fn draw_typed_points(
         &mut self,
         record_number: usize,
         points: &[(PointL, PointL)],
         types: &[Point],
     ) {
+        let figures = self.typed_figures(points, types);
+        let drawing = &mut self.context.graphics_environment.drawing;
+
+        match figures {
+            Ok(figures) => {
+                // This is the last point even if it closes a figure. Only the
+                // lines of this record and of a path continue from the start
+                // of the figure.
+                if let Some((position, _)) = points.last() {
+                    drawing.current_position = position.clone();
+                }
+
+                // Without lines, only the position of a path can change.
+                if figures.has_segments() || drawing.path_bracket {
+                    self.draw_figures(record_number, &figures);
+                }
+            }
+            Err(figures) if drawing.path_bracket => {
+                self.path.add_interrupted_figures(&figures);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Returns the lines and curves of points like `draw_typed_points`, or as
+    /// an error those ahead of the first type that makes no sense.
+    fn typed_figures(
+        &self,
+        points: &[(PointL, PointL)],
+        types: &[Point],
+    ) -> Result<Data, Data> {
         let text =
             |(_, point): &(PointL, PointL)| format!("{} {}", point.x, point.y);
-        let mut position =
-            self.context.graphics_environment.drawing.current_position.clone();
-        // Closing a figure draws a line back to where it started.
-        let mut figure_start = position.clone();
-        let mut figures = match types.first() {
-            Some(Point::PT_MOVETO) | None => Data::new(),
-            Some(_) => self.figure_from_current_position(),
-        };
-        let mut is_visible = false;
-        let mut is_closed = false;
+        let mut figures = Data::new();
         let mut i = 0;
 
         while let (Some(point), Some(typ)) = (points.get(i), types.get(i)) {
-            let (count, closes) = match typ {
-                Point::PT_MOVETO => {
-                    figures = figures.move_to(text(point));
-                    figure_start = point.0.clone();
+            if *typ == Point::PT_MOVETO {
+                figures = figures.move_to(text(point));
+                i += 1;
+                continue;
+            }
 
-                    (1, false)
-                }
-                Point::PT_LINETO | Point::PT_LINETO_CLOSEFIGURE => {
-                    figures = figures.line_to(text(point));
-                    is_visible = true;
-
-                    (1, *typ == Point::PT_LINETO_CLOSEFIGURE)
-                }
-                Point::PT_BEZIERTO => {
-                    let (Some(curve), Some([_, Point::PT_BEZIERTO, last])) =
-                        (points.get(i..i + 3), types.get(i..i + 3))
-                    else {
-                        info!("a Bezier curve does not have three points");
-                        return;
-                    };
-                    let closes = match last {
-                        Point::PT_BEZIERTO => false,
-                        Point::PT_BEZIERTO_CLOSEFIGURE => true,
-                        _ => {
-                            info!("a Bezier curve does not have three points");
-                            return;
-                        }
-                    };
-
-                    figures = figures
-                        .curve_to(curve.iter().map(text).collect::<Vec<_>>());
-                    is_visible = true;
-
-                    (3, closes)
-                }
-                Point::PT_CLOSEFIGURE | Point::PT_BEZIERTO_CLOSEFIGURE => {
+            let (count, closes) = match types[i..] {
+                [Point::PT_LINETO, ..] => (1, false),
+                [Point::PT_LINETO_CLOSEFIGURE, ..] => (1, true),
+                [
+                    Point::PT_BEZIERTO,
+                    Point::PT_BEZIERTO,
+                    Point::PT_BEZIERTO,
+                    ..,
+                ] => (3, false),
+                [
+                    Point::PT_BEZIERTO,
+                    Point::PT_BEZIERTO,
+                    Point::PT_BEZIERTO_CLOSEFIGURE,
+                    ..,
+                ] => (3, true),
+                _ => {
                     info!(?typ, "the type of a point is out of place");
-                    return;
+                    return Err(figures);
+                }
+            };
+            let Some(ends) = points.get(i..i + count) else {
+                return Err(figures);
+            };
+
+            if figures.is_empty() {
+                figures = self.figure_from_current_position();
+            }
+
+            figures = match ends {
+                [end] => figures.line_to(text(end)),
+                curve => {
+                    figures.curve_to(curve.iter().map(text).collect::<Vec<_>>())
                 }
             };
 
-            i += count;
-            is_closed = closes;
-
             if closes {
                 figures = figures.close();
-                position = figure_start.clone();
-            } else {
-                position = points[i - 1].0.clone();
             }
+
+            i += count;
         }
 
-        let drawing = &mut self.context.graphics_environment.drawing;
-        drawing.current_position = position.clone();
-
-        // Without lines, there is only a figure for others to continue.
-        if is_visible || drawing.path_bracket {
-            let end = (!is_closed).then_some(position);
-
-            self.draw_figures(record_number, &figures, end);
-        }
+        Ok(figures)
     }
 
     /// Adds closed figures to the path that is under construction. They do
     /// not move the current position, so nothing continues from their end.
     fn extend_path(&mut self, figures: &Data) {
-        if figures.is_empty() {
-            return;
-        }
-
-        self.path = core::mem::take(&mut self.path).append(figures);
-        self.path_end = None;
-    }
-
-    /// Empties the path, and returns what it held.
-    fn clear_path(&mut self) -> Data {
-        self.path_lacks_figures = false;
-
-        core::mem::take(&mut self.path)
+        self.path.add_separate_figures(figures);
     }
 
     /// Takes the path for a record that uses it up, or returns `None` when
     /// there is none. A path that is still under construction cannot be
     /// used, and stays as it is.
-    ///
-    /// The path of GDI is empty until it has a line or a curve: a position
-    /// alone does not add a point.
-    fn take_path(&mut self) -> Option<Data> {
+    fn take_path(&mut self) -> Option<Path> {
         if self.context.graphics_environment.drawing.path_bracket {
             info!("the path is not finished yet");
             return None;
         }
 
-        let path = self.clear_path();
+        let path = core::mem::take(&mut self.path);
 
-        path.has_segments().then_some(path)
+        path.has_outlines().then_some(path)
     }
 
     /// Returns the start of the figure of a record that draws from the
     /// current position. This is a moveto, unless the path that is under
-    /// construction ends there. Records such as EMR_POLYLINE extend the
-    /// path without changing the current position.
+    /// construction ends there.
     fn figure_from_current_position(&self) -> Data {
         let drawing = &self.context.graphics_environment.drawing;
-        let position = &drawing.current_position;
-        let continues_path = drawing.path_bracket
-            && !self.path.is_empty()
-            && self
-                .path_end
-                .as_ref()
-                .is_some_and(|end| (end.x, end.y) == (position.x, position.y));
 
-        if continues_path {
-            return Data::new();
+        if drawing.path_bracket {
+            self.path.start()
+        } else {
+            self.figure_from(&drawing.current_position)
         }
+    }
 
+    /// Returns the start of a figure at `position`.
+    fn figure_from(&self, position: &PointL) -> Data {
         let start = self.context.transform_point_l(position);
 
         Data::new().move_to(format!("{} {}", start.x, start.y))
+    }
+
+    /// Lets the next figure of the path begin at the current position.
+    fn move_path(&mut self) {
+        let drawing = &self.context.graphics_environment.drawing;
+        let start = self.figure_from(&drawing.current_position);
+
+        self.path.move_to(start);
     }
 
     /// Places a `rect` or `image` element.
@@ -777,11 +814,10 @@ impl SVGPlayer {
             .line_to(self.path_position(ellipse.point(start)));
         let figures = self.append_arc(data, ellipse, start, sweep);
         let (x, y) = ellipse.point(start + sweep);
-        let end = PointL { x: x.round() as i32, y: y.round() as i32 };
 
         self.context.graphics_environment.drawing.current_position =
-            end.clone();
-        self.draw_figures(record_number, &figures, Some(end));
+            PointL { x: x.round() as i32, y: y.round() as i32 };
+        self.draw_figures(record_number, &figures);
     }
 
     /// Fills and strokes a closed figure, or adds it to the path that is
@@ -861,19 +897,13 @@ impl SVGPlayer {
         graphics_mode: GraphicsMode,
         reference: &PointL,
         string: &str,
+        options: ExtTextOutOptionsFlags,
     ) {
         if string.is_empty() {
             return;
         }
 
-        if self.context.graphics_environment.drawing.path_bracket {
-            self.path_lacks_figures = true;
-        }
-
         let font = &self.selected_emf_object.font;
-        let color = color_from_color_ref(
-            &self.context.graphics_environment.drawing.text_color,
-        );
         let alignment = self.context.graphics_environment.text.text_alignment;
         let point = self.context.transform_point_l(reference);
         // The transform of turned text moves it to its reference point, so
@@ -898,7 +928,6 @@ impl SVGPlayer {
             .set("y", point.y.to_string())
             .set("text-anchor", text_align(alignment))
             .set("dominant-baseline", text_baseline(alignment))
-            .set("fill", color)
             .add(Node::new_text(string));
         let (text, styles) = font.set_props(
             &self.context,
@@ -909,7 +938,38 @@ impl SVGPlayer {
         );
         let text = text.set("style", styles.join(""));
 
-        self.push_element(record_number, text);
+        // Only the outlines of the characters become part of the path, not
+        // their color.
+        if self.context.graphics_environment.drawing.path_bracket {
+            if options.contains(ExtTextOutOptions::ETO_GLYPH_INDEX) {
+                self.path.add_glyphs(&text);
+            } else if !self.is_blank(string) {
+                self.path.add_text(&text);
+            }
+
+            return;
+        }
+
+        let color = color_from_color_ref(
+            &self.context.graphics_environment.drawing.text_color,
+        );
+
+        self.push_element(record_number, text.set("fill", color));
+    }
+
+    /// Whether the selected font has no outline for any character of
+    /// `string`.
+    fn is_blank(&self, string: &str) -> bool {
+        let charset = self.selected_emf_object.font.charset;
+        // A font of symbols has characters of its own behind the space, and
+        // all of them also from U+F000 on.
+        let is_blank = if charset == CharacterSet::SYMBOL_CHARSET {
+            |c| matches!(c, '\0'..=' ' | '\u{F000}'..='\u{F020}')
+        } else {
+            |c: char| c.is_whitespace() || c.is_control()
+        };
+
+        string.chars().all(is_blank)
     }
 
     /// Draws the strings of a record in which they share all attributes.
@@ -927,6 +987,7 @@ impl SVGPlayer {
                 graphics_mode,
                 &text.reference,
                 &text.decode(charset),
+                text.options,
             );
         }
     }
@@ -1865,25 +1926,36 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let lacks_figures = self.path_lacks_figures;
-        let Some(path) = self.take_path() else {
-            info!("EMR_SELECTCLIPPATH is skipped because the path is empty.");
+        let is_incomplete = self.path.is_incomplete();
+        let path = self.take_path();
 
-            // GDI fails without a path, and the clip stays. It replaces the
-            // clip when only this player has no path. The former clip would
-            // then hide what the new one shows.
-            if lacks_figures && record.region_mode == RegionMode::RGN_COPY {
+        if is_incomplete {
+            info!(?record.region_mode, "the outlines of the path are unknown");
+
+            // The former clip would hide what these outlines add to it.
+            if !matches!(
+                record.region_mode,
+                RegionMode::RGN_AND | RegionMode::RGN_DIFF
+            ) {
                 self.clip.reset();
             }
 
             return Ok(self);
+        }
+
+        // GDI fails without a path, and the clip stays.
+        let Some(path) = path else {
+            info!("EMR_SELECTCLIPPATH is skipped because the path is empty.");
+            return Ok(self);
         };
 
+        let (data, texts) = path.into_parts();
         let shape = Shape::Path {
-            data: path,
+            data,
             fill_rule: polygon_fill_rule(
                 self.context.graphics_environment.drawing.polyfill_mode,
             ),
+            texts,
         };
         self.combine_clip(shape, record.region_mode);
 
@@ -2104,7 +2176,7 @@ impl crate::converter::Player for SVGPlayer {
         let figures = self.append_arc(data, &ellipse, start, sweep);
 
         // The current position is neither used nor updated.
-        self.draw_figures(record_number, &figures, None);
+        self.draw_separate_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -2290,21 +2362,11 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_FILLPATH,
     ) -> Result<Self, PlayError> {
-        let Some(data) = self.take_path() else {
+        let Some(path) = self.take_path() else {
             return Ok(self);
         };
 
-        let fill = self.current_fill();
-        let fill_rule = polygon_fill_rule(
-            self.context.graphics_environment.drawing.polyfill_mode,
-        );
-
-        let path = Node::new("path")
-            .set("fill", fill.as_str())
-            .set("fill-rule", fill_rule.as_str())
-            .set("d", data.to_string());
-
-        self.push_element(record_number, path);
+        self.fill_outlines(record_number, path);
 
         Ok(self)
     }
@@ -2380,8 +2442,8 @@ impl crate::converter::Player for SVGPlayer {
         // EMR_LINETO updates the current position to the specified
         // point after drawing (MS-EMF 2.3.5.13).
         self.context.graphics_environment.drawing.current_position =
-            record.point.clone();
-        self.draw_figures(record_number, &figures, Some(record.point));
+            record.point;
+        self.draw_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -2482,8 +2544,7 @@ impl crate::converter::Player for SVGPlayer {
             }
         }
 
-        let end = record.a_points.last().cloned();
-        self.draw_figures(record_number, &figures, end);
+        self.draw_separate_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -2537,8 +2598,7 @@ impl crate::converter::Player for SVGPlayer {
             }
         }
 
-        let end = record.a_points.last().map(point_s_to_point_l);
-        self.draw_figures(record_number, &figures, end);
+        self.draw_separate_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -2587,8 +2647,7 @@ impl crate::converter::Player for SVGPlayer {
             }
         }
 
-        let end = record.a_points.last().cloned();
-        self.draw_figures(record_number, &figures, end);
+        self.draw_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -2637,8 +2696,7 @@ impl crate::converter::Player for SVGPlayer {
             }
         }
 
-        let end = record.a_points.last().map(point_s_to_point_l);
-        self.draw_figures(record_number, &figures, end);
+        self.draw_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -2805,8 +2863,7 @@ impl crate::converter::Player for SVGPlayer {
             }
 
             point_index += point_count as usize;
-            let end = record.a_points.get(point_index - 1).cloned();
-            self.draw_figures(record_number, &figures, end);
+            self.draw_separate_figures(record_number, &figures);
         }
 
         Ok(self)
@@ -2866,9 +2923,7 @@ impl crate::converter::Player for SVGPlayer {
             }
 
             point_index += point_count as usize;
-            let end =
-                record.a_points.get(point_index - 1).map(point_s_to_point_l);
-            self.draw_figures(record_number, &figures, end);
+            self.draw_separate_figures(record_number, &figures);
         }
 
         Ok(self)
@@ -3012,8 +3067,7 @@ impl crate::converter::Player for SVGPlayer {
             figures = figures.line_to(format!("{} {}", point.x, point.y));
         }
 
-        let end = record.a_points.last().cloned();
-        self.draw_figures(record_number, &figures, end);
+        self.draw_separate_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -3058,8 +3112,7 @@ impl crate::converter::Player for SVGPlayer {
             figures = figures.line_to(format!("{} {}", point.x, point.y));
         }
 
-        let end = record.a_points.last().map(point_s_to_point_l);
-        self.draw_figures(record_number, &figures, end);
+        self.draw_separate_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -3095,8 +3148,7 @@ impl crate::converter::Player for SVGPlayer {
             figures = figures.line_to(format!("{} {}", point.x, point.y));
         }
 
-        let end = record.a_points.last().cloned();
-        self.draw_figures(record_number, &figures, end);
+        self.draw_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -3132,8 +3184,7 @@ impl crate::converter::Player for SVGPlayer {
             figures = figures.line_to(format!("{} {}", point.x, point.y));
         }
 
-        let end = record.a_points.last().map(point_s_to_point_l);
-        self.draw_figures(record_number, &figures, end);
+        self.draw_figures(record_number, &figures);
 
         Ok(self)
     }
@@ -3229,6 +3280,7 @@ impl crate::converter::Player for SVGPlayer {
             record.i_graphics_mode,
             &PointL { x: record.x, y: record.y },
             &record.text_string,
+            record.fu_options,
         );
 
         Ok(self)
@@ -3244,14 +3296,25 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_STROKEANDFILLPATH,
     ) -> Result<Self, PlayError> {
-        let Some(data) = self.take_path() else {
+        let Some(path) = self.take_path() else {
             return Ok(self);
         };
 
-        let path =
-            Node::new("path").set("d", data.close_open_figures().to_string());
+        let path = path.close_open_figures();
 
-        self.draw_shape(record_number, path);
+        // Each string is an element of its own. Its fill must not cover the
+        // outlines of the other parts of the path.
+        if path.has_texts() {
+            self.fill_outlines(record_number, path.clone());
+
+            for node in path.into_nodes() {
+                self.stroke_shape(record_number, node);
+            }
+        } else {
+            for node in path.into_nodes() {
+                self.draw_shape(record_number, node);
+            }
+        }
 
         Ok(self)
     }
@@ -3266,11 +3329,13 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_STROKEPATH,
     ) -> Result<Self, PlayError> {
-        let Some(data) = self.take_path() else {
+        let Some(path) = self.take_path() else {
             return Ok(self);
         };
 
-        self.draw_figures(record_number, &data, None);
+        for node in path.into_nodes() {
+            self.stroke_shape(record_number, node);
+        }
 
         Ok(self)
     }
@@ -3695,7 +3760,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_ABORTPATH,
     ) -> Result<Self, PlayError> {
-        self.clear_path();
+        self.path = Path::default();
         self.context.graphics_environment.drawing.path_bracket = false;
 
         Ok(self)
@@ -3713,7 +3778,8 @@ impl crate::converter::Player for SVGPlayer {
     ) -> Result<Self, PlayError> {
         // A path that has not been ended is discarded like any other one.
         self.context.graphics_environment.drawing.path_bracket = true;
-        self.clear_path();
+        self.path = Path::default();
+        self.move_path();
 
         Ok(self)
     }
@@ -3737,8 +3803,7 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        self.path = self.path.close();
-        self.path_end = None;
+        self.path.close_figure();
 
         Ok(self)
     }
@@ -3859,17 +3924,14 @@ impl crate::converter::Player for SVGPlayer {
         record: EMR_MOVETOEX,
     ) -> Result<Self, PlayError> {
         self.context.graphics_environment.drawing.current_position =
-            record.offset.clone();
+            record.offset;
 
         // Only reflect MOVETO into the shared path while inside a path
         // bracket. Outside the bracket, updating the current position
         // is sufficient: subsequent LINETO/POLYLINETO records will
         // start drawing from that position.
         if self.context.graphics_environment.drawing.path_bracket {
-            let point = self.context.transform_point_l(&record.offset);
-
-            self.path = self.path.move_to(format!("{} {}", point.x, point.y));
-            self.path_end = Some(record.offset);
+            self.move_path();
         }
 
         Ok(self)
@@ -3931,8 +3993,6 @@ impl crate::converter::Player for SVGPlayer {
             self.clip = saved.clip;
             self.context = saved.context;
             self.path = saved.path;
-            self.path_end = saved.path_end;
-            self.path_lacks_figures = saved.path_lacks_figures;
             self.selected_emf_object = saved.selected_emf_object;
         }
 
@@ -3958,21 +4018,18 @@ impl crate::converter::Player for SVGPlayer {
 
         let copied_bytes =
             self.saved_path_bytes.saturating_add(self.path.len());
-        let is_path_saved = copied_bytes <= Self::MAX_SAVED_PATH_BYTES;
-        let path = if is_path_saved {
+        let path = if copied_bytes <= Self::MAX_SAVED_PATH_BYTES {
             self.saved_path_bytes = copied_bytes;
             self.path.clone()
         } else {
             info!("EMR_SAVEDC leaves out the path because of its size.");
-            Data::new()
+            self.path.without_content()
         };
 
         self.context_stack.push(SavedContext {
             clip: self.clip.clone(),
             context: self.context.clone(),
             path,
-            path_end: self.path_end.clone(),
-            path_lacks_figures: self.path_lacks_figures || !is_path_saved,
             selected_emf_object: self.selected_emf_object.clone(),
         });
 
@@ -4566,41 +4623,48 @@ impl EmfPlusPlayer for SVGPlayer {
 mod tests {
     use super::*;
 
+    /// A path of a line and the text behind it.
+    fn line_and_text() -> Path {
+        let mut path = Path::default();
+        path.add_figures(&Data::new().move_to("0 0").line_to("9 9"));
+        path.add_text(&Node::new("text").add(Node::new_text("Hi")));
+        path
+    }
+
+    fn save_dc(player: SVGPlayer) -> SVGPlayer {
+        crate::converter::Player::save_dc(player, 1, EMR_SAVEDC {
+            record_type: RecordType::EMR_SAVEDC,
+            size: crate::parser::Size::from(8),
+        })
+        .expect("the context must be saved")
+    }
+
+    fn restore_dc(player: SVGPlayer) -> SVGPlayer {
+        crate::converter::Player::restore_dc(player, 1, EMR_RESTOREDC {
+            record_type: RecordType::EMR_RESTOREDC,
+            size: crate::parser::Size::from(12),
+            saved_dc: -1,
+        })
+        .expect("the context must be restored")
+    }
+
     #[test]
     fn the_paths_that_are_saved_have_a_limit() {
-        use crate::converter::Player;
-
-        const PATH: &str = "M 0 0";
+        let len = "M 0 0 L 9 9<text>Hi</text>".len();
 
         // (bytes that are left, whether the path is saved)
-        for (left, is_saved) in [(PATH.len(), true), (PATH.len() - 1, false)] {
+        for (left, is_saved) in [(len, true), (len - 1, false)] {
             let mut player = SVGPlayer::new();
-            player.path = Data::new().move_to("0 0");
+            player.path = line_and_text();
             player.saved_path_bytes = SVGPlayer::MAX_SAVED_PATH_BYTES - left;
-
-            let mut buf = [].as_slice();
-            let mut size = crate::parser::Size::from(8);
-            size.consume(8);
-            let record = EMR_SAVEDC::parse(
-                &mut buf,
-                crate::parser::RecordType::EMR_SAVEDC,
-                size,
-            )
-            .unwrap();
-            let player = player
-                .save_dc(1, record)
-                .unwrap_or_else(|err| panic!("{left}: {err}"));
+            let player = save_dc(player);
+            let saved = &player.context_stack[0].path;
 
             assert_eq!(player.context_stack.len(), 1, "{left}");
-            assert_eq!(
-                player.context_stack[0].path.to_string(),
-                if is_saved { PATH } else { "" },
-                "{left}",
-            );
-            assert_eq!(
-                player.context_stack[0].path_lacks_figures, !is_saved,
-                "{left}",
-            );
+            assert_eq!(saved.len(), if is_saved { len } else { 0 }, "{left}");
+            assert_eq!(saved.is_incomplete(), !is_saved, "{left}");
+            // A line after the context is restored has to start somewhere.
+            assert_eq!(saved.start(), Data::new().move_to("9 9"), "{left}");
             // Each copy counts towards the limit.
             assert_eq!(
                 SVGPlayer::MAX_SAVED_PATH_BYTES - player.saved_path_bytes,
@@ -4608,7 +4672,62 @@ mod tests {
                 "{left}",
             );
             // The path that is under construction stays as it is.
-            assert_eq!(player.path.to_string(), PATH, "{left}");
+            assert_eq!(player.path.len(), len, "{left}");
+            assert!(!player.path.is_incomplete(), "{left}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_was_not_saved_removes_the_clip_that_it_replaces() {
+        // (mode, how often the lost path is saved, whether the clip stays)
+        let cases = [
+            (RegionMode::RGN_COPY, 1, false),
+            (RegionMode::RGN_COPY, 2, false),
+            (RegionMode::RGN_OR, 1, false),
+            (RegionMode::RGN_XOR, 1, false),
+            (RegionMode::RGN_AND, 1, true),
+            (RegionMode::RGN_DIFF, 1, true),
+        ];
+        let select = |player: SVGPlayer, region_mode| {
+            crate::converter::Player::select_clip_path(
+                player,
+                1,
+                EMR_SELECTCLIPPATH {
+                    record_type: RecordType::EMR_SELECTCLIPPATH,
+                    size: crate::parser::Size::from(12),
+                    region_mode,
+                },
+            )
+            .expect("the path must be selected")
+        };
+        let clip = |player: &mut SVGPlayer| {
+            let area = Area { left: 1, top: 2, right: 3, bottom: 4 };
+            player.combine_clip(Shape::Area(area), RegionMode::RGN_COPY);
+        };
+        let is_clipped = |player: &mut SVGPlayer| {
+            player
+                .clip
+                .reference(&player.window, &mut player.document)
+                .is_some()
+        };
+
+        for (mode, count, stays) in cases {
+            let mut player = SVGPlayer::new();
+            clip(&mut player);
+            player.path = line_and_text();
+            player.saved_path_bytes = SVGPlayer::MAX_SAVED_PATH_BYTES;
+
+            for _ in 0..count {
+                player = restore_dc(save_dc(player));
+            }
+
+            let mut player = select(player, mode);
+            assert_eq!(is_clipped(&mut player), stays, "{mode:?}, {count}");
+
+            // The record has used up the path.
+            clip(&mut player);
+            let mut player = select(player, mode);
+            assert!(is_clipped(&mut player), "{mode:?}, {count}, again");
         }
     }
 

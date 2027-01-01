@@ -926,6 +926,448 @@ fn a_saved_device_context_keeps_its_path() {
 }
 
 #[test]
+fn text_in_a_path_is_painted_along_with_it() {
+    const BRUSH: &str = "#0000FF";
+    const PEN: &str = "#00FF00";
+
+    let begin = || record(EMR_BEGINPATH, &[]);
+    let end = || record(EMR_ENDPATH, &[]);
+    let fill = || record(EMR_FILLPATH, &[0, 0, 100, 100]);
+    let stroke = || record(EMR_STROKEPATH, &[0, 0, 100, 100]);
+    let both = || record(EMR_STROKEANDFILLPATH, &[0, 0, 100, 100]);
+    let triangle = || points(EMR_POLYGON, &[(0, 0), (50, 0), (0, 50)]);
+    let figure = |fill, stroke| ("path", fill, stroke);
+    let characters = |fill, stroke| ("g", fill, stroke);
+
+    // (description, records, the fill and the stroke of each element)
+    let cases = [
+        ("Filled", vec![begin(), text(1, 2), end(), fill()], vec![characters(
+            BRUSH, "",
+        )]),
+        ("Stroked", vec![begin(), text(1, 2), end(), stroke()], vec![
+            characters("none", PEN),
+        ]),
+        // No fill covers the outline of another part of the path.
+        ("Stroked and filled", vec![begin(), text(1, 2), end(), both()], vec![
+            characters(BRUSH, ""),
+            characters("none", PEN),
+        ]),
+        (
+            "Along with a polygon",
+            vec![begin(), text(1, 2), triangle(), end(), both()],
+            vec![
+                figure(BRUSH, ""),
+                characters(BRUSH, ""),
+                figure("none", PEN),
+                characters("none", PEN),
+            ],
+        ),
+        ("Not used", vec![begin(), text(1, 2), end()], vec![]),
+        ("Under construction", vec![begin(), text(1, 2), fill()], vec![]),
+        (
+            "Aborted",
+            vec![begin(), text(1, 2), record(EMR_ABORTPATH, &[]), fill()],
+            vec![],
+        ),
+        (
+            "Discarded",
+            vec![begin(), text(1, 2), begin(), end(), fill()],
+            vec![],
+        ),
+        (
+            "Used twice",
+            vec![begin(), text(1, 2), end(), fill(), stroke()],
+            vec![characters(BRUSH, "")],
+        ),
+        (
+            "Restored",
+            vec![
+                begin(),
+                text(1, 2),
+                end(),
+                record(EMR_SAVEDC, &[]),
+                fill(),
+                record(EMR_RESTOREDC, &[-1]),
+                stroke(),
+            ],
+            vec![characters(BRUSH, ""), characters("none", PEN)],
+        ),
+    ];
+
+    for (desc, records, expected) in cases {
+        let mut all = vec![
+            // The color of the text does not matter.
+            record(EMR_SETTEXTCOLOR, &[0x0000_00FF]),
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0x00FF_0000, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_CREATEPEN, &[1, 0, 1, 0, 0x0000_FF00]),
+            record(EMR_SELECTOBJECT, &[1]),
+        ];
+        all.extend(records);
+        let svg = draw(all);
+        let elements: Vec<_> = svg
+            .split('<')
+            .filter(|tag| tag.starts_with("path ") || tag.starts_with("g "))
+            .map(|tag| {
+                let value = |name| {
+                    attributes(tag, name).first().copied().unwrap_or_default()
+                };
+
+                (
+                    tag.split(' ').next().unwrap_or_default(),
+                    value("fill"),
+                    value("stroke"),
+                )
+            })
+            .collect();
+        let strings: Vec<_> = expected
+            .iter()
+            .filter(|(name, ..)| *name == "g")
+            .map(|_| ("1", "2", "Hi"))
+            .collect();
+
+        assert_eq!(elements, expected, "{desc}: {svg}");
+        assert_eq!(texts(&svg), strings, "{desc}: {svg}");
+        assert!(!svg.contains("#FF0000"), "{desc}: {svg}");
+    }
+}
+
+/// Text of two spaces
+fn blank_text() -> Vec<u8> {
+    with_param(text(1, 2), 13, 0x0020_0020)
+}
+
+const ETO_GLYPH_INDEX: i32 = 0x0010;
+
+/// Text whose characters are the numbers of two glyphs in the font
+fn glyphs(numbers: i32) -> Vec<u8> {
+    with_param(with_param(text(1, 2), 11, ETO_GLYPH_INDEX), 13, numbers)
+}
+
+#[test]
+fn text_in_a_path_ends_a_figure() {
+    let close = || record(EMR_CLOSEFIGURE, &[]);
+    let line = || record(EMR_LINETO, &[3, 9]);
+    let shift = || set_world([1.0, 0.0, 0.0, 1.0, 5.0, 0.0]);
+
+    // (description, records behind a line, path data)
+    let cases = [
+        ("A line", vec![line()], "M 1 0 L 1 9 L 3 9"),
+        ("The end of the figure", vec![close()], "M 1 0 L 1 9 Z"),
+        (
+            "Text and a line",
+            vec![text(1, 2), line()],
+            "M 1 0 L 1 9 M 1 9 L 3 9",
+        ),
+        // The outlines of the characters are closed, but not the line.
+        ("The end of the text", vec![text(1, 2), close()], "M 1 0 L 1 9"),
+        (
+            "The end of the figure behind spaces",
+            vec![blank_text(), close()],
+            "M 1 0 L 1 9 Z",
+        ),
+        (
+            "A line behind spaces",
+            vec![blank_text(), line()],
+            "M 1 0 L 1 9 L 3 9",
+        ),
+        // The glyphs with these numbers are no spaces.
+        (
+            "The end of glyphs",
+            vec![glyphs(0x0020_0020), close()],
+            "M 1 0 L 1 9",
+        ),
+        (
+            "The end of the figure behind a position",
+            vec![line(), record(EMR_MOVETOEX, &[7, 7]), close()],
+            "M 1 0 L 1 9 L 3 9 Z",
+        ),
+        (
+            "The end of the text behind a position",
+            vec![text(1, 2), record(EMR_MOVETOEX, &[7, 7]), close()],
+            "M 1 0 L 1 9",
+        ),
+        (
+            "A line from a position behind the end of the figure",
+            vec![record(EMR_MOVETOEX, &[7, 7]), close(), line()],
+            "M 1 0 L 1 9 Z M 7 7 L 3 9",
+        ),
+        (
+            "A line from a position ahead of text",
+            vec![record(EMR_MOVETOEX, &[7, 7]), text(1, 2), line()],
+            "M 1 0 L 1 9 M 7 7 L 3 9",
+        ),
+        (
+            "A line from the last of two positions",
+            vec![
+                record(EMR_MOVETOEX, &[7, 7]),
+                record(EMR_MOVETOEX, &[8, 8]),
+                line(),
+            ],
+            "M 1 0 L 1 9 M 8 8 L 3 9",
+        ),
+        (
+            "A line from a position ahead of a transform",
+            vec![record(EMR_MOVETOEX, &[7, 7]), shift(), line()],
+            "M 1 0 L 1 9 M 7 7 L 8 9",
+        ),
+        (
+            "A line from a position ahead of text and a transform",
+            vec![record(EMR_MOVETOEX, &[7, 7]), text(1, 2), shift(), line()],
+            "M 1 0 L 1 9 M 7 7 L 8 9",
+        ),
+        (
+            "A line from a position ahead of the end and a transform",
+            vec![record(EMR_MOVETOEX, &[7, 7]), close(), shift(), line()],
+            "M 1 0 L 1 9 Z M 7 7 L 8 9",
+        ),
+        (
+            "The end of a figure behind text",
+            vec![text(1, 2), line(), close()],
+            "M 1 0 L 1 9 M 1 9 L 3 9 Z",
+        ),
+    ];
+
+    for (desc, records, expected) in cases {
+        let mut all = vec![
+            record(EMR_BEGINPATH, &[]),
+            record(EMR_MOVETOEX, &[1, 0]),
+            record(EMR_LINETO, &[1, 9]),
+        ];
+        all.extend(records);
+        all.push(record(EMR_ENDPATH, &[]));
+        all.push(record(EMR_STROKEPATH, &[0, 0, 100, 100]));
+
+        assert_eq!(path_data(all), [expected], "{desc}");
+    }
+}
+
+#[test]
+fn a_line_ignores_the_figures_that_leave_the_current_position() {
+    let line = |x, y| record(EMR_LINETO, &[x, y]);
+    let move_to = |x, y| record(EMR_MOVETOEX, &[x, y]);
+    let triangle = || points(EMR_POLYGON, &[(1, 1), (2, 1), (2, 2)]);
+    let shift = || set_world([1.0, 0.0, 0.0, 1.0, 100.0, 0.0]);
+    let polyline = |corners| points(EMR_POLYLINE, corners);
+    let polyline_16 = |corners| points_16(EMR_POLYLINE16, corners);
+    let [closing, _] = poly_draw(&[(10, 10, LINE | CLOSE)]);
+    let [closed_triangle, _] =
+        poly_draw(&[(90, 20, LINE), (90, 90, LINE | CLOSE)]);
+
+    // (description, records, path data)
+    let cases = [
+        (
+            "A polygon behind a closed figure",
+            vec![line(10, 0), closing, triangle(), line(5, 5)],
+            "M 0 0 L 10 0 L 10 10 Z M 1 1 L 2 1 L 2 2 Z M 0 0 L 5 5",
+        ),
+        (
+            "A polygon and a transform behind a position",
+            vec![move_to(7, 7), triangle(), shift(), line(3, 9)],
+            "M 1 1 L 2 1 L 2 2 Z M 7 7 L 103 9",
+        ),
+        (
+            "A polyline with a single point",
+            vec![line(10, 0), polyline(&[(5, 5)]), line(10, 10)],
+            "M 0 0 L 10 0 L 10 10",
+        ),
+        (
+            "A polyline with a single point behind text",
+            vec![
+                line(10, 0),
+                text(1, 2),
+                polyline(&[(5, 5)]),
+                record(EMR_CLOSEFIGURE, &[]),
+            ],
+            "M 0 0 L 10 0",
+        ),
+        (
+            "A polyline to the position that the next figure starts at",
+            vec![
+                move_to(60, 60),
+                polyline(&[(30, 20), (60, 60)]),
+                line(10, 60),
+                record(EMR_CLOSEFIGURE, &[]),
+            ],
+            "M 30 20 L 60 60 M 60 60 L 10 60 Z",
+        ),
+        (
+            "A polyline of 16 bits to that position",
+            vec![
+                move_to(60, 60),
+                polyline_16(&[(30, 20), (60, 60)]),
+                line(10, 60),
+            ],
+            "M 30 20 L 60 60 M 60 60 L 10 60",
+        ),
+        (
+            "A polyline to the end of the last figure",
+            vec![line(60, 60), polyline(&[(30, 20), (60, 60)]), line(10, 60)],
+            "M 0 0 L 60 60 M 30 20 L 60 60 L 10 60",
+        ),
+        (
+            "A polyline to the position ahead of the path",
+            vec![polyline(&[(30, 20), (0, 0)]), line(10, 60)],
+            "M 30 20 L 0 0 M 0 0 L 10 60",
+        ),
+        // Closing a figure does not move the position like EMR_MOVETOEX.
+        (
+            "A polyline to the start of a closed figure",
+            vec![
+                move_to(50, 20),
+                closed_triangle,
+                polyline(&[(20, 30), (50, 20)]),
+                line(40, 80),
+            ],
+            "M 50 20 L 90 20 L 90 90 Z M 20 30 L 50 20 L 40 80",
+        ),
+        (
+            "A transform behind the end of a figure",
+            vec![
+                line(10, 0),
+                line(10, 10),
+                record(EMR_CLOSEFIGURE, &[]),
+                shift(),
+                line(3, 9),
+            ],
+            "M 0 0 L 10 0 L 10 10 Z M 10 10 L 103 9",
+        ),
+        (
+            "A transform behind text",
+            vec![line(10, 0), text(1, 2), shift(), line(3, 9)],
+            "M 0 0 L 10 0 M 10 0 L 103 9",
+        ),
+        (
+            "A curve without enough points",
+            vec![
+                line(10, 0),
+                points(EMR_POLYBEZIERTO, &[(20, 20), (30, 30)]),
+                line(3, 9),
+            ],
+            "M 0 0 L 10 0 L 3 9",
+        ),
+        (
+            "A transform behind the start of the path",
+            vec![shift(), line(3, 9)],
+            "M 0 0 L 103 9",
+        ),
+        (
+            "A figure without points",
+            vec![record(EMR_POLYDRAW, &[0, 0, 9, 9, 0]), line(3, 4)],
+            "M 0 0 L 3 4",
+        ),
+    ];
+
+    for (desc, records, expected) in cases {
+        assert_eq!(path_data(stroked_path(&records)), [expected], "{desc}");
+    }
+}
+
+#[test]
+fn a_position_without_lines_adds_nothing_to_a_path() {
+    for start in
+        [record(EMR_MOVETOEX, &[5, 5]), points(EMR_POLYLINE, &[(5, 5)])]
+    {
+        let svg = draw(stroked_path(&[start, text(1, 2)]));
+
+        assert!(!svg.contains("<path"), "{svg}");
+        assert_eq!(texts(&svg), [("1", "2", "Hi")], "{svg}");
+    }
+}
+
+#[test]
+fn a_pattern_does_not_turn_with_the_text_of_a_path() {
+    let draw_path = |record_type| {
+        draw(vec![
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 2, 0x0000_00FF, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+            set_world(ROTATION),
+            record(EMR_BEGINPATH, &[]),
+            text(1, 2),
+            points(EMR_POLYGON, &[(0, 0), (50, 0), (0, 50)]),
+            record(EMR_ENDPATH, &[]),
+            record(record_type, &[0, 0, 100, 100]),
+        ])
+    };
+
+    for (record_type, strings) in
+        [(EMR_FILLPATH, 1), (EMR_STROKEANDFILLPATH, 2)]
+    {
+        let svg = draw_path(record_type);
+        let (definitions, drawing) = svg.split_once("</defs>").unwrap();
+        let filled: Vec<_> = drawing
+            .split('<')
+            .filter(|tag| tag.contains(r#" fill="url("#))
+            .map(|tag| tag.split(' ').next().unwrap_or_default())
+            .collect();
+
+        assert_eq!(filled, ["rect", "path"], "{svg}");
+        assert!(definitions.contains("<clipPath"), "{svg}");
+        assert_eq!(texts(&svg).len(), strings, "{svg}");
+        assert_eq!(texts(definitions).len(), 1, "{svg}");
+        assert_eq!(texts(drawing).len(), strings - 1, "{svg}");
+    }
+}
+
+#[test]
+fn a_pattern_covers_only_the_outlines_of_the_text_of_a_path() {
+    let svg = draw(vec![
+        record(EMR_CREATEBRUSHINDIRECT, &[1, 2, 0x0000_00FF, 0]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_BEGINPATH, &[]),
+        text(1, 2),
+        record(EMR_ENDPATH, &[]),
+        record(EMR_FILLPATH, &[0, 0, 100, 100]),
+    ]);
+    let (_, drawing) = svg.split_once("</defs>").unwrap();
+
+    assert_eq!(clip_path(&svg, drawing), simple("text 1 2"), "{svg}");
+    assert_eq!(area(drawing), ["-100", "-100", "300", "300"], "{svg}");
+}
+
+#[test]
+fn a_pattern_fills_a_path_without_text_in_place() {
+    for record_type in [EMR_FILLPATH, EMR_STROKEANDFILLPATH] {
+        let svg = draw(vec![
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 2, 0x0000_00FF, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_BEGINPATH, &[]),
+            points(EMR_POLYGON, &[(0, 0), (50, 0), (0, 50)]),
+            record(EMR_ENDPATH, &[]),
+            record(record_type, &[0, 0, 100, 100]),
+        ]);
+        let (definitions, drawing) = svg.split_once("</defs>").unwrap();
+
+        assert!(!definitions.contains("<clipPath"), "{svg}");
+        assert!(!drawing.contains("<rect"), "{svg}");
+        assert_eq!(drawing.matches("<path").count(), 1, "{svg}");
+    }
+}
+
+#[test]
+fn only_text_outside_of_a_path_has_the_color_for_text() {
+    let svg = draw(vec![
+        record(EMR_SETTEXTCOLOR, &[0x0000_00FF]),
+        text(1, 2),
+        record(EMR_BEGINPATH, &[]),
+        text(3, 4),
+        record(EMR_ENDPATH, &[]),
+        record(EMR_FILLPATH, &[0, 0, 100, 100]),
+    ]);
+    let is_red: Vec<_> = svg
+        .split("<text")
+        .skip(1)
+        .map(|text| {
+            let tag = text.split('>').next().unwrap_or_default();
+
+            attributes(tag, "fill") == ["#FF0000"]
+        })
+        .collect();
+
+    assert_eq!(is_red, [true, false], "{svg}");
+}
+
+#[test]
 fn a_path_whose_end_is_skipped_starts_over() {
     let get_dc = || emf_plus_comment(0x4004, 0, &[]);
     let path = |x| {
@@ -1062,7 +1504,7 @@ fn a_path_continues_only_from_the_current_position() {
 
         assert_eq!(
             path_data(records),
-            ["M 1 2 M 10 10 L 20 20 M 1 2 L 30 0 L 40 0"],
+            ["M 10 10 L 20 20 M 1 2 L 30 0 L 40 0"],
             "{desc}",
         );
     }
@@ -1285,10 +1727,10 @@ fn open_figures_are_closed_when_a_path_is_stroked_and_filled() {
         records
     };
 
-    // A figure without a line has nothing to close.
-    let closed = "M 0 0 L 10 0 L 10 10 Z M 20 0 L 30 0 L 30 10 Z M 40 40";
+    // A position alone is no figure.
+    let closed = "M 0 0 L 10 0 L 10 10 Z M 20 0 L 30 0 L 30 10 Z";
     assert_eq!(path_data(path(EMR_STROKEANDFILLPATH)), [closed]);
-    let open = "M 0 0 L 10 0 L 10 10 Z M 20 0 L 30 0 L 30 10 M 40 40";
+    let open = "M 0 0 L 10 0 L 10 10 Z M 20 0 L 30 0 L 30 10";
     assert_eq!(path_data(path(EMR_STROKEPATH)), [open]);
 
     let curve = points(EMR_POLYBEZIER, &[(1, 1), (3, 4), (5, 6), (7, 8)]);
@@ -2477,12 +2919,17 @@ fn clip_path(svg: &str, markup: &str) -> Option<Box<ClipPath>> {
     let (attributes_of_path, content) = definition.split_once('>')?;
     let shapes = content
         .split_inclusive('>')
-        .filter(|tag| !tag.starts_with("</"))
+        .filter(|tag| tag.starts_with('<') && !tag.starts_with("</"))
         .map(|tag| {
             let values = ["x", "y", "width", "height", "d", "clip-rule"]
                 .into_iter()
                 .chain(["transform"])
-                .flat_map(|name| attributes(tag, name))
+                .flat_map(|name| attributes(tag, name));
+            let values = tag
+                .starts_with("<text ")
+                .then_some("text")
+                .into_iter()
+                .chain(values)
                 .collect::<Vec<_>>();
 
             (values.join(" "), clip_path(svg, tag))
@@ -2873,13 +3320,61 @@ fn clipping_records_limit_what_is_drawn() {
         ),
         ("A path", clip_to_triangle(RGN_COPY), simple(TRIANGLE)),
         (
+            "A path with the other fill mode",
+            [
+                vec![record(EMR_SETPOLYFILLMODE, &[2])],
+                clip_to_triangle(RGN_COPY),
+            ]
+            .concat(),
+            simple(&TRIANGLE.replace("evenodd", "nonzero")),
+        ),
+        (
             "A path of a polygon and text",
             {
                 let mut records = clip_to_triangle(RGN_COPY);
                 records.insert(1, text(1, 2));
                 records
             },
-            simple(TRIANGLE),
+            nested(None, vec![shape(TRIANGLE), shape("text 1 2")]),
+        ),
+        (
+            "A path of text in addition to a rectangle",
+            vec![
+                intersect([10, 20, 40, 60]),
+                record(EMR_BEGINPATH, &[]),
+                text(1, 2),
+                record(EMR_ENDPATH, &[]),
+                record(EMR_SELECTCLIPPATH, &[RGN_OR]),
+            ],
+            nested(None, vec![
+                (ALL.to_owned(), simple("10 20 30 40")),
+                shape("text 1 2"),
+            ]),
+        ),
+        // RGN_XOR is approximated by the union.
+        (
+            "Either a rectangle or a path of a polygon and text",
+            {
+                let mut records = clip_to_triangle(RGN_XOR);
+                records.insert(1, text(1, 2));
+                records.insert(0, intersect([10, 20, 40, 60]));
+                records
+            },
+            nested(None, vec![
+                (ALL.to_owned(), simple("10 20 30 40")),
+                shape(TRIANGLE),
+                shape("text 1 2"),
+            ]),
+        ),
+        // A clip path cannot leave out the characters.
+        (
+            "Everything but a path of a polygon and text",
+            {
+                let mut records = clip_to_triangle(RGN_DIFF);
+                records.insert(1, text(1, 2));
+                records
+            },
+            simple(&format!("{ALL_OUTLINE} M 0 0 L 50 0 L 0 50 Z evenodd")),
         ),
         (
             "A path replaces a rectangle",
@@ -3052,11 +3547,13 @@ fn a_clip_is_only_replaced_by_a_path() {
     let select = |mode: i32| record(EMR_SELECTCLIPPATH, &[mode]);
     let stroke = || record(EMR_STROKEPATH, &[0, 0, 100, 100]);
 
-    // (description, records behind the one that clips, whether the clip is
-    // still in place)
+    let rectangle = || simple("10 20 30 40");
+    let characters = || simple("text 1 2");
+
+    // (description, records behind the one that clips, the clip that is left)
     let cases = [
-        ("No path", vec![select(RGN_COPY)], true),
-        ("An empty path", vec![begin(), end(), select(RGN_COPY)], true),
+        ("No path", vec![select(RGN_COPY)], rectangle()),
+        ("An empty path", vec![begin(), end(), select(RGN_COPY)], rectangle()),
         // A position alone adds no points to the path of GDI.
         (
             "A path without lines and curves",
@@ -3066,7 +3563,27 @@ fn a_clip_is_only_replaced_by_a_path() {
                 end(),
                 select(RGN_COPY),
             ],
-            true,
+            rectangle(),
+        ),
+        (
+            "A path of a line with a single point",
+            vec![
+                begin(),
+                points(EMR_POLYLINE, &[(5, 5)]),
+                end(),
+                select(RGN_COPY),
+            ],
+            rectangle(),
+        ),
+        (
+            "A path of a typed point that is a position",
+            vec![
+                begin(),
+                record(EMR_POLYDRAW, &[0, 0, 9, 9, 1, 5, 5, 6]),
+                end(),
+                select(RGN_COPY),
+            ],
+            rectangle(),
         ),
         (
             "A path of text behind a position",
@@ -3077,7 +3594,7 @@ fn a_clip_is_only_replaced_by_a_path() {
                 end(),
                 select(RGN_COPY),
             ],
-            false,
+            characters(),
         ),
         (
             "A path that has been used",
@@ -3088,19 +3605,26 @@ fn a_clip_is_only_replaced_by_a_path() {
                 stroke(),
                 select(RGN_COPY),
             ],
-            true,
+            rectangle(),
         ),
-        // The path of GDI holds the outlines of the characters, which are not
-        // known. The clip would hide what shows within them.
         (
             "A path of text",
             vec![begin(), text(1, 2), end(), select(RGN_COPY)],
-            false,
+            characters(),
+        ),
+        // Spaces have no outline.
+        (
+            "A path of spaces",
+            vec![begin(), blank_text(), end(), select(RGN_COPY)],
+            rectangle(),
         ),
         (
             "A path of text within the clip",
             vec![begin(), text(1, 2), end(), select(RGN_AND)],
-            true,
+            Some(Box::new(ClipPath {
+                within: rectangle(),
+                shapes: vec![shape("text 1 2")],
+            })),
         ),
         (
             "A path of text without characters",
@@ -3110,18 +3634,22 @@ fn a_clip_is_only_replaced_by_a_path() {
                 end(),
                 select(RGN_COPY),
             ],
-            true,
+            rectangle(),
         ),
-        ("Text without a path", vec![text(1, 2), select(RGN_COPY)], true),
+        (
+            "Text without a path",
+            vec![text(1, 2), select(RGN_COPY)],
+            rectangle(),
+        ),
         (
             "Text ahead of the path",
             vec![text(1, 2), begin(), end(), select(RGN_COPY)],
-            true,
+            rectangle(),
         ),
         (
             "A path of text that has been used",
             vec![begin(), text(1, 2), end(), stroke(), select(RGN_COPY)],
-            true,
+            rectangle(),
         ),
         (
             "A path of text that is aborted",
@@ -3131,12 +3659,12 @@ fn a_clip_is_only_replaced_by_a_path() {
                 record(EMR_ABORTPATH, &[]),
                 select(RGN_COPY),
             ],
-            true,
+            rectangle(),
         ),
         (
             "A path of text that is discarded",
             vec![begin(), text(1, 2), begin(), end(), select(RGN_COPY)],
-            true,
+            rectangle(),
         ),
         (
             "A path of text that is restored",
@@ -3149,25 +3677,146 @@ fn a_clip_is_only_replaced_by_a_path() {
                 record(EMR_RESTOREDC, &[-1]),
                 select(RGN_COPY),
             ],
-            false,
+            characters(),
         ),
     ];
 
-    for (desc, mut records, is_clipped) in cases {
+    for (desc, mut records, expected) in cases {
         records.insert(0, record(EMR_INTERSECTCLIPRECT, &[10, 20, 40, 60]));
         records.push(record(EMR_ELLIPSE, &[0, 0, 100, 100]));
         let svg = draw(records);
-
         // A clipped element is the last one in a group.
+        let group = svg
+            .strip_suffix("</ellipse></g></svg>")
+            .and_then(|svg| svg.split("<g clip-path").last())
+            .unwrap_or_else(|| panic!("{desc}: {svg}"));
+
         assert_eq!(
-            svg.ends_with("</ellipse></g></svg>"),
-            is_clipped,
+            clip_path(&svg, &format!(" clip-path{group}")),
+            expected,
             "{desc}: {svg}",
         );
+    }
+}
+
+#[test]
+fn a_clip_that_grows_by_unknown_outlines_is_removed() {
+    const ETO_NO_RECT: i32 = 0x0100;
+
+    let line = || record(EMR_LINETO, &[9, 9]);
+    let small = || {
+        let options = ETO_NO_RECT | ETO_GLYPH_INDEX;
+
+        record(EMR_SMALLTEXTOUT, &[1, 2, 1, options, GM_COMPATIBLE, 0, 0, 20])
+    };
+
+    // (description, records of the path, mode, whether the clip stays)
+    let cases = [
+        ("Codes of letters", vec![glyphs(0x0069_0048)], RGN_COPY, false),
+        (
+            "Codes of control characters",
+            vec![glyphs(0x0015_0014)],
+            RGN_COPY,
+            false,
+        ),
+        ("Codes of spaces", vec![glyphs(0x0020_0020)], RGN_COPY, false),
+        ("EMR_SMALLTEXTOUT", vec![small()], RGN_COPY, false),
+        ("Ahead of a line", vec![glyphs(0x0015_0014), line()], RGN_COPY, false),
+        ("Behind a line", vec![line(), glyphs(0x0015_0014)], RGN_COPY, false),
+        ("RGN_OR", vec![glyphs(0x0015_0014)], RGN_OR, false),
+        ("RGN_XOR", vec![glyphs(0x0015_0014)], RGN_XOR, false),
+        ("RGN_AND", vec![glyphs(0x0015_0014)], RGN_AND, true),
+        ("RGN_DIFF", vec![glyphs(0x0015_0014)], RGN_DIFF, true),
+    ];
+
+    for (desc, path, mode, stays) in cases {
+        let mut records = vec![
+            record(EMR_INTERSECTCLIPRECT, &[10, 20, 40, 60]),
+            record(EMR_BEGINPATH, &[]),
+        ];
+        records.extend(path);
+        records.push(record(EMR_ENDPATH, &[]));
+        records.push(record(EMR_SELECTCLIPPATH, &[mode]));
+        records.push(record(EMR_ELLIPSE, &[0, 0, 100, 100]));
+        let svg = draw(records);
+
+        assert_eq!(svg.contains("<g clip-path"), stays, "{desc}: {svg}");
+
+        if stays {
+            let group = svg.split("<g clip-path").last().unwrap();
+
+            assert_eq!(
+                clip_path(&svg, &format!(" clip-path{group}")),
+                simple("10 20 30 40"),
+                "{desc}: {svg}",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_path_that_is_not_finished_keeps_the_clip() {
+    let svg = draw(vec![
+        record(EMR_INTERSECTCLIPRECT, &[10, 20, 40, 60]),
+        record(EMR_BEGINPATH, &[]),
+        glyphs(0x0015_0014),
+        record(EMR_SELECTCLIPPATH, &[RGN_COPY]),
+        record(EMR_ABORTPATH, &[]),
+        record(EMR_ELLIPSE, &[0, 0, 100, 100]),
+    ]);
+    let (_, drawing) = svg.split_once("</defs>").unwrap();
+
+    assert_eq!(clip_path(&svg, drawing), simple("10 20 30 40"), "{svg}");
+}
+
+#[test]
+fn the_font_decides_which_characters_have_no_outline() {
+    const ANSI_CHARSET: i32 = 0;
+    const SYMBOL_CHARSET: i32 = 2;
+
+    // (character set of the font, both characters, whether one of them has
+    // an outline)
+    let cases = [
+        (ANSI_CHARSET, [0x0014, 0x0014], false),
+        (ANSI_CHARSET, [0x0020, 0x0020], false),
+        (ANSI_CHARSET, [0x0021, 0x0021], true),
+        (ANSI_CHARSET, [0x00A0, 0x00A0], false),
+        (ANSI_CHARSET, [0x3000, 0x3000], false),
+        (ANSI_CHARSET, [0x0020, 0x0069], true),
+        (ANSI_CHARSET, [0x0069, 0x0020], true),
+        (SYMBOL_CHARSET, [0x0015, 0x0015], false),
+        (SYMBOL_CHARSET, [0x0020, 0x0020], false),
+        (SYMBOL_CHARSET, [0x0021, 0x0021], true),
+        (SYMBOL_CHARSET, [0x0081, 0x0081], true),
+        (SYMBOL_CHARSET, [0x00A0, 0x00A0], true),
+        (SYMBOL_CHARSET, [0xEFFF, 0xEFFF], true),
+        (SYMBOL_CHARSET, [0xF000, 0xF000], false),
+        (SYMBOL_CHARSET, [0xF020, 0xF020], false),
+        (SYMBOL_CHARSET, [0xF021, 0xF021], true),
+        (SYMBOL_CHARSET, [0xF0A0, 0xF0A0], true),
+    ];
+
+    for (charset, [first, second], has_outline) in cases {
+        let mut font = vec![1, 10, 0, 0, 0, 400, charset << 24, 0];
+        font.push(i32::from(b'A'));
+        font.resize(81, 0);
+        let svg = draw(vec![
+            record(EMR_EXTCREATEFONTINDIRECTW, &font),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_INTERSECTCLIPRECT, &[10, 20, 40, 60]),
+            record(EMR_BEGINPATH, &[]),
+            with_param(text(1, 2), 13, second << 16 | first),
+            record(EMR_ENDPATH, &[]),
+            record(EMR_SELECTCLIPPATH, &[RGN_COPY]),
+            record(EMR_ELLIPSE, &[0, 0, 100, 100]),
+        ]);
+        let group = svg.split("<g clip-path").last().unwrap();
+        let expected = if has_outline { "text 1 2" } else { "10 20 30 40" };
+
         assert_eq!(
-            clip_path(&svg, svg.split("</defs>").last().unwrap()),
-            simple("10 20 30 40"),
-            "{desc}: {svg}",
+            clip_path(&svg, &format!(" clip-path{group}")),
+            simple(expected),
+            "{charset}, {first:#06X}, {second:#06X}: {svg}",
         );
     }
 }
@@ -4778,11 +5427,7 @@ fn some_arcs_continue_from_the_current_position() {
         let line = if start == "50 50" { "M 50 50 L 7 7" } else { "L 7 7" };
         assert_eq!(
             path_data(stroked_path(&[move_to(), arc, line_to()])),
-            [if start == "50 50" {
-                format!("M 50 50 {data} {line}")
-            } else {
-                format!("{data} {line}")
-            }],
+            [format!("{data} {line}")],
             "{desc} in a path",
         );
     }
@@ -4932,7 +5577,7 @@ fn typed_points_draw_lines_and_curves() {
                 (30, 30, LINE | CLOSE),
             ],
             "M 0 0 L 5 0 M 20 20 L 30 20 L 30 30 Z",
-            "20 20",
+            "30 30",
         ),
         (
             "A closed curve, continued from its start",
@@ -4950,7 +5595,7 @@ fn typed_points_draw_lines_and_curves() {
             "A closed figure from the current position",
             &[(10, 0, LINE), (10, 10, LINE | CLOSE)],
             "M 1 2 L 10 0 L 10 10 Z",
-            "1 2",
+            "10 10",
         ),
         ("Only a move", &[(20, 20, MOVE)], "", "20 20"),
     ];
@@ -4984,11 +5629,134 @@ fn typed_points_extend_a_path() {
     }
 }
 
+#[test]
+fn a_path_continues_behind_typed_points() {
+    let line = || record(EMR_LINETO, &[7, 7]);
+    let close = || record(EMR_CLOSEFIGURE, &[]);
+    let lines = [(5, 0, LINE), (5, 5, LINE)];
+    let and_move = [(5, 0, LINE), (5, 5, LINE), (8, 8, MOVE), (9, 9, MOVE)];
+    let closed = [(5, 0, LINE), (5, 5, LINE | CLOSE)];
+
+    // (description, points, records behind them, path data)
+    let cases = [
+        ("Lines", &lines[..], vec![line()], "L 5 0 L 5 5 L 7 7"),
+        ("The end of lines", &lines, vec![close()], "L 5 0 L 5 5 Z"),
+        // The positions add nothing to the path.
+        ("Positions", &and_move, vec![], "L 5 0 L 5 5"),
+        (
+            "The end of lines ahead of positions",
+            &and_move,
+            vec![close(), line()],
+            "L 5 0 L 5 5 Z M 9 9 L 7 7",
+        ),
+        // The figure starts ahead of the typed points.
+        (
+            "A closed figure",
+            &closed,
+            vec![line()],
+            "L 5 0 L 5 5 Z M 100 100 L 7 7",
+        ),
+        (
+            "A closed figure and a position",
+            &closed,
+            vec![record(EMR_MOVETOEX, &[8, 8]), line()],
+            "L 5 0 L 5 5 Z M 8 8 L 7 7",
+        ),
+        // The record fails at the point that makes no sense. What comes ahead
+        // of it stays in the path, but the position moves back.
+        (
+            "An unknown type",
+            &[(5, 0, LINE), (1, 1, MOVE | CLOSE), (2, 2, LINE)],
+            vec![line()],
+            "L 5 0 M 95 95 L 7 7",
+        ),
+        (
+            "An unknown type behind a closed figure",
+            &[(5, 0, LINE), (5, 5, LINE | CLOSE), (1, 1, 0)],
+            vec![line()],
+            "L 5 0 L 5 5 Z M 95 95 L 7 7",
+        ),
+        ("An unknown type alone", &[(1, 1, 9)], vec![line()], "L 7 7"),
+        (
+            "An unknown type behind a position",
+            &[(8, 8, MOVE), (1, 1, 9)],
+            vec![line()],
+            "M 95 95 L 7 7",
+        ),
+        (
+            "A type that is out of place",
+            &[(5, 0, LINE), (1, 1, CLOSE)],
+            vec![close(), line()],
+            "L 5 0 Z M 95 95 L 7 7",
+        ),
+        (
+            "A curve that is cut short",
+            &[(8, 8, MOVE), (5, 0, LINE), (1, 1, CURVE), (2, 2, CURVE)],
+            vec![line()],
+            "M 8 8 L 5 0 M 95 95 L 7 7",
+        ),
+        (
+            "A curve with a line in it",
+            &[(1, 1, CURVE), (2, 2, CURVE), (3, 3, LINE)],
+            vec![line()],
+            "L 7 7",
+        ),
+    ];
+
+    for (desc, points, behind, expected) in cases {
+        for draw_record in poly_draw(points) {
+            let mut records = vec![
+                record(EMR_MOVETOEX, &[100, 100]),
+                record(EMR_LINETO, &[95, 95]),
+                draw_record,
+            ];
+            records.extend(behind.clone());
+
+            assert_eq!(
+                path_data(stroked_path(&records)),
+                [format!("M 100 100 L 95 95 {expected}")],
+                "{desc}",
+            );
+        }
+    }
+}
+
+/// The path returns to the start of a figure that typed points close, but the
+/// current position of the device context does not.
+#[test]
+fn the_position_behind_a_path_is_the_last_of_the_typed_points() {
+    // (points, path data of the second path). The position does not change if
+    // the record fails.
+    let cases: [(&[TypedPoint], &str); 2] = [
+        (&[(5, 0, LINE), (5, 5, LINE | CLOSE)], "M 5 5 L 8 8"),
+        (&[(5, 0, LINE), (5, 5, LINE | CLOSE), (1, 1, CLOSE)], "M 95 95 L 8 8"),
+    ];
+
+    for (points, expected) in cases {
+        for draw_record in poly_draw(points) {
+            let mut records = stroked_path(&[
+                record(EMR_MOVETOEX, &[100, 100]),
+                record(EMR_LINETO, &[95, 95]),
+                draw_record,
+            ]);
+            records.extend(stroked_path(&[record(EMR_LINETO, &[8, 8])]));
+            records.push(record(EMR_LINETO, &[7, 7]));
+
+            assert_eq!(path_data(records), [
+                "M 100 100 L 95 95 L 5 0 L 5 5 Z",
+                expected,
+                "M 8 8 L 7 7",
+            ],);
+        }
+    }
+}
+
 /// GDI draws nothing in this case, and the file is still valid.
 #[test]
 fn typed_points_that_make_no_sense_are_skipped() {
-    let cases: [&[TypedPoint]; 5] = [
+    let cases: [&[TypedPoint]; 6] = [
         &[],
+        &[(5, 0, LINE), (1, 1, MOVE | CLOSE)],
         &[(5, 0, LINE), (1, 1, CURVE), (2, 2, CURVE)],
         &[(1, 1, CURVE), (2, 2, CURVE), (3, 3, LINE)],
         &[(1, 1, CURVE), (2, 2, CURVE | CLOSE), (3, 3, CURVE)],
@@ -4998,7 +5766,12 @@ fn typed_points_that_make_no_sense_are_skipped() {
     for points in cases {
         for draw_record in poly_draw(points) {
             assert_eq!(
-                path_data(vec![draw_record, record(EMR_LINETO, &[7, 7])]),
+                path_data(vec![
+                    draw_record,
+                    record(EMR_LINETO, &[7, 7]),
+                    // No path was left behind.
+                    record(EMR_STROKEPATH, &[0, 0, 100, 100]),
+                ]),
                 ["M 0 0 L 7 7"],
                 "{points:?}",
             );
