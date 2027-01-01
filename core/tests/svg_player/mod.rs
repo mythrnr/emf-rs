@@ -948,7 +948,7 @@ fn selected_pens_determine_the_stroke() {
         ("BLACK_PEN", Some(0x07), "#000000", Some(1)),
         ("NULL_PEN", Some(0x08), "none", None),
         ("DEFAULT_PALETTE", Some(0x0F), "#0000FF", Some(3)),
-        ("DC_PEN", Some(0x13), "#0000FF", Some(3)),
+        ("DC_PEN", Some(0x13), "#000000", Some(1)),
     ];
 
     for (desc, stock_object, stroke, width) in cases {

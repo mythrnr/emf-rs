@@ -289,6 +289,8 @@ pub struct Stroke {
     /// sets the line to show as a dashed line: the lengths of each dash and
     /// the gap behind it as multiples of the width, or empty for a solid line
     dash_pattern: &'static [(u32, u32)],
+    /// sets whether lines of more than a single pixel show these dashes, too
+    dashes_wide_lines: bool,
     /// sets the shape of the corners where two lines meet
     line_join: String,
     /// sets the shape of these corners for lines of a single pixel
@@ -303,8 +305,22 @@ impl Default for Stroke {
             opacity: 1_f32,
             line_cap: "round".to_owned(),
             dash_pattern: &[],
+            dashes_wide_lines: true,
             line_join: "round".to_owned(),
             thin_line_join: Self::MITERED,
+        }
+    }
+}
+
+impl From<&Pen> for Stroke {
+    fn from(v: &Pen) -> Self {
+        match v {
+            // GDI draws the wide lines of these pens solid.
+            Pen::LogPen(pen) => Self {
+                dashes_wide_lines: false,
+                ..Self::from(&LogPenEx::from(pen.clone()))
+            },
+            Pen::LogPenEx(pen) => Self::from(pen.as_ref()),
         }
     }
 }
@@ -384,21 +400,37 @@ impl Stroke {
     }
 
     /// The dashes and gaps of a line that is `width` wide and has `line_cap`
-    /// at the ends of its dashes. Like in GDI, the two caps, each of which is
-    /// half as long as the line is wide, are a part of the length of a dash.
-    fn dash_array(&self, width: u32, line_cap: &str) -> String {
-        if self.dash_pattern.is_empty() {
+    /// at the ends of its dashes, in the form of `dash_pattern`. Like in GDI,
+    /// the two caps, each of which is half as long as the line is wide, are a
+    /// part of the length of a dash.
+    fn dash_array(
+        dash_pattern: &[(u32, u32)],
+        width: u32,
+        line_cap: &str,
+    ) -> String {
+        if dash_pattern.is_empty() {
             return "none".to_owned();
         }
 
         let caps = u32::from(line_cap != Self::NO_CAP);
 
-        self.dash_pattern
+        dash_pattern
             .iter()
             .flat_map(|(dash, gap)| [dash - caps, gap + caps])
             .map(|length| length.saturating_mul(width).to_string())
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// Returns the width in pixels where lengths are multiplied by `scale`.
+    fn device_width(&self, scale: f64) -> u32 {
+        let scaled = if scale.is_finite() && scale > 0.0 {
+            (f64::from(self.width()) * scale).round()
+        } else {
+            0.0
+        };
+
+        (scaled as u32).max(1)
     }
 
     pub fn line_cap(&self) -> String {
@@ -413,23 +445,40 @@ impl Stroke {
         format!("{:.02}", self.opacity)
     }
 
-    pub fn width(&self) -> u32 {
-        self.width
+    /// Sets the attributes for the lines of a shape.
+    pub fn set_props(&self, ctx: &PlaybackDeviceContext, elem: Node) -> Node {
+        self.set_scaled_props(ctx, ctx.xform.horizontal_scale(), elem)
     }
 
-    pub fn set_props(&self, ctx: &PlaybackDeviceContext, elem: Node) -> Node {
+    /// Sets the attributes for the outlines of text. Its size grows with the
+    /// mean of both scales, and its transform applies to the lines as well.
+    pub fn set_props_of_text(
+        &self,
+        ctx: &PlaybackDeviceContext,
+        elem: Node,
+    ) -> Node {
+        self.set_scaled_props(ctx, f64::from(ctx.xform.calc_scale()), elem)
+    }
+
+    fn set_scaled_props(
+        &self,
+        ctx: &PlaybackDeviceContext,
+        scale: f64,
+        elem: Node,
+    ) -> Node {
         if self.opacity == 0_f32 {
             return elem.set("stroke", "none");
         }
 
-        let scale = f64::from(ctx.xform.calc_scale());
-        let scaled = if scale.is_finite() && scale > 0.0 {
-            (f64::from(self.width()) * scale).round()
+        let width = self.device_width(scale);
+        // GDI takes the width of a pen for the length of a horizontal line.
+        let is_wide = self.device_width(ctx.xform.horizontal_scale()) > 1;
+        let dash_pattern = if is_wide && !self.dashes_wide_lines {
+            &[]
         } else {
-            0.0
+            self.dash_pattern
         };
-        let width = (scaled as u32).max(1);
-        let (line_cap, line_join) = if width > 1 {
+        let (line_cap, line_join) = if is_wide {
             (self.line_cap(), self.line_join())
         } else {
             // GDI draws lines of a single pixel without caps and joins. A
@@ -439,10 +488,13 @@ impl Stroke {
         };
         // GDI gives lines of a single pixel no joins, so they stay with the
         // limit of an SVG, which is lower.
-        let has_miters = width > 1 && line_join == Self::MITERED;
+        let has_miters = is_wide && line_join == Self::MITERED;
         let elem = elem
             .set("stroke", self.color())
-            .set("stroke-dasharray", self.dash_array(width, &line_cap))
+            .set(
+                "stroke-dasharray",
+                Self::dash_array(dash_pattern, width, &line_cap),
+            )
             .set("stroke-linecap", line_cap)
             .set("stroke-linejoin", line_join)
             .set("stroke-opacity", self.opacity())
@@ -459,6 +511,10 @@ impl Stroke {
             "stroke-miterlimit",
             ctx.graphics_environment.drawing.miter_limit.to_string(),
         )
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
     }
 }
 

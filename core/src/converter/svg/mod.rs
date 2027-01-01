@@ -18,7 +18,7 @@ use crate::{
         ConvertError, EmfPlusDispatcher, EmfPlusPlayer, PlayError,
         playback_device_context::{
             Area, Brush, EmfObjectTable, GraphicsEnvironment, GraphicsObject,
-            PatternBrush, PlaybackDeviceContext, PlaybackStateColors,
+            PatternBrush, Pen, PlaybackDeviceContext, PlaybackStateColors,
             PlaybackStateDrawing, PlaybackStateRegions, PlaybackStateText,
             ReferenceDevice, SelectedObject, Viewport, Window, mul_div,
             point_s_to_point_l, round_half_up,
@@ -160,7 +160,8 @@ impl SVGPlayer {
     /// fills and outlines its paths one after the other, and keeps a file
     /// from multiplying a long path.
     const MAX_SAVED_PATH_BYTES: usize = 16 * 1024 * 1024;
-    /// Corners that a polygon needs to add a figure to a path.
+    /// Corners that a polygon needs to be drawn. A wide pen would leave a dot
+    /// at a single one, but GDI rejects such polygons.
     const MIN_POLYGON_CORNERS: usize = 2;
     /// Points that a polyline needs to draw a line. Leaving out shorter
     /// ones keeps a record of many tiny polylines from expanding into as
@@ -340,7 +341,7 @@ impl SVGPlayer {
 
     /// The stroke of the selected pen.
     fn current_stroke(&self) -> Stroke {
-        Stroke::from(self.selected_emf_object.pen.as_ref())
+        Stroke::from(&self.selected_emf_object.pen)
     }
 
     /// Draws the figures of a record that moves the current position to their
@@ -389,27 +390,26 @@ impl SVGPlayer {
         record_number: usize,
         polygons: &[Vec<PointL>],
     ) {
-        let outline = |min_corners: usize| {
-            polygons
-                .iter()
-                .filter(|corners| corners.len() >= min_corners)
-                .fold(Data::new(), |data, corners| {
-                    data.append(&Self::polygon_outline(corners))
-                })
-        };
+        let polygons = polygons
+            .iter()
+            .filter(|corners| corners.len() >= Self::MIN_POLYGON_CORNERS)
+            .collect::<Vec<_>>();
+        let drawing = &self.context.graphics_environment.drawing;
 
-        if self.context.graphics_environment.drawing.path_bracket {
-            self.extend_path(&outline(Self::MIN_POLYGON_CORNERS));
-            return;
+        match polygons.as_slice() {
+            [] => {}
+            [corners] if !drawing.path_bracket => {
+                self.draw_shape(record_number, Self::polygon_node(corners));
+            }
+            polygons => {
+                let outline =
+                    polygons.iter().fold(Data::new(), |data, corners| {
+                        data.append(&Self::polygon_outline(corners))
+                    });
+
+                self.draw_closed_figure(record_number, &outline);
+            }
         }
-
-        let shape = match polygons {
-            [] => return,
-            [corners] => Self::polygon_node(corners),
-            _ => Node::new("path").set("d", outline(1).to_string()),
-        };
-
-        self.draw_shape(record_number, shape);
     }
 
     /// Fills and strokes `shape` with the selected brush and pen.
@@ -455,8 +455,25 @@ impl SVGPlayer {
         }
     }
 
-    /// Splits the corners of a record into its polygons. An empty polygon
-    /// draws nothing, so it is left out.
+    /// Strokes the figures and the characters of `path` with the selected pen.
+    fn stroke_outlines(&mut self, record_number: usize, path: Path) {
+        let (figures, texts) = path.into_parts();
+
+        if figures.has_segments() {
+            self.stroke_figures(record_number, &figures);
+        }
+
+        if !texts.is_empty() {
+            let group =
+                Node::new("g").add(Node::new_raw(texts)).set("fill", "none");
+            let group =
+                self.current_stroke().set_props_of_text(&self.context, group);
+
+            self.push_element(record_number, group);
+        }
+    }
+
+    /// Splits the corners of a record into its polygons.
     fn split_polygons(
         number_of_polygons: u32,
         polygon_point_count: &[u32],
@@ -472,10 +489,6 @@ impl SVGPlayer {
                     "PolygonPointCount[{i}] is not defined"
                 )));
             };
-
-            if *count == 0 {
-                continue;
-            }
 
             let mut polygon = vec![];
 
@@ -1490,12 +1503,7 @@ impl SVGPlayer {
     fn graphics_object(&self, index: u32) -> Option<GraphicsObject> {
         match self.emf_object_table.get(index as usize) {
             GraphicsObject::Null => {
-                StockObject::from_repr(index).map(|stock_object| {
-                    GraphicsObject::from(
-                        &self.selected_emf_object,
-                        stock_object,
-                    )
-                })
+                StockObject::from_repr(index).map(GraphicsObject::from)
             }
             object => Some(object.clone()),
         }
@@ -2412,18 +2420,7 @@ impl crate::converter::Player for SVGPlayer {
             Node::new("path").set("d", outline.to_string())
         };
 
-        let stroke = self.current_stroke();
-        let fill = self.current_fill();
-        let fill_rule = polygon_fill_rule(
-            self.context.graphics_environment.drawing.polyfill_mode,
-        );
-
-        let ellipse = ellipse
-            .set("fill", fill.as_str())
-            .set("fill-rule", fill_rule.as_str());
-        let ellipse = stroke.set_props(&self.context, ellipse);
-
-        self.push_element(record_number, ellipse);
+        self.draw_shape(record_number, ellipse);
 
         Ok(self)
     }
@@ -3332,19 +3329,9 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = self.current_stroke();
-        let fill = self.current_fill();
-        let fill_rule = polygon_fill_rule(
-            self.context.graphics_environment.drawing.polyfill_mode,
-        );
+        let rect = self.rectangle_node(&record.bx);
 
-        let rect = self
-            .rectangle_node(&record.bx)
-            .set("fill", fill.as_str())
-            .set("fill-rule", fill_rule.as_str());
-        let rect = stroke.set_props(&self.context, rect);
-
-        self.push_element(record_number, rect);
+        self.draw_shape(record_number, rect);
 
         Ok(self)
     }
@@ -3437,10 +3424,7 @@ impl crate::converter::Player for SVGPlayer {
         // outlines of the other parts of the path.
         if path.has_texts() {
             self.fill_outlines(record_number, path.clone());
-
-            for node in path.into_nodes() {
-                self.stroke_shape(record_number, node);
-            }
+            self.stroke_outlines(record_number, path);
         } else {
             for node in path.into_nodes() {
                 self.draw_shape(record_number, node);
@@ -3464,9 +3448,7 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         };
 
-        for node in path.into_nodes() {
-            self.stroke_shape(record_number, node);
-        }
+        self.stroke_outlines(record_number, path);
 
         Ok(self)
     }
@@ -3641,7 +3623,7 @@ impl crate::converter::Player for SVGPlayer {
     ) -> Result<Self, PlayError> {
         self.emf_object_table.set(
             record.ih_pen as usize,
-            GraphicsObject::LogPenEx(Arc::new(record.log_pen.into())),
+            GraphicsObject::Pen(Pen::LogPen(record.log_pen)),
         );
 
         Ok(self)
@@ -3690,7 +3672,7 @@ impl crate::converter::Player for SVGPlayer {
     ) -> Result<Self, PlayError> {
         self.emf_object_table.set(
             record.ih_pen as usize,
-            GraphicsObject::LogPenEx(Arc::new(record.elp)),
+            GraphicsObject::Pen(Pen::LogPenEx(Arc::new(record.elp))),
         );
 
         Ok(self)
@@ -3784,7 +3766,7 @@ impl crate::converter::Player for SVGPlayer {
             Some(GraphicsObject::LogPalette(v)) => {
                 self.selected_emf_object.palette = v.into();
             }
-            Some(GraphicsObject::LogPenEx(v)) => {
+            Some(GraphicsObject::Pen(v)) => {
                 self.selected_emf_object.pen = v;
             }
             // GDI leaves the selected objects as they are then.

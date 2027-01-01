@@ -2308,6 +2308,31 @@ fn stock_fonts_are_drawn_with_their_pitch() {
 }
 
 #[test]
+fn stock_brushes_determine_the_fill() {
+    // (description, index of the stock object, fill)
+    let cases = [
+        ("WHITE_BRUSH", 0x00, "#FFFFFF"),
+        ("LTGRAY_BRUSH", 0x01, "#C0C0C0"),
+        ("GRAY_BRUSH", 0x02, "#808080"),
+        ("DKGRAY_BRUSH", 0x03, "#404040"),
+        ("BLACK_BRUSH", 0x04, "#000000"),
+        ("NULL_BRUSH", 0x05, "none"),
+        ("DC_BRUSH", 0x12, "#FFFFFF"),
+    ];
+
+    for (desc, index, fill) in cases {
+        let svg = draw(vec![
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0x00FF_0000, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_SELECTOBJECT, &[i32::MIN + index]),
+            record(EMR_RECTANGLE, &[1, 2, 3, 4]),
+        ]);
+
+        assert_eq!(attributes(&svg, "fill"), [fill], "{desc}: {svg}");
+    }
+}
+
+#[test]
 fn a_dib_is_stretched_over_its_destination() {
     const SRCCOPY: i32 = 0x00CC_0020;
     // A 2 x 1 DIB with 32 bits per pixel.
@@ -2510,55 +2535,107 @@ fn pen_styles_determine_the_line() {
     const PS_DASHDOTDOT: i32 = 4;
     const PS_INSIDEFRAME: i32 = 6;
 
-    // (description, style, width, stroke-linecap, stroke-dasharray)
+    const PS_GEOMETRIC: i32 = 0x0001_0000;
+
+    // (description, style, width, stroke-linecap, stroke-dasharray of
+    // EMR_CREATEPEN, stroke-dasharray of EMR_EXTCREATEPEN)
     let cases = [
-        ("Solid", PS_SOLID, 3, "round", "none"),
-        ("Inside of the frame", PS_INSIDEFRAME, 3, "round", "none"),
-        ("Dash", PS_DASH, 3, "round", "27 33"),
-        ("Dash of the thinnest pen", PS_DASH, 0, "butt", "10 10"),
-        ("Wide dash", PS_DASH, 4000, "round", "36000 44000"),
-        ("Wide dot", PS_DOT, 4000, "round", "0 44000"),
-        ("Wide dash dot", PS_DASHDOT, 4000, "round", "36000 12000 0 12000"),
+        ("Solid", PS_SOLID, 3, "round", "none", "none"),
+        ("Inside of the frame", PS_INSIDEFRAME, 3, "round", "none", "none"),
+        ("Dash of the thinnest pen", PS_DASH, 0, "butt", "10 10", "10 10"),
+        ("Dash", PS_DASH, 1, "butt", "10 10", "10 10"),
+        ("Dot", PS_DOT, 1, "butt", "1 10", "1 10"),
+        ("Dash dot", PS_DASHDOT, 1, "butt", "10 2 1 2", "10 2 1 2"),
+        (
+            "Dash dot dot",
+            PS_DASHDOTDOT,
+            1,
+            "butt",
+            "10 2 1 2 1 2",
+            "10 2 1 2 1 2",
+        ),
+        ("Dash of two pixels", PS_DASH, 2, "round", "none", "18 22"),
+        ("Dash of three pixels", PS_DASH, 3, "round", "none", "27 33"),
+        ("Wide dash", PS_DASH, 4000, "round", "none", "36000 44000"),
+        ("Wide dot", PS_DOT, 4000, "round", "none", "0 44000"),
+        (
+            "Wide dash dot",
+            PS_DASHDOT,
+            4000,
+            "round",
+            "none",
+            "36000 12000 0 12000",
+        ),
         (
             "Wide dash dot dot",
             PS_DASHDOTDOT,
             20_000,
             "round",
+            "none",
             "180000 60000 0 60000 0 60000",
         ),
     ];
 
-    for (desc, style, width, line_cap, dash_array) in cases {
-        let svg = draw(vec![
-            record(EMR_CREATEPEN, &[1, style, width, 0, 0]),
-            record(EMR_SELECTOBJECT, &[1]),
-            record(EMR_LINETO, &[3, 4]),
-        ]);
+    for (desc, style, width, line_cap, created, extended) in cases {
+        let pens = [
+            (record(EMR_CREATEPEN, &[1, style, width, 0, 0]), created),
+            (
+                record(EMR_EXTCREATEPEN, &[
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    PS_GEOMETRIC | style,
+                    width,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]),
+                extended,
+            ),
+        ];
 
-        assert_eq!(attributes(&svg, "stroke-linecap"), [line_cap], "{desc}");
-        assert_eq!(
-            attributes(&svg, "stroke-dasharray"),
-            [dash_array],
-            "{desc}"
-        );
+        for (pen, dash_array) in pens {
+            let svg = draw(vec![
+                pen,
+                record(EMR_SELECTOBJECT, &[1]),
+                record(EMR_LINETO, &[3, 4]),
+            ]);
+
+            for (name, expected) in
+                [("stroke-linecap", line_cap), ("stroke-dasharray", dash_array)]
+            {
+                assert_eq!(attributes(&svg, name), [expected], "{desc}: {svg}");
+            }
+        }
     }
 }
 
 #[test]
 fn a_created_pen_of_another_style_is_solid() {
-    let draw_in_style = |style: i32| {
+    let draw_in_style = |style: i32, width: i32| {
         draw(vec![
-            record(EMR_CREATEPEN, &[1, style, 3, 0, 0x00FF_0000]),
+            record(EMR_CREATEPEN, &[1, style, width, 0, 0x00FF_0000]),
             record(EMR_SELECTOBJECT, &[1]),
             record(EMR_LINETO, &[3, 4]),
         ])
     };
-    let expected = draw_in_style(0);
 
-    // PS_USERSTYLE, PS_ALTERNATE, no style at all, PS_ENDCAP_SQUARE,
-    // PS_GEOMETRIC with PS_DASH, and a negative number
-    for style in [7, 8, 9, 0x0100, 0x0001_0001, -1] {
-        assert_eq!(draw_in_style(style), expected, "{style:#X}");
+    // Only thin lines show dashes, and only wide ones show caps.
+    for width in [1, 3] {
+        let expected = draw_in_style(0, width);
+
+        // PS_USERSTYLE, PS_ALTERNATE, no style at all, PS_ENDCAP_SQUARE,
+        // PS_GEOMETRIC with PS_DASH, and a negative number
+        for style in [7, 8, 9, 0x0100, 0x0001_0001, -1] {
+            assert_eq!(
+                draw_in_style(style, width),
+                expected,
+                "{style:#X}, {width}",
+            );
+        }
     }
 }
 
@@ -2676,21 +2753,223 @@ fn lines_of_a_single_pixel_have_no_caps_and_no_round_joins() {
 
 #[test]
 fn dashes_are_scaled_with_the_width_of_the_pen() {
-    // (extent of the viewport, stroke-width, stroke-dasharray)
-    let cases = [(200, "6", "54 66"), (100, "3", "27 33"), (10, "1", "10 10")];
+    const PS_DASH: i32 = 1;
+    const PS_GEOMETRIC: i32 = 0x0001_0000;
 
-    for (extent, width, dash_array) in cases {
+    // (extent of the viewport, stroke-width, stroke-dasharray of
+    // EMR_CREATEPEN, stroke-dasharray of EMR_EXTCREATEPEN)
+    let cases = [
+        ([200, 200], "6", "none", "54 66"),
+        ([100, 100], "3", "none", "27 33"),
+        ([10, 10], "1", "10 10", "10 10"),
+        // Only the horizontal scale matters.
+        ([30, 300], "1", "10 10", "10 10"),
+        ([300, 30], "9", "none", "81 99"),
+    ];
+
+    for (extent, width, created, extended) in cases {
+        let pens = [
+            (record(EMR_CREATEPEN, &[1, PS_DASH, 3, 0, 0]), created),
+            (
+                record(EMR_EXTCREATEPEN, &[
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    PS_GEOMETRIC | PS_DASH,
+                    3,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]),
+                extended,
+            ),
+        ];
+
+        for (pen, dash_array) in pens {
+            let svg = draw(vec![
+                record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+                record(EMR_SETVIEWPORTEXTEX, &extent),
+                pen,
+                record(EMR_SELECTOBJECT, &[1]),
+                record(EMR_LINETO, &[3, 4]),
+            ]);
+
+            for (name, expected) in
+                [("stroke-width", width), ("stroke-dasharray", dash_array)]
+            {
+                assert_eq!(attributes(&svg, name), [expected], "{svg}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pens_are_as_wide_as_a_horizontal_line_is_long() {
+    // (description, world transform, stroke-width)
+    let cases = [
+        ("Not transformed", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "3"),
+        ("Wider", [4.0, 0.0, 0.0, 1.0, 0.0, 0.0], "12"),
+        ("Taller", [1.0, 0.0, 0.0, 4.0, 0.0, 0.0], "3"),
+        ("Wider and turned", [0.0, 4.0, -1.0, 0.0, 50.0, 0.0], "12"),
+        ("Taller and turned", [0.0, 1.0, -4.0, 0.0, 50.0, 0.0], "3"),
+        ("Turned by less", [3.0, 4.0, 0.0, 1.0, 0.0, 0.0], "15"),
+        ("Sheared", [1.0, 0.0, 5.0, 1.0, 0.0, 0.0], "3"),
+        ("Mirrored", [-2.0, 0.0, 0.0, 1.0, 50.0, 0.0], "6"),
+        ("Without a width", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0], "1"),
+    ];
+
+    for (desc, world, width) in cases {
         let svg = draw(vec![
-            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
-            record(EMR_SETVIEWPORTEXTEX, &[extent, extent]),
-            record(EMR_CREATEPEN, &[1, 1, 3, 0, 0]),
+            set_world(world),
+            record(EMR_CREATEPEN, &[1, 0, 3, 0, 0]),
             record(EMR_SELECTOBJECT, &[1]),
             record(EMR_LINETO, &[3, 4]),
         ]);
 
-        assert_eq!(attributes(&svg, "stroke-width"), [width], "{svg}");
-        assert_eq!(attributes(&svg, "stroke-dasharray"), [dash_array], "{svg}");
+        assert_eq!(attributes(&svg, "stroke-width"), [width], "{desc}: {svg}");
     }
+}
+
+/// The size of text grows with the mean of both scales, and its transform
+/// applies to the outlines as well. Whether they show dashes, caps and joins
+/// depends on the width that other lines have.
+#[test]
+fn the_outlines_of_text_grow_along_with_it() {
+    const PS_DASH: i32 = 1;
+
+    // (description, world transform, width of the pen, stroke-width of a line
+    // and of the text, stroke-dasharray of both)
+    let cases = [
+        ("Wider", [4.0, 0.0, 0.0, 1.0, 0.0, 0.0], 3, ["12", "6"], [
+            "none", "none",
+        ]),
+        (
+            "Wider and mirrored",
+            [-4.0, 0.0, 0.0, 1.0, 50.0, 0.0],
+            3,
+            ["12", "6"],
+            ["none", "none"],
+        ),
+        (
+            "Taller and mirrored",
+            [-1.0, 0.0, 0.0, 4.0, 50.0, 0.0],
+            3,
+            ["3", "6"],
+            ["none", "none"],
+        ),
+        (
+            "Wider and turned",
+            [0.0, 4.0, -1.0, 0.0, 50.0, 0.0],
+            3,
+            ["12", "6"],
+            ["none", "none"],
+        ),
+        (
+            "Larger and turned",
+            [0.0, 2.0, -2.0, 0.0, 50.0, 0.0],
+            3,
+            ["6", "6"],
+            ["none", "none"],
+        ),
+        (
+            "Taller with a thin pen",
+            [-1.0, 0.0, 0.0, 4.0, 50.0, 0.0],
+            1,
+            ["1", "2"],
+            ["10 10", "20 20"],
+        ),
+        (
+            "Wider and flat with a thin pen",
+            [4.0, 0.0, 0.0, 0.05, 0.0, 0.0],
+            1,
+            ["4", "1"],
+            ["none", "none"],
+        ),
+    ];
+
+    for (desc, world, width, widths, dash_arrays) in cases {
+        for draw_path in [EMR_STROKEPATH, EMR_STROKEANDFILLPATH] {
+            let svg = draw(vec![
+                set_world(world),
+                record(EMR_CREATEPEN, &[1, PS_DASH, width, 0, 0]),
+                record(EMR_SELECTOBJECT, &[1]),
+                record(EMR_BEGINPATH, &[]),
+                record(EMR_MOVETOEX, &[1, 2]),
+                record(EMR_LINETO, &[3, 4]),
+                text_in_mode(GM_ADVANCED, 5, 6),
+                record(EMR_ENDPATH, &[]),
+                record(draw_path, &[0, 0, 100, 100]),
+            ]);
+
+            for (name, expected) in
+                [("stroke-width", widths), ("stroke-dasharray", dash_arrays)]
+            {
+                assert_eq!(attributes(&svg, name), expected, "{desc}: {svg}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_corners_of_text_have_a_limit_along_with_other_lines() {
+    const PS_JOIN_MITER: i32 = 0x2000;
+    const PS_GEOMETRIC: i32 = 0x0001_0000;
+    const STYLE: i32 = PS_GEOMETRIC | PS_JOIN_MITER;
+
+    // (description, world transform, stroke-width and stroke-miterlimit of a
+    // line and of the text)
+    let cases = [
+        (
+            "Only the line is wide",
+            [4.0, 0.0, 0.0, 0.05, 0.0, 0.0],
+            ["4", "1"],
+            vec!["10", "10"],
+        ),
+        (
+            "Only the outlines of the text are wide",
+            [-1.0, 0.0, 0.0, 4.0, 50.0, 0.0],
+            ["1", "2"],
+            vec![],
+        ),
+    ];
+
+    for (desc, world, widths, limits) in cases {
+        let mut records = vec![
+            set_world(world),
+            record(EMR_EXTCREATEPEN, &[1, 0, 0, 0, 0, STYLE, 1, 0, 0, 0, 0]),
+            record(EMR_SELECTOBJECT, &[1]),
+        ];
+        records.extend(stroked_path(&[
+            record(EMR_MOVETOEX, &[1, 2]),
+            record(EMR_LINETO, &[3, 4]),
+            text_in_mode(GM_ADVANCED, 5, 6),
+        ]));
+        let svg = draw(records);
+
+        assert_eq!(attributes(&svg, "stroke-width"), widths, "{desc}: {svg}");
+        assert_eq!(
+            attributes(&svg, "stroke-miterlimit"),
+            limits,
+            "{desc}: {svg}",
+        );
+    }
+}
+
+#[test]
+fn a_created_pen_can_draw_nothing() {
+    const PS_NULL: i32 = 5;
+
+    let svg = draw(vec![
+        record(EMR_CREATEPEN, &[1, PS_NULL, 3, 0, 0x00FF_0000]),
+        record(EMR_SELECTOBJECT, &[1]),
+        record(EMR_LINETO, &[3, 4]),
+    ]);
+
+    assert_eq!(attributes(&svg, "stroke"), ["none"], "{svg}");
+    assert!(attributes(&svg, "stroke-width").is_empty(), "{svg}");
 }
 
 #[test]

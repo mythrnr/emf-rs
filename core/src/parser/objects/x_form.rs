@@ -54,6 +54,12 @@ impl XForm {
         (self.m11 * self.m22 - self.m12 * self.m21).abs().sqrt()
     }
 
+    /// Returns the factor by which the transform changes the length of
+    /// horizontal lines.
+    pub(crate) fn horizontal_scale(&self) -> f64 {
+        f64::from(self.m11).hypot(f64::from(self.m12))
+    }
+
     /// Whether horizontal and vertical lines stay horizontal or vertical,
     /// so that the image of a rectangle is a rectangle as well.
     pub(crate) fn is_axis_aligned(&self) -> bool {
