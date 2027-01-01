@@ -4507,7 +4507,7 @@ impl EmfPlusPlayer for SVGPlayer {
         object_id: u8,
         object: EmfPlusObjectData,
     ) -> Result<Self, PlayError> {
-        self.emf_plus.store_object(object_id, object)?;
+        self.emf_plus.store_object(object_id, object);
 
         Ok(self)
     }

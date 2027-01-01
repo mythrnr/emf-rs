@@ -1,6 +1,5 @@
 use crate::{
     converter::{
-        PlayError,
         emf_plus::bitmap::DecodedBitmap,
         svg::{document::Document, node::Node},
     },
@@ -117,29 +116,32 @@ impl State {
     /// The EMF+ object table is shared by every object type, so an id
     /// reused by an object this layer cannot render must evict the
     /// image stored under it; otherwise a later DrawImage would render
-    /// the replaced bitmap. For a Dual metafile nothing is stored at
+    /// the replaced bitmap. An object that GDI+ cannot create replaces
+    /// none. For a Dual metafile nothing is stored at
     /// all: [`State::resolve_draw_image`] discards every draw there, so
     /// encoding the bitmaps would only waste time and memory.
-    pub fn store_object(
-        &mut self,
-        object_id: u8,
-        object: EmfPlusObjectData,
-    ) -> Result<(), PlayError> {
+    pub fn store_object(&mut self, object_id: u8, object: EmfPlusObjectData) {
         if self.content == Content::EmfPlusDual {
-            return Ok(());
+            return;
         }
 
-        if let Some(decoded) = DecodedBitmap::from_object(object)? {
-            self.images.insert(object_id, StoredBitmap {
-                width: decoded.width,
-                height: decoded.height,
-                image: StoredImage::Pending { href: decoded.bmp.as_data_url() },
-            });
-        } else {
-            self.images.remove(&object_id);
+        match DecodedBitmap::from_object(object) {
+            Ok(Some(decoded)) => {
+                self.images.insert(object_id, StoredBitmap {
+                    width: decoded.width,
+                    height: decoded.height,
+                    image: StoredImage::Pending {
+                        href: decoded.bmp.as_data_url(),
+                    },
+                });
+            }
+            Ok(None) => {
+                self.images.remove(&object_id);
+            }
+            Err(err) => {
+                info!(%object_id, %err, "an invalid EMF+ bitmap is ignored");
+            }
         }
-
-        Ok(())
     }
 }
 
@@ -200,7 +202,10 @@ mod tests {
         converter::emf_plus::bitmap::test_support::{
             bitmap_object, bitmap_object_with,
         },
-        parser::emf_plus::{PixelFormat, RecordType, objects::EmfPlusRectData},
+        parser::emf_plus::{
+            PixelFormat, RecordType,
+            objects::{EmfPlusImage, EmfPlusRectData},
+        },
     };
 
     fn draw_image_record(
@@ -228,9 +233,7 @@ mod tests {
     #[test]
     fn stores_the_bitmap_dimensions_and_href() {
         let mut state = State::default();
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
-            .unwrap();
+        state.store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB));
 
         let bitmap = state.images.get(&3).unwrap();
 
@@ -246,32 +249,58 @@ mod tests {
     fn skips_storing_for_dual_metafiles() {
         let mut state = State::default();
         state.set_header(true, true);
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
-            .unwrap();
+        state.store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB));
 
         assert!(state.images.is_empty());
     }
 
     #[test]
-    fn evicts_the_stale_image_when_an_object_id_is_reused() {
-        let mut state = State::default();
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
-            .unwrap();
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat24bppRGB))
-            .unwrap();
+    fn only_an_object_that_gdi_plus_creates_evicts_the_stale_image() {
+        let bitmap = |format, width, stride, len| {
+            bitmap_object_with(format, width, 1, stride, &vec![0; len])
+        };
+        let rgb = PixelFormat::PixelFormat24bppRGB;
+        let argb = PixelFormat::PixelFormat32bppARGB;
+        // Type and the fields behind it in an EmfPlusImage object
+        let image = |fields: &[u32]| {
+            let data = [&[0xDBC0_1002], fields]
+                .concat()
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let (image, _) =
+                EmfPlusImage::parse(&mut &data[..], data.len()).unwrap();
 
-        assert!(state.images.is_empty());
+            EmfPlusObjectData::Image(image)
+        };
+
+        // (description, object that is not rendered, whether the image stays)
+        let cases = [
+            ("a format without support", bitmap(rgb, 2, 8, 8), false),
+            ("the same with rows that overlap", bitmap(rgb, 5, 12, 12), false),
+            ("rows that overlap", bitmap(argb, 2, 4, 4), false),
+            ("missing pixels", bitmap(argb, 2, 8, 4), true),
+            ("no width", bitmap(argb, 0, 8, 8), true),
+            ("the first with missing pixels", bitmap(rgb, 2, 8, 4), true),
+            ("the first with no width", bitmap(rgb, 0, 8, 8), true),
+            ("an unknown type", image(&[0]), true),
+            ("a metafile", image(&[2, 3, 4, 0]), false),
+            ("a compressed bitmap", image(&[1, 0, 0, 0, 0, 1, 0]), false),
+        ];
+
+        for (desc, object, stays) in cases {
+            let mut state = State::default();
+            state.store_object(3, bitmap_object(argb));
+            state.store_object(3, object);
+
+            assert_eq!(state.images.contains_key(&3), stays, "{desc}");
+        }
     }
 
     #[test]
     fn resolves_a_draw_image_against_a_stored_object() {
         let mut state = State::default();
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
-            .unwrap();
+        state.store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB));
 
         let draw = state
             .resolve_draw_image(
@@ -318,7 +347,7 @@ mod tests {
                     8,
                     pixels,
                 );
-                state.store_object(3, object).unwrap();
+                state.store_object(3, object);
             }
 
             state
@@ -354,9 +383,7 @@ mod tests {
         let mut document = Document::default();
         let supported = draw_image_record(3, UnitType::UnitTypePixel);
         let unsupported = draw_image_record(3, UnitType::UnitTypeWorld);
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
-            .unwrap();
+        state.store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB));
 
         assert!(
             state.resolve_draw_image(&unsupported, &mut document).is_none()
@@ -385,12 +412,10 @@ mod tests {
 
         for (dual, is_of_file, is_emf_plus_only, is_drawn) in cases {
             let mut state = State::default();
-            state
-                .store_object(
-                    3,
-                    bitmap_object(PixelFormat::PixelFormat32bppARGB),
-                )
-                .unwrap();
+            state.store_object(
+                3,
+                bitmap_object(PixelFormat::PixelFormat32bppARGB),
+            );
             state.set_header(dual, is_of_file);
             let desc = format!("dual: {dual}, of the file: {is_of_file}");
 
@@ -413,9 +438,7 @@ mod tests {
         let mut state = State::default();
         let mut document = Document::default();
         let record = draw_image_record(3, UnitType::UnitTypePixel);
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
-            .unwrap();
+        state.store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB));
 
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let rect = EmfPlusRectF { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
@@ -465,9 +488,7 @@ mod tests {
     #[test]
     fn skips_draws_with_unsupported_source_units() {
         let mut state = State::default();
-        state
-            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
-            .unwrap();
+        state.store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB));
 
         assert!(
             state

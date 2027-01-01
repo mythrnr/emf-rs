@@ -187,21 +187,6 @@ impl EmfPlusDispatcher {
         }
     }
 
-    /// Whether a record failed because it lacks some of its data. A length or
-    /// a count that exceeds the data fails before the data is read.
-    fn is_data_missing(err: &ParseError) -> bool {
-        use wmf_core::parser::ParseError as Cause;
-
-        matches!(
-            err,
-            ParseError::FailedReadBuffer { .. }
-                | ParseError::FieldOutOfRange { .. }
-                | ParseError::WMFParseError {
-                    cause: Cause::FailedReadBuffer { .. },
-                }
-        )
-    }
-
     /// Whether the EMF records from here on belong to the drawing of a
     /// metafile that is EMF+ Only: an EmfPlusGetDC record announces them,
     /// and the next EMF+ record ends them.
@@ -217,9 +202,11 @@ impl EmfPlusDispatcher {
     ///
     /// Only the records between the first EmfPlusHeader and its
     /// EmfPlusEndOfFile are played. The header and the end of a metafile
-    /// nested in between are skipped. Records whose DataSize is too small for
-    /// their fields are skipped as well, except for EmfPlusHeader, which
-    /// fails. Bytes at the end that are too few for a record are ignored.
+    /// nested in between are skipped. Records that lack some of their data or
+    /// hold invalid values are skipped as well, except for EmfPlusHeader,
+    /// which fails. So does a record whose size does not tell where the next
+    /// one starts. Bytes at the end that are too few for a record are
+    /// ignored.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -279,7 +266,7 @@ impl EmfPlusDispatcher {
                         data_size,
                     );
                     let Some(record) =
-                        Self::skip_incomplete(record_type, record)?
+                        Self::skip_invalid(record_type, record)?
                     else {
                         continue;
                     };
@@ -302,7 +289,7 @@ impl EmfPlusDispatcher {
                     .and_then(|record| self.assembler.push(&record));
 
                     if let Some(Some((object_id, object))) =
-                        Self::skip_incomplete(record_type, object)?
+                        Self::skip_invalid(record_type, object)?
                     {
                         debug!(%record_number, %object_id, ?object);
                         player = player.emf_plus_object(
@@ -559,23 +546,16 @@ impl EmfPlusDispatcher {
 
     /// Returns what was parsed of a record, or `None` for a record to skip.
     ///
-    /// GDI+ ignores a record that lacks some of its data and continues with
-    /// the next one. An object that lacks some leaves the former one in its
+    /// GDI+ ignores a record that it cannot play and continues with the next
+    /// one. An object that it cannot create leaves the former one in its
     /// place. The header has to tell what kind of metafile this is.
-    fn skip_incomplete<T>(
+    fn skip_invalid<T>(
         record_type: RecordType,
         parsed: Result<T, ParseError>,
     ) -> Result<Option<T>, PlayError> {
         match parsed {
-            Err(err)
-                if record_type != RecordType::EmfPlusHeader
-                    && Self::is_data_missing(&err) =>
-            {
-                info!(
-                    ?record_type,
-                    %err,
-                    "EMF+ record without all of its data is skipped",
-                );
+            Err(err) if record_type != RecordType::EmfPlusHeader => {
+                info!(?record_type, %err, "an invalid EMF+ record is skipped");
 
                 Ok(None)
             }
@@ -865,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn records_that_lack_data_are_skipped() {
+    fn invalid_records_are_skipped() {
         const TOO_MANY: u32 = 16 * 1024 * 1024 + 1;
 
         let of_words = |record_type, words: &[u32]| {
@@ -885,6 +865,9 @@ mod tests {
             record(0x4008, flags, &data)
         };
         let version = 0xDBC0_1002;
+        // The highest contrast is 12.
+        let mut graphics = [0; 36];
+        graphics[8] = 13;
 
         // (description, record)
         let cases = [
@@ -932,13 +915,33 @@ mod tests {
             ),
             ("EmfPlusSerializableObject", effect(blur, 8, 0)),
             ("An effect without its areas", effect(red_eye, 4, 1)),
+            (
+                "An unknown unit of the page",
+                record(0x4030, 0xFF, &1.0_f32.to_le_bytes()),
+            ),
+            ("A contrast out of range", record(0x4039, 0, &graphics)),
+            (
+                "An object beyond the table",
+                record(0x4008, (5 << 8) | 64, &image_object(b"")),
+            ),
+            ("An object of no type", record(0x4008, 0, &image_object(b""))),
+            (
+                "An object of an unknown type",
+                record(0x4008, 10 << 8, &image_object(b"")),
+            ),
+            // The size of the whole object and some pixels, which come instead
+            // of its version and the type of the image.
+            (
+                "The last part of an object without the others",
+                object(5 << 8, &[40, 7, 0]),
+            ),
         ];
 
-        for (desc, short) in cases {
+        for (desc, invalid) in cases {
             let data = [
                 b"EMF+".to_vec(),
                 record(0x4001, 0, &header_data()),
-                short,
+                invalid,
                 record(0x4009, 0, &0_u32.to_le_bytes()),
             ]
             .concat();
@@ -978,9 +981,6 @@ mod tests {
     #[test]
     fn broken_records_are_rejected() {
         let header = || record(0x4001, 0, &header_data());
-        // The highest contrast is 12.
-        let mut graphics = [0; 36];
-        graphics[8] = 13;
 
         // (description, records)
         let cases = [
@@ -988,24 +988,7 @@ mod tests {
                 "A header that lacks data",
                 record(0x4001, 0, &header_data()[..12]),
             ),
-            (
-                "An unknown unit of the page",
-                [header(), record(0x4030, 0xFF, &1.0_f32.to_le_bytes())]
-                    .concat(),
-            ),
-            (
-                "A contrast out of range",
-                [header(), record(0x4039, 0, &graphics)].concat(),
-            ),
-            (
-                "An object beyond the table",
-                [header(), record(0x4008, (5 << 8) | 64, &image_object(b""))]
-                    .concat(),
-            ),
-            (
-                "An object of no type",
-                [header(), record(0x4008, 0, &image_object(b""))].concat(),
-            ),
+            ("A header with an unknown version", record(0x4001, 0, &[0; 16])),
             (
                 "A size of a record that is too small",
                 [header(), vec![0; 12]].concat(),
