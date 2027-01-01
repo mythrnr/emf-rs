@@ -4421,8 +4421,12 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SETMITERLIMIT,
     ) -> Result<Self, PlayError> {
-        self.context.graphics_environment.drawing.miter_limit =
-            record.miter_limit.into();
+        // GDI rejects a limit below one, and keeps the former one. An SVG
+        // must not have such a limit either.
+        if record.miter_limit > 0 {
+            self.context.graphics_environment.drawing.miter_limit =
+                record.miter_limit;
+        }
 
         Ok(self)
     }
