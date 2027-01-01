@@ -4528,6 +4528,7 @@ impl EmfPlusPlayer for SVGPlayer {
             return Ok(self);
         };
 
+        let mirror = draw.mirror();
         let viewport = Node::new("svg")
             .set("x", draw.destination.x)
             .set("y", draw.destination.y)
@@ -4545,10 +4546,17 @@ impl EmfPlusPlayer for SVGPlayer {
             )
             .set("preserveAspectRatio", "none")
             .add(draw.image);
+        // SVG 1.1 has no transform attribute for a nested svg element.
+        let picture = match mirror {
+            Some(transform) => {
+                Node::new("g").set("transform", transform).add(viewport)
+            }
+            None => viewport,
+        };
 
         // The clipping region of EMF records does not apply to EMF+ records.
         self.document.clip_to(None);
-        self.document.push_element(record_number, viewport);
+        self.document.push_element(record_number, picture);
 
         Ok(self)
     }
