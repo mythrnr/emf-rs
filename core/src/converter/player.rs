@@ -70,6 +70,21 @@ pub trait Player: Sized {
     /// Call after converting to write output.
     fn generate(self) -> Result<Vec<u8>, PlayError>;
 
+    /// Whether the EMF records from here on do not belong to the drawing.
+    ///
+    /// [`EMFConverter`](crate::converter::EMFConverter) asks before every
+    /// record behind the header. As long as this returns `true`, it calls
+    /// only the methods for comments, for the end of the metafile, and for the
+    /// records that create, change or delete a graphics object. All others
+    /// are skipped without being parsed.
+    ///
+    /// A metafile that is EMF+ Only needs this: of its EMF records, only
+    /// those behind an EmfPlusGetDC record belong to the drawing. A player
+    /// that hands its records to another one has to ask that one.
+    fn skips_emf_records(&self) -> bool {
+        false
+    }
+
     // .
     // .
     // Functions to handle Bitmap Record (2.3.1)
