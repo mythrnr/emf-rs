@@ -8,7 +8,7 @@ impl LogFont {
     /// stock fonts have no height either.
     const DEFAULT_SIZE: i32 = 16;
     /// Unit of the angles of a font.
-    const TENTHS_PER_DEGREE: i32 = 10;
+    const TENTHS_PER_DEGREE: f64 = 10.0;
 
     /// Applies the font to a `text` element at `point`. `placement` is the
     /// transform of the text as a whole, around the turn of the font.
@@ -45,7 +45,7 @@ impl LogFont {
         if self.escapement != 0 {
             transforms.push(format!(
                 "rotate({}, {} {})",
-                self.escapement.saturating_neg() / Self::TENTHS_PER_DEGREE,
+                -f64::from(self.escapement) / Self::TENTHS_PER_DEGREE,
                 point.x,
                 point.y
             ));
@@ -63,7 +63,8 @@ impl LogFont {
         if char_rotation != 0 {
             elem = elem.set(
                 "rotate",
-                (char_rotation / Self::TENTHS_PER_DEGREE).to_string(),
+                (f64::from(char_rotation) / Self::TENTHS_PER_DEGREE)
+                    .to_string(),
             );
         }
 

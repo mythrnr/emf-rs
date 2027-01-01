@@ -1928,6 +1928,26 @@ fn wide_pens_keep_32bit_widths() {
     assert_eq!(attributes(&svg, "stroke-width"), ["400"], "{svg}");
 }
 
+/// The parser does not return such a record, but a caller of the player can
+/// build it.
+#[test]
+fn a_record_without_a_font_is_rejected() {
+    use emf_core::{converter::Player, parser};
+
+    let err = emf_core::converter::SVGPlayer::new()
+        .ext_create_font_indirect_w(1, parser::EMR_EXTCREATEFONTINDIRECTW {
+            record_type: parser::RecordType::EMR_EXTCREATEFONTINDIRECTW,
+            size: parser::Size::from(12),
+            ih_fonts: 1,
+            elw: parser::ELW::LogFontExDv(vec![]),
+        })
+        .err()
+        .expect("the record is accepted");
+
+    // Without a header, the index of the font is invalid as well.
+    assert!(err.to_string().contains("holds no font"), "{err}");
+}
+
 #[test]
 fn a_font_turns_the_baseline_and_the_characters() {
     // (escapement, orientation, transform, rotate)
@@ -1936,6 +1956,9 @@ fn a_font_turns_the_baseline_and_the_characters() {
         (900, 900, &["rotate(-90, 1 2)"], &[]),
         (900, 0, &["rotate(-90, 1 2)"], &["90"]),
         (300, 450, &["rotate(-30, 1 2)"], &["-15"]),
+        // The angles are in tenths of degrees.
+        (905, 905, &["rotate(-90.5, 1 2)"], &[]),
+        (-5, 0, &["rotate(0.5, 1 2)"], &["-0.5"]),
     ];
 
     for (escapement, orientation, transform, rotate) in cases {

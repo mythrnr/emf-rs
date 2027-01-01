@@ -1,5 +1,13 @@
 use crate::imports::*;
 
+/// The logical font that an [`EMR_EXTCREATEFONTINDIRECTW`] record holds.
+#[derive(Clone, Debug)]
+pub enum ELW {
+    /// The parser returns a single object. Data behind it is ignored.
+    LogFontExDv(Vec<crate::parser::LogFontExDv>),
+    LogFontPanose(crate::parser::LogFontPanose),
+}
+
 /// The EMR_EXTCREATEFONTINDIRECTW record defines a logical font for graphics
 /// operations.
 ///
@@ -88,34 +96,16 @@ impl EMR_EXTCREATEFONTINDIRECTW {
 
             ELW::LogFontPanose(font)
         } else {
-            let mut entries = vec![];
+            let font =
+                read_with(buf, &mut size, crate::parser::LogFontExDv::parse)?;
 
-            loop {
-                entries.push(read_with(
-                    buf,
-                    &mut size,
-                    crate::parser::LogFontExDv::parse,
-                )?);
-
-                // log_font_ex (348 bytes) + design_vector (8 to 72 bytes)
-                if size.remaining_bytes() < 356 {
-                    break;
-                }
-            }
-
-            ELW::LogFontExDv(entries)
+            ELW::LogFontExDv(vec![font])
         };
 
         consume_remaining_bytes(buf, size.remaining_bytes())?;
 
         Ok(Self { record_type, size, ih_fonts, elw })
     }
-}
-
-#[derive(Clone, Debug)]
-pub enum ELW {
-    LogFontPanose(crate::parser::LogFontPanose),
-    LogFontExDv(Vec<crate::parser::LogFontExDv>),
 }
 
 #[cfg(test)]
@@ -156,15 +146,41 @@ mod tests {
     }
 
     #[test]
+    fn what_follows_a_log_font_ex_dv_object_is_ignored() {
+        let mut data = 5_u32.to_le_bytes().to_vec(); // ihFonts
+        data.resize(4 + 348, 0);
+        data.extend(0x0800_7664_u32.to_le_bytes()); // Signature
+        data.extend(0_u32.to_le_bytes()); // NumAxes
+        // As long as another object.
+        data.resize(data.len() + 356, 0xEE);
+
+        let mut size = crate::parser::Size::from(8 + data.len() as u32);
+        size.consume(8);
+        // The next record, which must be left alone.
+        data.extend([0x0E, 0, 0, 0]);
+
+        let mut reader = data.as_slice();
+        let elw = EMR_EXTCREATEFONTINDIRECTW::parse(
+            &mut reader,
+            crate::parser::RecordType::EMR_EXTCREATEFONTINDIRECTW,
+            size,
+        )
+        .unwrap()
+        .elw;
+
+        assert!(matches!(&elw, ELW::LogFontExDv(v) if v.len() == 1), "{elw:?}");
+        assert_eq!(reader, [0x0E, 0, 0, 0]);
+    }
+
+    #[test]
     fn a_broken_short_font_is_rejected() {
-        let mut broken_name = vec![0; 92];
-        // The first half of a surrogate pair, which is no text.
-        broken_name[28..30].copy_from_slice(&0xD800_u16.to_le_bytes());
+        let mut unknown_charset = vec![0; 92];
+        unknown_charset[23] = 3;
 
         // (description, bytes of a LogFont object whose size is 92 bytes)
         let cases = [
             ("Ends ahead of its size", vec![0; 91]),
-            ("Name that is no text", broken_name),
+            ("Unknown CharSet", unknown_charset),
         ];
 
         for (desc, elw) in cases {

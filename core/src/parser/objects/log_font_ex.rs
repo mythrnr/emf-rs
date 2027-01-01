@@ -50,3 +50,24 @@ impl LogFontEx {
         Ok((Self { log_font, full_name, style, script }, consumed_bytes))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_follows_the_end_of_a_name_is_ignored() {
+        let mut data = [0; 348];
+        for (offset, name) in [(92, b'A'), (220, b'B'), (284, b'C')] {
+            data[offset] = name;
+            data[offset + 4] = b'D';
+        }
+
+        let (font, consumed_bytes) = LogFontEx::parse(&mut &data[..]).unwrap();
+
+        assert_eq!([&font.full_name, &font.style, &font.script], [
+            "A", "B", "C"
+        ],);
+        assert_eq!(consumed_bytes, 348);
+    }
+}

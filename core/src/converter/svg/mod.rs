@@ -3400,7 +3400,11 @@ impl crate::converter::Player for SVGPlayer {
     ) -> Result<Self, PlayError> {
         let font = match record.elw {
             crate::parser::ELW::LogFontExDv(v) => {
-                let font = v.into_iter().next().expect("should be set");
+                let Some(font) = v.into_iter().next() else {
+                    return Err(PlayError::invalid_record(
+                        "EMR_EXTCREATEFONTINDIRECTW holds no font.",
+                    ));
+                };
 
                 font.log_font_ex.log_font
             }
