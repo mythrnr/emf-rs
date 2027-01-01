@@ -642,20 +642,28 @@ where
                 }
                 // escape record
                 RecordType::EMR_DRAWESCAPE => {
-                    let record = EMR_DRAWESCAPE::parse(buf, record_type, size)?;
+                    let record = EMR_DRAWESCAPE::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.draw_escape(record_number, record)?;
                 }
                 RecordType::EMR_EXTESCAPE => {
-                    let record = EMR_EXTESCAPE::parse(buf, record_type, size)?;
+                    let record = EMR_EXTESCAPE::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.ext_escape(record_number, record)?;
                 }
                 RecordType::EMR_NAMEDESCAPE => {
-                    let record =
-                        EMR_NAMEDESCAPE::parse(buf, record_type, size)?;
+                    let record = EMR_NAMEDESCAPE::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(record)? else {
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.named_escape(record_number, record)?;
@@ -1127,9 +1135,10 @@ where
         Ok(player.generate()?)
     }
 
-    /// Returns the parsed record, or `None` for one that GDI ignores: one that
-    /// creates a brush from a DIB with an unknown usage of the colors or a
-    /// header that is invalid or cut short.
+    /// Returns the parsed record, or `None` for one that GDI ignores: one
+    /// with an unknown escape for a printer driver, or one that creates a
+    /// brush from a DIB with an unknown usage of the colors or a header that
+    /// is invalid or cut short.
     fn skip_ignored<T>(
         parsed: Result<T, ParseError>,
     ) -> Result<Option<T>, ParseError> {

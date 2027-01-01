@@ -518,6 +518,33 @@ fn records_of_an_unknown_type_are_skipped() {
     }
 }
 
+#[test]
+fn escapes_for_a_printer_do_not_stop_the_conversion() {
+    const EMR_DRAWESCAPE: u32 = 0x0000_0069;
+    const EMR_EXTESCAPE: u32 = 0x0000_006A;
+    const EMR_NAMEDESCAPE: u32 = 0x0000_006E;
+    const POSTSCRIPT_PASSTHROUGH: i32 = 0x1013;
+    const UNKNOWN: i32 = 0x0001_0001;
+
+    for escape in [POSTSCRIPT_PASSTHROUGH, UNKNOWN] {
+        let data = emf_binary(100, 100, &[
+            crate::support::record(EMR_DRAWESCAPE, &[escape, 4, 0x1234]),
+            crate::support::record(EMR_EXTESCAPE, &[escape, 4, 0x1234]),
+            // The name of the driver is "A".
+            crate::support::record(EMR_NAMEDESCAPE, &[
+                escape, 4, 4, 0x41, 0x1234,
+            ]),
+            crate::support::record(EMR_RECTANGLE, &[10, 20, 150, 120]),
+            crate::support::record(crate::support::EMR_EOF, &[0, 0]),
+        ]);
+        let svg = emf_core::converter::convert_to_svg(data.as_slice())
+            .unwrap_or_else(|err| panic!("{escape:#X}: {err}"));
+        let svg = String::from_utf8(svg).expect("SVG output is not UTF-8");
+
+        assert_eq!(svg.matches("<rect ").count(), 1, "{escape:#X}: {svg}");
+    }
+}
+
 /// Fails once it has handed out all of its data.
 struct FailingReader<'a>(&'a [u8]);
 

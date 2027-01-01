@@ -513,8 +513,9 @@ fn utf16le_bytes_to_string(bytes: &[u8]) -> Result<String, ParseError> {
 
 /// Converts the UTF-16LE bytes ahead of the first NULL to a String.
 ///
-/// The names of a font end like this. GDI only looks for a font that has the
-/// name, so half of a surrogate pair is replaced instead of rejected.
+/// The names of a font and of a printer driver end like this. GDI only looks
+/// for the font or the driver that has the name, so half of a surrogate pair
+/// is replaced instead of rejected.
 fn null_terminated_utf16le_string(bytes: &[u8]) -> Result<String, ParseError> {
     let units = utf16le_units(bytes)?.take_while(|unit| *unit != 0);
 
