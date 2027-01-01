@@ -22,7 +22,7 @@ impl EmfPlusPoint {
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
-        err(level = tracing::Level::ERROR, Display),
+        err(level = tracing::Level::DEBUG, Display),
     ))]
     pub fn parse<R: crate::Read>(
         buf: &mut R,
@@ -54,7 +54,7 @@ impl EmfPlusPointF {
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
-        err(level = tracing::Level::ERROR, Display),
+        err(level = tracing::Level::DEBUG, Display),
     ))]
     pub fn parse<R: crate::Read>(
         buf: &mut R,
@@ -101,7 +101,7 @@ impl EmfPlusPointR {
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
-        err(level = tracing::Level::ERROR, Display),
+        err(level = tracing::Level::DEBUG, Display),
     ))]
     pub fn parse<R: crate::Read>(
         buf: &mut R,

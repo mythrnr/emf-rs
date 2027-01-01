@@ -40,7 +40,7 @@ impl EmfPlusObjectData {
         level = tracing::Level::TRACE,
         skip_all,
         fields(object_type = ?object_type),
-        err(level = tracing::Level::ERROR, Display),
+        err(level = tracing::Level::DEBUG, Display),
     ))]
     pub fn parse(
         object_type: crate::parser::emf_plus::ObjectType,
