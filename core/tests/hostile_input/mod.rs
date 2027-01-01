@@ -9,6 +9,9 @@ const EMR_POLYLINE: u32 = 0x0000_0004;
 const EMR_POLYLINETO16: u32 = 0x0000_0059;
 const EMR_POLYPOLYLINE: u32 = 0x0000_0007;
 const EMR_POLYPOLYLINE16: u32 = 0x0000_005A;
+const EMR_POLYGON: u32 = 0x0000_0003;
+const EMR_POLYGON16: u32 = 0x0000_0056;
+const EMR_POLYPOLYGON: u32 = 0x0000_0008;
 const EMR_POLYPOLYGON16: u32 = 0x0000_005B;
 const EMR_SETMAPMODE: u32 = 0x0000_0011;
 const EMR_MOVETOEX: u32 = 0x0000_001B;
@@ -846,7 +849,6 @@ fn invisible_sub_shapes_emit_no_element() {
             expected_shape: r#"points="2,2 3,3""#,
         },
         TestCase {
-            // Its line caps can still draw a dot.
             desc: "EMR_POLYPOLYGON16 with a one-point polygon",
             record: record(EMR_POLYPOLYGON16, &[
                 0,
@@ -862,7 +864,35 @@ fn invisible_sub_shapes_emit_no_element() {
                 point_s(3, 3),
             ]),
             expected_elements: 1,
-            expected_shape: "M 1 1 Z M 2 2 L 3 3 Z",
+            expected_shape: r#"points="2,2 3,3""#,
+        },
+        TestCase {
+            desc: "EMR_POLYPOLYGON with a one-point polygon between others",
+            record: record(EMR_POLYPOLYGON, &[
+                0, 0, 100, 100, 3, 5, 2, 1, 2, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
+            ]),
+            expected_elements: 1,
+            expected_shape: "M 1 1 L 2 2 Z M 4 4 L 5 5 Z",
+        },
+        TestCase {
+            desc: "EMR_POLYPOLYGON with nothing but one-point polygons",
+            record: record(EMR_POLYPOLYGON, &[
+                0, 0, 100, 100, 2, 2, 1, 1, 1, 1, 2, 2,
+            ]),
+            expected_elements: 0,
+            expected_shape: "",
+        },
+        TestCase {
+            desc: "EMR_POLYGON with one point",
+            record: record(EMR_POLYGON, &[0, 0, 100, 100, 1, 1, 1]),
+            expected_elements: 0,
+            expected_shape: "",
+        },
+        TestCase {
+            desc: "EMR_POLYGON16 with one point",
+            record: record(EMR_POLYGON16, &[0, 0, 100, 100, 1, point_s(1, 1)]),
+            expected_elements: 0,
+            expected_shape: "",
         },
     ];
 

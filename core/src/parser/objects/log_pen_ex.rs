@@ -1,6 +1,7 @@
 use crate::imports::*;
 
-/// The LogPen object defines the style, width, and color of a logical pen.
+/// The LogPenEx object specifies the style, width, and color of an extended
+/// logical pen.
 #[derive(Clone, Debug)]
 pub struct LogPenEx {
     /// PenStyle (4 bytes): An unsigned integer that specifies the pen style.

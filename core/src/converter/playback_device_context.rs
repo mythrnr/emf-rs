@@ -357,7 +357,7 @@ pub struct SelectedObject {
     // pub color_space_w: Option<wmf_core::parser::LogColorSpaceW>,
     pub font: Arc<crate::parser::LogFont>,
     pub palette: Option<Arc<crate::parser::LogPalette>>,
-    pub pen: Arc<crate::parser::LogPenEx>,
+    pub pen: Pen,
 }
 
 impl Default for SelectedObject {
@@ -368,7 +368,7 @@ impl Default for SelectedObject {
             // color_space_w: None,
             font: Arc::new(system_font()),
             palette: None,
-            pen: Arc::new(crate::parser::LogPenEx::black_pen()),
+            pen: Pen::LogPenEx(Arc::new(crate::parser::LogPenEx::black_pen())),
         }
     }
 }
@@ -391,6 +391,13 @@ pub struct PatternBrush {
     pub is_monochrome: bool,
 }
 
+/// A pen that can be selected into the playback device context.
+#[derive(Clone, Debug)]
+pub enum Pen {
+    LogPen(crate::parser::LogPen),
+    LogPenEx(Arc<crate::parser::LogPenEx>),
+}
+
 #[derive(Clone, Debug)]
 pub enum GraphicsObject {
     Brush(Brush),
@@ -398,7 +405,7 @@ pub enum GraphicsObject {
     // LogColorSpaceW(wmf_core::parser::LogColorSpaceW),
     LogFont(Arc<crate::parser::LogFont>),
     LogPalette(Arc<crate::parser::LogPalette>),
-    LogPenEx(Arc<crate::parser::LogPenEx>),
+    Pen(Pen),
     ReferenceSelf,
     Null,
 }
@@ -408,14 +415,20 @@ impl GraphicsObject {
         Self::Brush(Brush::LogBrushEx(brush))
     }
 
-    pub fn from(
-        selected_object: &SelectedObject,
-        v: crate::parser::StockObject,
-    ) -> Self {
+    fn log_pen_ex(pen: crate::parser::LogPenEx) -> Self {
+        Self::Pen(Pen::LogPenEx(Arc::new(pen)))
+    }
+}
+
+impl From<crate::parser::StockObject> for GraphicsObject {
+    fn from(v: crate::parser::StockObject) -> Self {
         use crate::parser::StockObject;
 
         match v {
-            StockObject::WHITE_BRUSH => {
+            // The colors of the DC_BRUSH and the DC_PEN belong to the device
+            // context. No record changes them: GDI records another brush or
+            // pen instead.
+            StockObject::WHITE_BRUSH | StockObject::DC_BRUSH => {
                 Self::log_brush(crate::parser::LogBrushEx::white_brush())
             }
             StockObject::LTGRAY_BRUSH => {
@@ -455,13 +468,13 @@ impl GraphicsObject {
                 Self::log_brush(crate::parser::LogBrushEx::Null)
             }
             StockObject::WHITE_PEN => {
-                Self::LogPenEx(Arc::new(crate::parser::LogPenEx::white_pen()))
+                Self::log_pen_ex(crate::parser::LogPenEx::white_pen())
             }
-            StockObject::BLACK_PEN => {
-                Self::LogPenEx(Arc::new(crate::parser::LogPenEx::black_pen()))
+            StockObject::BLACK_PEN | StockObject::DC_PEN => {
+                Self::log_pen_ex(crate::parser::LogPenEx::black_pen())
             }
             StockObject::NULL_PEN => {
-                Self::LogPenEx(Arc::new(crate::parser::LogPenEx::null_pen()))
+                Self::log_pen_ex(crate::parser::LogPenEx::null_pen())
             }
             StockObject::OEM_FIXED_FONT => {
                 Self::LogFont(Arc::new(crate::parser::LogFont {
@@ -565,10 +578,6 @@ impl GraphicsObject {
                     },
                     facename: "monospace".to_owned(),
                 }))
-            }
-            StockObject::DC_BRUSH => Self::Brush(selected_object.brush.clone()),
-            StockObject::DC_PEN => {
-                Self::LogPenEx(Arc::clone(&selected_object.pen))
             }
         }
     }
@@ -860,9 +869,9 @@ mod tests {
     #[test]
     fn cloning_a_variable_length_object_shares_its_data() {
         let pen = Arc::new(crate::parser::LogPenEx::black_pen());
-        let object = GraphicsObject::LogPenEx(Arc::clone(&pen));
+        let object = GraphicsObject::Pen(Pen::LogPenEx(Arc::clone(&pen)));
 
-        let GraphicsObject::LogPenEx(cloned) = object.clone() else {
+        let GraphicsObject::Pen(Pen::LogPenEx(cloned)) = object.clone() else {
             panic!("the clone must keep the variant");
         };
 
