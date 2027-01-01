@@ -270,117 +270,101 @@ where
                 continue;
             }
 
+            // Parses the record and hands it to the method of the player.
+            macro_rules! deliver {
+                ($record:ident, $method:ident) => {{
+                    let record = $record::parse(buf, record_type, size)?;
+
+                    debug!(%record_number, ?record);
+                    player = player.$method(record_number, record)?;
+                }};
+            }
+
+            // Skips a record that GDI ignores.
+            macro_rules! deliver_known {
+                ($record:ident, $method:ident) => {{
+                    let parsed = $record::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(parsed)? else {
+                        continue;
+                    };
+
+                    debug!(%record_number, ?record);
+                    player = player.$method(record_number, record)?;
+                }};
+            }
+
+            // Empties the entry of an object that GDI cannot create.
+            macro_rules! deliver_created {
+                ($record:ident, $method:ident) => {{
+                    let parsed = $record::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(parsed)? else {
+                        player = Self::delete_uncreated(
+                            player,
+                            record_number,
+                            record,
+                            size,
+                        )?;
+
+                        continue;
+                    };
+
+                    debug!(%record_number, ?record);
+                    player = player.$method(record_number, record)?;
+                }};
+            }
+
             match record_type {
                 // bitmap record
                 RecordType::EMR_ALPHABLEND => {
-                    let record = EMR_ALPHABLEND::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.alpha_blend(record_number, record)?;
+                    deliver!(EMR_ALPHABLEND, alpha_blend);
                 }
                 RecordType::EMR_BITBLT => {
-                    let record = EMR_BITBLT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.bit_blt(record_number, record)?;
+                    deliver!(EMR_BITBLT, bit_blt);
                 }
                 RecordType::EMR_MASKBLT => {
-                    let record = EMR_MASKBLT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.mask_blt(record_number, record)?;
+                    deliver!(EMR_MASKBLT, mask_blt);
                 }
                 RecordType::EMR_PLGBLT => {
-                    let record = EMR_PLGBLT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.plg_blt(record_number, record)?;
+                    deliver!(EMR_PLGBLT, plg_blt);
                 }
                 RecordType::EMR_SETDIBITSTODEVICE => {
-                    let record =
-                        EMR_SETDIBITSTODEVICE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.set_dibits_to_device(record_number, record)?;
+                    deliver!(EMR_SETDIBITSTODEVICE, set_dibits_to_device);
                 }
                 RecordType::EMR_STRETCHBLT => {
-                    let record = EMR_STRETCHBLT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.stretch_blt(record_number, record)?;
+                    deliver!(EMR_STRETCHBLT, stretch_blt);
                 }
                 RecordType::EMR_STRETCHDIBITS => {
-                    let record =
-                        EMR_STRETCHDIBITS::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.stretch_dibits(record_number, record)?;
+                    deliver!(EMR_STRETCHDIBITS, stretch_dibits);
                 }
                 RecordType::EMR_TRANSPARENTBLT => {
-                    let record =
-                        EMR_TRANSPARENTBLT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.transparent_blt(record_number, record)?;
+                    deliver!(EMR_TRANSPARENTBLT, transparent_blt);
                 }
                 // clipping record
                 RecordType::EMR_EXCLUDECLIPRECT => {
-                    let record =
-                        EMR_EXCLUDECLIPRECT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.exclude_clip_rect(record_number, record)?;
+                    deliver!(EMR_EXCLUDECLIPRECT, exclude_clip_rect);
                 }
                 RecordType::EMR_EXTSELECTCLIPRGN => {
-                    let record =
-                        EMR_EXTSELECTCLIPRGN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.ext_select_clip_rgn(record_number, record)?;
+                    deliver!(EMR_EXTSELECTCLIPRGN, ext_select_clip_rgn);
                 }
                 RecordType::EMR_INTERSECTCLIPRECT => {
-                    let record =
-                        EMR_INTERSECTCLIPRECT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.intersect_clip_rect(record_number, record)?;
+                    deliver!(EMR_INTERSECTCLIPRECT, intersect_clip_rect);
                 }
                 RecordType::EMR_OFFSETCLIPRGN => {
-                    let record =
-                        EMR_OFFSETCLIPRGN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.offset_clip_rgn(record_number, record)?;
+                    deliver!(EMR_OFFSETCLIPRGN, offset_clip_rgn);
                 }
                 RecordType::EMR_SELECTCLIPPATH => {
-                    let record =
-                        EMR_SELECTCLIPPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.select_clip_path(record_number, record)?;
+                    deliver!(EMR_SELECTCLIPPATH, select_clip_path);
                 }
                 RecordType::EMR_SETMETARGN => {
-                    let record = EMR_SETMETARGN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_meta_rgn(record_number, record)?;
+                    deliver!(EMR_SETMETARGN, set_meta_rgn);
                 }
                 // comment record
                 RecordType::EMR_COMMENT => {
-                    let record = EMR_COMMENT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.comment(record_number, record)?;
+                    deliver!(EMR_COMMENT, comment);
                 }
                 // control record
                 RecordType::EMR_EOF => {
-                    let record = EMR_EOF::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.eof(record_number, record)?;
+                    deliver!(EMR_EOF, eof);
                     break;
                 }
                 RecordType::EMR_HEADER => {
@@ -389,781 +373,331 @@ where
                 }
                 // drawing record
                 RecordType::EMR_ANGLEARC => {
-                    let record = EMR_ANGLEARC::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.angle_arc(record_number, record)?;
+                    deliver!(EMR_ANGLEARC, angle_arc);
                 }
                 RecordType::EMR_ARC => {
-                    let record = EMR_ARC::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.arc(record_number, record)?;
+                    deliver!(EMR_ARC, arc);
                 }
                 RecordType::EMR_ARCTO => {
-                    let record = EMR_ARCTO::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.arc_to(record_number, record)?;
+                    deliver!(EMR_ARCTO, arc_to);
                 }
                 RecordType::EMR_CHORD => {
-                    let record = EMR_CHORD::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.chord(record_number, record)?;
+                    deliver!(EMR_CHORD, chord);
                 }
                 RecordType::EMR_ELLIPSE => {
-                    let record = EMR_ELLIPSE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.ellipse(record_number, record)?;
+                    deliver!(EMR_ELLIPSE, ellipse);
                 }
                 RecordType::EMR_EXTFLOODFILL => {
-                    let record =
-                        EMR_EXTFLOODFILL::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.ext_flood_fill(record_number, record)?;
+                    deliver!(EMR_EXTFLOODFILL, ext_flood_fill);
                 }
                 RecordType::EMR_EXTTEXTOUTA => {
-                    let record =
-                        EMR_EXTTEXTOUTA::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.ext_text_out_a(record_number, record)?;
+                    deliver!(EMR_EXTTEXTOUTA, ext_text_out_a);
                 }
                 RecordType::EMR_EXTTEXTOUTW => {
-                    let record =
-                        EMR_EXTTEXTOUTW::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.ext_text_out_w(record_number, record)?;
+                    deliver!(EMR_EXTTEXTOUTW, ext_text_out_w);
                 }
                 RecordType::EMR_FILLPATH => {
-                    let record = EMR_FILLPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.fill_path(record_number, record)?;
+                    deliver!(EMR_FILLPATH, fill_path);
                 }
                 RecordType::EMR_FILLRGN => {
-                    let record = EMR_FILLRGN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.fill_rgn(record_number, record)?;
+                    deliver!(EMR_FILLRGN, fill_rgn);
                 }
                 RecordType::EMR_FRAMERGN => {
-                    let record = EMR_FRAMERGN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.frame_rgn(record_number, record)?;
+                    deliver!(EMR_FRAMERGN, frame_rgn);
                 }
                 RecordType::EMR_GRADIENTFILL => {
-                    let record =
-                        EMR_GRADIENTFILL::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.gradient_fill(record_number, record)?;
+                    deliver!(EMR_GRADIENTFILL, gradient_fill);
                 }
                 RecordType::EMR_LINETO => {
-                    let record = EMR_LINETO::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.line_to(record_number, record)?;
+                    deliver!(EMR_LINETO, line_to);
                 }
                 RecordType::EMR_PAINTRGN => {
-                    let record = EMR_PAINTRGN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.paint_rgn(record_number, record)?;
+                    deliver!(EMR_PAINTRGN, paint_rgn);
                 }
                 RecordType::EMR_PIE => {
-                    let record = EMR_PIE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.pie(record_number, record)?;
+                    deliver!(EMR_PIE, pie);
                 }
                 RecordType::EMR_POLYBEZIER => {
-                    let record = EMR_POLYBEZIER::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_bezier(record_number, record)?;
+                    deliver!(EMR_POLYBEZIER, poly_bezier);
                 }
                 RecordType::EMR_POLYBEZIER16 => {
-                    let record =
-                        EMR_POLYBEZIER16::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_bezier_16(record_number, record)?;
+                    deliver!(EMR_POLYBEZIER16, poly_bezier_16);
                 }
                 RecordType::EMR_POLYBEZIERTO => {
-                    let record =
-                        EMR_POLYBEZIERTO::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_bezier_to(record_number, record)?;
+                    deliver!(EMR_POLYBEZIERTO, poly_bezier_to);
                 }
                 RecordType::EMR_POLYBEZIERTO16 => {
-                    let record =
-                        EMR_POLYBEZIERTO16::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_bezier_to_16(record_number, record)?;
+                    deliver!(EMR_POLYBEZIERTO16, poly_bezier_to_16);
                 }
                 RecordType::EMR_POLYDRAW => {
-                    let record = EMR_POLYDRAW::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_draw(record_number, record)?;
+                    deliver!(EMR_POLYDRAW, poly_draw);
                 }
                 RecordType::EMR_POLYDRAW16 => {
-                    let record = EMR_POLYDRAW16::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_draw_16(record_number, record)?;
+                    deliver!(EMR_POLYDRAW16, poly_draw_16);
                 }
                 RecordType::EMR_POLYPOLYGON => {
-                    let record =
-                        EMR_POLYPOLYGON::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_polygon(record_number, record)?;
+                    deliver!(EMR_POLYPOLYGON, poly_polygon);
                 }
                 RecordType::EMR_POLYPOLYGON16 => {
-                    let record =
-                        EMR_POLYPOLYGON16::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_polygon_16(record_number, record)?;
+                    deliver!(EMR_POLYPOLYGON16, poly_polygon_16);
                 }
                 RecordType::EMR_POLYPOLYLINE => {
-                    let record =
-                        EMR_POLYPOLYLINE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_polyline(record_number, record)?;
+                    deliver!(EMR_POLYPOLYLINE, poly_polyline);
                 }
                 RecordType::EMR_POLYPOLYLINE16 => {
-                    let record =
-                        EMR_POLYPOLYLINE16::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_polyline_16(record_number, record)?;
+                    deliver!(EMR_POLYPOLYLINE16, poly_polyline_16);
                 }
                 RecordType::EMR_POLYTEXTOUTA => {
-                    let record =
-                        EMR_POLYTEXTOUTA::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_text_out_a(record_number, record)?;
+                    deliver!(EMR_POLYTEXTOUTA, poly_text_out_a);
                 }
                 RecordType::EMR_POLYTEXTOUTW => {
-                    let record =
-                        EMR_POLYTEXTOUTW::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.poly_text_out_w(record_number, record)?;
+                    deliver!(EMR_POLYTEXTOUTW, poly_text_out_w);
                 }
                 RecordType::EMR_POLYGON => {
-                    let record = EMR_POLYGON::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.polygon(record_number, record)?;
+                    deliver!(EMR_POLYGON, polygon);
                 }
                 RecordType::EMR_POLYGON16 => {
-                    let record = EMR_POLYGON16::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.polygon_16(record_number, record)?;
+                    deliver!(EMR_POLYGON16, polygon_16);
                 }
                 RecordType::EMR_POLYLINE => {
-                    let record = EMR_POLYLINE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.polyline(record_number, record)?;
+                    deliver!(EMR_POLYLINE, polyline);
                 }
                 RecordType::EMR_POLYLINE16 => {
-                    let record = EMR_POLYLINE16::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.polyline_16(record_number, record)?;
+                    deliver!(EMR_POLYLINE16, polyline_16);
                 }
                 RecordType::EMR_POLYLINETO => {
-                    let record = EMR_POLYLINETO::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.polyline_to(record_number, record)?;
+                    deliver!(EMR_POLYLINETO, polyline_to);
                 }
                 RecordType::EMR_POLYLINETO16 => {
-                    let record =
-                        EMR_POLYLINETO16::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.polyline_to_16(record_number, record)?;
+                    deliver!(EMR_POLYLINETO16, polyline_to_16);
                 }
-
                 RecordType::EMR_RECTANGLE => {
-                    let record = EMR_RECTANGLE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.rectangle(record_number, record)?;
+                    deliver!(EMR_RECTANGLE, rectangle);
                 }
                 RecordType::EMR_ROUNDRECT => {
-                    let record = EMR_ROUNDRECT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.round_rect(record_number, record)?;
+                    deliver!(EMR_ROUNDRECT, round_rect);
                 }
                 RecordType::EMR_SETPIXELV => {
-                    let record = EMR_SETPIXELV::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_pixel_v(record_number, record)?;
+                    deliver!(EMR_SETPIXELV, set_pixel_v);
                 }
                 RecordType::EMR_SMALLTEXTOUT => {
-                    let record =
-                        EMR_SMALLTEXTOUT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.small_text_out(record_number, record)?;
+                    deliver!(EMR_SMALLTEXTOUT, small_text_out);
                 }
                 RecordType::EMR_STROKEANDFILLPATH => {
-                    let record =
-                        EMR_STROKEANDFILLPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.stroke_and_fill_path(record_number, record)?;
+                    deliver!(EMR_STROKEANDFILLPATH, stroke_and_fill_path);
                 }
                 RecordType::EMR_STROKEPATH => {
-                    let record = EMR_STROKEPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.stroke_path(record_number, record)?;
+                    deliver!(EMR_STROKEPATH, stroke_path);
                 }
                 // escape record
                 RecordType::EMR_DRAWESCAPE => {
-                    let record = EMR_DRAWESCAPE::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.draw_escape(record_number, record)?;
+                    deliver_known!(EMR_DRAWESCAPE, draw_escape);
                 }
                 RecordType::EMR_EXTESCAPE => {
-                    let record = EMR_EXTESCAPE::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.ext_escape(record_number, record)?;
+                    deliver_known!(EMR_EXTESCAPE, ext_escape);
                 }
                 RecordType::EMR_NAMEDESCAPE => {
-                    let record = EMR_NAMEDESCAPE::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.named_escape(record_number, record)?;
+                    deliver_known!(EMR_NAMEDESCAPE, named_escape);
                 }
                 // object creation record
                 RecordType::EMR_CREATEBRUSHINDIRECT => {
-                    let parsed =
-                        EMR_CREATEBRUSHINDIRECT::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(parsed)? else {
-                        player = Self::delete_uncreated(
-                            player,
-                            record_number,
-                            record,
-                            size,
-                        )?;
-
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.create_brush_indirect(record_number, record)?;
+                    deliver_created!(
+                        EMR_CREATEBRUSHINDIRECT,
+                        create_brush_indirect
+                    );
                 }
                 RecordType::EMR_CREATECOLORSPACE => {
-                    let record =
-                        EMR_CREATECOLORSPACE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.create_color_space(record_number, record)?;
+                    deliver!(EMR_CREATECOLORSPACE, create_color_space);
                 }
                 RecordType::EMR_CREATECOLORSPACEW => {
-                    let record =
-                        EMR_CREATECOLORSPACEW::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.create_color_space_w(record_number, record)?;
+                    deliver!(EMR_CREATECOLORSPACEW, create_color_space_w);
                 }
                 RecordType::EMR_CREATEDIBPATTERNBRUSHPT => {
-                    let parsed = EMR_CREATEDIBPATTERNBRUSHPT::parse(
-                        buf,
-                        record_type,
-                        size,
+                    deliver_created!(
+                        EMR_CREATEDIBPATTERNBRUSHPT,
+                        create_dib_pattern_brush_pt
                     );
-                    let Some(record) = Self::skip_ignored(parsed)? else {
-                        player = Self::delete_uncreated(
-                            player,
-                            record_number,
-                            record,
-                            size,
-                        )?;
-
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player
-                        .create_dib_pattern_brush_pt(record_number, record)?;
                 }
                 RecordType::EMR_CREATEMONOBRUSH => {
-                    let parsed =
-                        EMR_CREATEMONOBRUSH::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(parsed)? else {
-                        player = Self::delete_uncreated(
-                            player,
-                            record_number,
-                            record,
-                            size,
-                        )?;
-
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.create_mono_brush(record_number, record)?;
+                    deliver_created!(EMR_CREATEMONOBRUSH, create_mono_brush);
                 }
                 RecordType::EMR_CREATEPALETTE => {
-                    let record =
-                        EMR_CREATEPALETTE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.create_palette(record_number, record)?;
+                    deliver!(EMR_CREATEPALETTE, create_palette);
                 }
                 RecordType::EMR_CREATEPEN => {
-                    let record = EMR_CREATEPEN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.create_pen(record_number, record)?;
+                    deliver!(EMR_CREATEPEN, create_pen);
                 }
                 RecordType::EMR_EXTCREATEFONTINDIRECTW => {
-                    let record = EMR_EXTCREATEFONTINDIRECTW::parse(
-                        buf,
-                        record_type,
-                        size,
-                    )?;
-
-                    debug!(%record_number, ?record);
-                    player = player
-                        .ext_create_font_indirect_w(record_number, record)?;
+                    deliver!(
+                        EMR_EXTCREATEFONTINDIRECTW,
+                        ext_create_font_indirect_w
+                    );
                 }
                 RecordType::EMR_EXTCREATEPEN => {
-                    let record =
-                        EMR_EXTCREATEPEN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.ext_create_pen(record_number, record)?;
+                    deliver!(EMR_EXTCREATEPEN, ext_create_pen);
                 }
                 // object manipulation record
                 RecordType::EMR_COLORCORRECTPALETTE => {
-                    let record =
-                        EMR_COLORCORRECTPALETTE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.color_correct_palette(record_number, record)?;
+                    deliver!(EMR_COLORCORRECTPALETTE, color_correct_palette);
                 }
                 RecordType::EMR_DELETECOLORSPACE => {
-                    let record =
-                        EMR_DELETECOLORSPACE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.delete_color_space(record_number, record)?;
+                    deliver!(EMR_DELETECOLORSPACE, delete_color_space);
                 }
                 RecordType::EMR_DELETEOBJECT => {
-                    let record =
-                        EMR_DELETEOBJECT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.delete_object(record_number, record)?;
+                    deliver!(EMR_DELETEOBJECT, delete_object);
                 }
                 RecordType::EMR_RESIZEPALETTE => {
-                    let record =
-                        EMR_RESIZEPALETTE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.resize_palette(record_number, record)?;
+                    deliver!(EMR_RESIZEPALETTE, resize_palette);
                 }
                 RecordType::EMR_SELECTOBJECT => {
-                    let record =
-                        EMR_SELECTOBJECT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.select_object(record_number, record)?;
+                    deliver!(EMR_SELECTOBJECT, select_object);
                 }
                 RecordType::EMR_SELECTPALETTE => {
-                    let record =
-                        EMR_SELECTPALETTE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.select_palette(record_number, record)?;
+                    deliver!(EMR_SELECTPALETTE, select_palette);
                 }
                 RecordType::EMR_SETCOLORSPACE => {
-                    let record =
-                        EMR_SETCOLORSPACE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_color_space(record_number, record)?;
+                    deliver!(EMR_SETCOLORSPACE, set_color_space);
                 }
                 RecordType::EMR_SETPALETTEENTRIES => {
-                    let record =
-                        EMR_SETPALETTEENTRIES::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.set_palette_entries(record_number, record)?;
+                    deliver!(EMR_SETPALETTEENTRIES, set_palette_entries);
                 }
                 // opengl record
                 RecordType::EMR_GLSBOUNDEDRECORD => {
-                    let record =
-                        EMR_GLSBOUNDEDRECORD::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.gls_bounded_record(record_number, record)?;
+                    deliver!(EMR_GLSBOUNDEDRECORD, gls_bounded_record);
                 }
                 RecordType::EMR_GLSRECORD => {
-                    let record = EMR_GLSRECORD::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.gls_record(record_number, record)?;
+                    deliver!(EMR_GLSRECORD, gls_record);
                 }
                 // path bracket record
                 RecordType::EMR_ABORTPATH => {
-                    let record = EMR_ABORTPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.abort_path(record_number, record)?;
+                    deliver!(EMR_ABORTPATH, abort_path);
                 }
                 RecordType::EMR_BEGINPATH => {
-                    let record = EMR_BEGINPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.begin_path(record_number, record)?;
+                    deliver!(EMR_BEGINPATH, begin_path);
                 }
                 RecordType::EMR_CLOSEFIGURE => {
-                    let record =
-                        EMR_CLOSEFIGURE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.close_figure(record_number, record)?;
+                    deliver!(EMR_CLOSEFIGURE, close_figure);
                 }
                 RecordType::EMR_ENDPATH => {
-                    let record = EMR_ENDPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.end_path(record_number, record)?;
+                    deliver!(EMR_ENDPATH, end_path);
                 }
                 RecordType::EMR_FLATTENPATH => {
-                    let record =
-                        EMR_FLATTENPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.flatten_path(record_number, record)?;
+                    deliver!(EMR_FLATTENPATH, flatten_path);
                 }
                 RecordType::EMR_WIDENPATH => {
-                    let record = EMR_WIDENPATH::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.widen_path(record_number, record)?;
+                    deliver!(EMR_WIDENPATH, widen_path);
                 }
                 // state record
                 RecordType::EMR_COLORMATCHTOTARGETW => {
-                    let record =
-                        EMR_COLORMATCHTOTARGETW::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player
-                        .color_match_to_target_w(record_number, record)?;
+                    deliver!(EMR_COLORMATCHTOTARGETW, color_match_to_target_w);
                 }
                 RecordType::EMR_FORCEUFIMAPPING => {
-                    let record =
-                        EMR_FORCEUFIMAPPING::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.force_ufi_mapping(record_number, record)?;
+                    deliver!(EMR_FORCEUFIMAPPING, force_ufi_mapping);
                 }
                 RecordType::EMR_INVERTRGN => {
-                    let record = EMR_INVERTRGN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.invert_rgn(record_number, record)?;
+                    deliver!(EMR_INVERTRGN, invert_rgn);
                 }
                 RecordType::EMR_MOVETOEX => {
-                    let record = EMR_MOVETOEX::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.move_to_ex(record_number, record)?;
+                    deliver!(EMR_MOVETOEX, move_to_ex);
                 }
                 RecordType::EMR_PIXELFORMAT => {
-                    let record =
-                        EMR_PIXELFORMAT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.pixel_format(record_number, record)?;
+                    deliver!(EMR_PIXELFORMAT, pixel_format);
                 }
                 RecordType::EMR_REALIZEPALETTE => {
-                    let record =
-                        EMR_REALIZEPALETTE::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.realize_palette(record_number, record)?;
+                    deliver!(EMR_REALIZEPALETTE, realize_palette);
                 }
                 RecordType::EMR_RESTOREDC => {
-                    let record = EMR_RESTOREDC::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.restore_dc(record_number, record)?;
+                    deliver!(EMR_RESTOREDC, restore_dc);
                 }
                 RecordType::EMR_SAVEDC => {
-                    let record = EMR_SAVEDC::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.save_dc(record_number, record)?;
+                    deliver!(EMR_SAVEDC, save_dc);
                 }
                 RecordType::EMR_SCALEVIEWPORTEXTEX => {
-                    let record =
-                        EMR_SCALEVIEWPORTEXTEX::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.scale_viewport_ext_ex(record_number, record)?;
+                    deliver!(EMR_SCALEVIEWPORTEXTEX, scale_viewport_ext_ex);
                 }
                 RecordType::EMR_SCALEWINDOWEXTEX => {
-                    let record =
-                        EMR_SCALEWINDOWEXTEX::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.scale_window_ext_ex(record_number, record)?;
+                    deliver!(EMR_SCALEWINDOWEXTEX, scale_window_ext_ex);
                 }
                 RecordType::EMR_SETARCDIRECTION => {
-                    let record =
-                        EMR_SETARCDIRECTION::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.set_arc_direction(record_number, record)?;
+                    deliver_known!(EMR_SETARCDIRECTION, set_arc_direction);
                 }
                 RecordType::EMR_SETBKCOLOR => {
-                    let record = EMR_SETBKCOLOR::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_bk_color(record_number, record)?;
+                    deliver!(EMR_SETBKCOLOR, set_bk_color);
                 }
                 RecordType::EMR_SETBKMODE => {
-                    let record = EMR_SETBKMODE::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.set_bk_mode(record_number, record)?;
+                    deliver_known!(EMR_SETBKMODE, set_bk_mode);
                 }
                 RecordType::EMR_SETBRUSHORGEX => {
-                    let record =
-                        EMR_SETBRUSHORGEX::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_brush_org_ex(record_number, record)?;
+                    deliver!(EMR_SETBRUSHORGEX, set_brush_org_ex);
                 }
                 RecordType::EMR_SETCOLORADJUSTMENT => {
-                    let record =
-                        EMR_SETCOLORADJUSTMENT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.set_color_adjustment(record_number, record)?;
+                    deliver!(EMR_SETCOLORADJUSTMENT, set_color_adjustment);
                 }
                 RecordType::EMR_SETICMMODE => {
-                    let record = EMR_SETICMMODE::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.set_icm_mode(record_number, record)?;
+                    deliver_known!(EMR_SETICMMODE, set_icm_mode);
                 }
                 RecordType::EMR_SETICMPROFILEA => {
-                    let record =
-                        EMR_SETICMPROFILEA::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_icm_profile_a(record_number, record)?;
+                    deliver!(EMR_SETICMPROFILEA, set_icm_profile_a);
                 }
                 RecordType::EMR_SETICMPROFILEW => {
-                    let record =
-                        EMR_SETICMPROFILEW::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_icm_profile_w(record_number, record)?;
+                    deliver!(EMR_SETICMPROFILEW, set_icm_profile_w);
                 }
+                // GDI accepts a combination of the flags as well, which
+                // `LayoutMode` cannot represent.
                 RecordType::EMR_SETLAYOUT => {
-                    // GDI accepts a combination of the flags as well, which
-                    // `LayoutMode` cannot represent.
-                    let record = EMR_SETLAYOUT::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.set_layout(record_number, record)?;
+                    deliver_known!(EMR_SETLAYOUT, set_layout);
                 }
                 RecordType::EMR_SETLINKEDUFIS => {
-                    let record =
-                        EMR_SETLINKEDUFIS::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_linked_ufis(record_number, record)?;
+                    deliver!(EMR_SETLINKEDUFIS, set_linked_ufis);
                 }
                 RecordType::EMR_SETMAPMODE => {
-                    let record = EMR_SETMAPMODE::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.set_map_mode(record_number, record)?;
+                    deliver_known!(EMR_SETMAPMODE, set_map_mode);
                 }
                 RecordType::EMR_SETMAPPERFLAGS => {
-                    let record =
-                        EMR_SETMAPPERFLAGS::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_mapper_flags(record_number, record)?;
+                    deliver!(EMR_SETMAPPERFLAGS, set_mapper_flags);
                 }
                 RecordType::EMR_SETMITERLIMIT => {
-                    let record =
-                        EMR_SETMITERLIMIT::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_miter_limit(record_number, record)?;
+                    deliver!(EMR_SETMITERLIMIT, set_miter_limit);
                 }
                 RecordType::EMR_SETPOLYFILLMODE => {
-                    let record =
-                        EMR_SETPOLYFILLMODE::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.set_polyfill_mode(record_number, record)?;
+                    deliver_known!(EMR_SETPOLYFILLMODE, set_polyfill_mode);
                 }
                 RecordType::EMR_SETROP2 => {
-                    let record = EMR_SETROP2::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player = player.set_rop2(record_number, record)?;
+                    deliver_known!(EMR_SETROP2, set_rop2);
                 }
                 RecordType::EMR_SETSTRETCHBLTMODE => {
-                    let record =
-                        EMR_SETSTRETCHBLTMODE::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.set_stretch_blt_mode(record_number, record)?;
+                    deliver_known!(EMR_SETSTRETCHBLTMODE, set_stretch_blt_mode);
                 }
                 RecordType::EMR_SETTEXTALIGN => {
-                    let record =
-                        EMR_SETTEXTALIGN::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_text_align(record_number, record)?;
+                    deliver!(EMR_SETTEXTALIGN, set_text_align);
                 }
                 RecordType::EMR_SETTEXTCOLOR => {
-                    let record =
-                        EMR_SETTEXTCOLOR::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_text_color(record_number, record)?;
+                    deliver!(EMR_SETTEXTCOLOR, set_text_color);
                 }
                 RecordType::EMR_SETTEXTJUSTIFICATION => {
-                    let record = EMR_SETTEXTJUSTIFICATION::parse(
-                        buf,
-                        record_type,
-                        size,
-                    )?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.set_text_justification(record_number, record)?;
+                    deliver!(EMR_SETTEXTJUSTIFICATION, set_text_justification);
                 }
                 RecordType::EMR_SETVIEWPORTEXTEX => {
-                    let record =
-                        EMR_SETVIEWPORTEXTEX::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.set_viewport_ext_ex(record_number, record)?;
+                    deliver!(EMR_SETVIEWPORTEXTEX, set_viewport_ext_ex);
                 }
                 RecordType::EMR_SETVIEWPORTORGEX => {
-                    let record =
-                        EMR_SETVIEWPORTORGEX::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.set_viewport_org_ex(record_number, record)?;
+                    deliver!(EMR_SETVIEWPORTORGEX, set_viewport_org_ex);
                 }
                 RecordType::EMR_SETWINDOWEXTEX => {
-                    let record =
-                        EMR_SETWINDOWEXTEX::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_window_ext_ex(record_number, record)?;
+                    deliver!(EMR_SETWINDOWEXTEX, set_window_ext_ex);
                 }
                 RecordType::EMR_SETWINDOWORGEX => {
-                    let record =
-                        EMR_SETWINDOWORGEX::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player = player.set_window_org_ex(record_number, record)?;
+                    deliver!(EMR_SETWINDOWORGEX, set_window_org_ex);
                 }
                 // transform record
                 RecordType::EMR_MODIFYWORLDTRANSFORM => {
-                    let record =
-                        EMR_MODIFYWORLDTRANSFORM::parse(buf, record_type, size);
-                    let Some(record) = Self::skip_ignored(record)? else {
-                        continue;
-                    };
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.modify_world_transform(record_number, record)?;
+                    deliver_known!(
+                        EMR_MODIFYWORLDTRANSFORM,
+                        modify_world_transform
+                    );
                 }
                 RecordType::EMR_SETWORLDTRANSFORM => {
-                    let record =
-                        EMR_SETWORLDTRANSFORM::parse(buf, record_type, size)?;
-
-                    debug!(%record_number, ?record);
-                    player =
-                        player.set_world_transform(record_number, record)?;
+                    deliver!(EMR_SETWORLDTRANSFORM, set_world_transform);
                 }
             }
         }
