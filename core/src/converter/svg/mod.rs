@@ -918,17 +918,53 @@ impl SVGPlayer {
             .close()
     }
 
-    /// Draws `string` with the selected font at `reference`, whose meaning
-    /// depends on the text alignment. The alignment can also replace it with
-    /// the current position. `places` is what [`EmrText::places`] returns.
+    /// Draws `text` along with its rectangle, which can have the background
+    /// color, and limit the characters.
     fn draw_text(
         &mut self,
         record_number: usize,
         graphics_mode: GraphicsMode,
-        reference: &PointL,
-        string: &str,
-        places: &[(f64, f64)],
-        options: ExtTextOutOptionsFlags,
+        text: &TextLine<'_>,
+    ) {
+        let options = text.options;
+        let former_clip = self.clip.clone();
+        // Only the outlines of the characters become part of a path.
+        let rectangle = text.rectangle.filter(|_| {
+            !options.contains(ExtTextOutOptions::ETO_NO_RECT)
+                && !self.context.graphics_environment.drawing.path_bracket
+        });
+
+        if let Some(rectangle) = rectangle {
+            if options.contains(ExtTextOutOptions::ETO_OPAQUE)
+                && rectangle.left != rectangle.right
+                && rectangle.top != rectangle.bottom
+            {
+                let color = color_from_color_ref(
+                    &self.context.graphics_environment.drawing.background_color,
+                );
+
+                self.fill_block(record_number, rectangle, &color);
+            }
+
+            if options.contains(ExtTextOutOptions::ETO_CLIPPED)
+                && !text.string.is_empty()
+            {
+                let shape = self.clip_rectangle(rectangle);
+
+                self.combine_clip(shape, RegionMode::RGN_AND);
+            }
+        }
+
+        self.draw_characters(record_number, graphics_mode, text);
+        self.clip = former_clip;
+    }
+
+    /// Draws the characters of `text` with the selected font.
+    fn draw_characters(
+        &mut self,
+        record_number: usize,
+        graphics_mode: GraphicsMode,
+        &TextLine { string, places, reference, options, .. }: &TextLine<'_>,
     ) {
         if string.is_empty() {
             return;
@@ -1036,14 +1072,13 @@ impl SVGPlayer {
         for text in texts {
             let places = text.places(charset);
 
-            self.draw_text(
-                record_number,
-                graphics_mode,
-                &text.reference,
-                &text.decode(charset),
-                &places,
-                text.options,
-            );
+            self.draw_text(record_number, graphics_mode, &TextLine {
+                string: &text.decode(charset),
+                places: &places,
+                reference: &text.reference,
+                rectangle: text.rectangle.as_ref(),
+                options: text.options,
+            });
 
             // Without spacing, only the font tells where the text ends, and
             // the current position stays.
@@ -3371,14 +3406,13 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SMALLTEXTOUT,
     ) -> Result<Self, PlayError> {
-        self.draw_text(
-            record_number,
-            record.i_graphics_mode,
-            &PointL { x: record.x, y: record.y },
-            &record.text_string,
-            &[],
-            record.fu_options,
-        );
+        self.draw_text(record_number, record.i_graphics_mode, &TextLine {
+            string: &record.text_string,
+            places: &[],
+            reference: &PointL { x: record.x, y: record.y },
+            rectangle: record.bounds.as_ref(),
+            options: record.fu_options,
+        });
 
         Ok(self)
     }
@@ -4705,6 +4739,18 @@ impl EmfPlusPlayer for SVGPlayer {
 
         Ok(self)
     }
+}
+
+/// A string, and what its record tells about how to draw it.
+struct TextLine<'a> {
+    string: &'a str,
+    /// What [`EmrText::places`] returns.
+    places: &'a [(f64, f64)],
+    /// The meaning depends on the text alignment, which can also replace it
+    /// with the current position.
+    reference: &'a PointL,
+    rectangle: Option<&'a RectL>,
+    options: ExtTextOutOptionsFlags,
 }
 
 #[cfg(test)]
