@@ -172,7 +172,7 @@ fn malformed_records_are_rejected_without_a_panic() {
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTW with offDx before the spacing array",
-            records: vec![record(EMR_EXTTEXTOUTW, &text_params(60, 0))],
+            records: vec![record(EMR_EXTTEXTOUTW, &text_params(60, 4))],
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTA with offString before the string",
@@ -180,7 +180,7 @@ fn malformed_records_are_rejected_without_a_panic() {
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTA with offDx before the spacing array",
-            records: vec![record(EMR_EXTTEXTOUTA, &text_params(60, 0))],
+            records: vec![record(EMR_EXTTEXTOUTA, &text_params(60, 4))],
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTW with offString past the end of the file",
