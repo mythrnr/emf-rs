@@ -3102,6 +3102,44 @@ fn stretch_with(operation: i32, source: [i32; 4], height: i32) -> Vec<u8> {
     record(EMR_STRETCHDIBITS, &params)
 }
 
+#[test]
+fn a_transform_that_is_not_finite_leaves_the_numbers_of_the_svg_valid() {
+    const NAN: f32 = f32::NAN;
+    const INFINITY: f32 = f32::INFINITY;
+
+    let shapes = [
+        ("EMR_RECTANGLE", record(EMR_RECTANGLE, &[10, 20, 50, 60])),
+        ("EMR_ELLIPSE", record(EMR_ELLIPSE, &[10, 20, 50, 60])),
+        ("EMR_ROUNDRECT", record(EMR_ROUNDRECT, &[10, 20, 50, 60, 4, 4])),
+        ("EMR_ARC", arc(EMR_ARC, [50, 0], [0, 50])),
+        ("EMR_EXTTEXTOUTW", text_in_mode(GM_ADVANCED, 1, 2)),
+        ("EMR_STRETCHDIBITS", stretch_part([0, 0, 4, 3], 3)),
+    ];
+
+    for world in [
+        [NAN; 6],
+        [1.0, 0.0, 0.0, 1.0, NAN, 0.0],
+        [NAN, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.5, -0.5, 1.0, 0.0, -INFINITY],
+        // The product with the coordinates is too large.
+        [f32::MAX, f32::MAX, -f32::MAX, f32::MAX, f32::MAX, 0.0],
+    ] {
+        for (desc, shape) in &shapes {
+            let svg = draw(vec![set_world(world), shape.clone()]);
+            // The data of a bitmap can contain the same letters.
+            let numbers: String = svg
+                .split("base64,")
+                .map(|v| &v[v.find('"').unwrap_or(0)..])
+                .collect();
+
+            for invalid in ["NaN", "inf"] {
+                assert!(!numbers.contains(invalid), "{desc}, {world:?}: {svg}",);
+            }
+        }
+    }
+}
+
 /// Blends the part (x, y, width, height) of a DIB, whose coordinates are
 /// scaled by `scale`, over 40 x 30 at (5, 6).
 fn blend_part(source: [i32; 4], scale: f32, blend_function: i32) -> Vec<u8> {

@@ -61,8 +61,9 @@ impl State {
     }
 
     /// Resolves a DrawImage record against the tracked objects, or `None`
-    /// when the image is unknown, its unit is unsupported, or EMF+
-    /// drawing is suppressed for a Dual metafile.
+    /// when the image is unknown, its unit is unsupported, its source or
+    /// destination is not finite, or EMF+ drawing is suppressed for a Dual
+    /// metafile.
     pub fn resolve_draw_image(
         &mut self,
         record: &EmfPlusDrawImage,
@@ -83,11 +84,20 @@ impl State {
             return None;
         }
 
-        Some(DrawImage {
-            image: bitmap.draw(document),
-            source: record.src_rect,
-            destination: record.rect_data.as_rect_f(),
-        })
+        let source = record.src_rect;
+        let destination = record.rect_data.as_rect_f();
+
+        if !source.is_finite() || !destination.is_finite() {
+            info!(
+                ?source,
+                ?destination,
+                "EMF+ DrawImage with an area that is not finite is skipped",
+            );
+
+            return None;
+        }
+
+        Some(DrawImage { image: bitmap.draw(document), source, destination })
     }
 
     /// Records what the metafile contains, from the EmfPlusHeader: whether
@@ -396,6 +406,46 @@ mod tests {
                 "{desc}",
             );
         }
+    }
+
+    #[test]
+    fn skips_draws_of_areas_that_are_not_finite() {
+        let mut state = State::default();
+        let mut document = Document::default();
+        let record = draw_image_record(3, UnitType::UnitTypePixel);
+        state
+            .store_object(3, bitmap_object(PixelFormat::PixelFormat32bppARGB))
+            .unwrap();
+
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let rect = EmfPlusRectF { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
+            let rects = [
+                EmfPlusRectF { x: value, ..rect },
+                EmfPlusRectF { y: value, ..rect },
+                EmfPlusRectF { width: value, ..rect },
+                EmfPlusRectF { height: value, ..rect },
+            ];
+
+            for rect in rects {
+                let source =
+                    EmfPlusDrawImage { src_rect: rect, ..record.clone() };
+                let destination = EmfPlusDrawImage {
+                    rect_data: EmfPlusRectData::Float(rect),
+                    ..record.clone()
+                };
+
+                for record in [source, destination] {
+                    let draw = state.resolve_draw_image(&record, &mut document);
+
+                    assert!(draw.is_none(), "{draw:?}");
+                }
+            }
+        }
+
+        // A reference would point to an image that was never inserted.
+        let draw = state.resolve_draw_image(&record, &mut document).unwrap();
+        let image = draw.image.to_string();
+        assert!(image.starts_with("<image "), "{image}");
     }
 
     #[test]
