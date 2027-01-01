@@ -71,10 +71,17 @@ where
     )
 }
 
+/// The state of the player that EMR_SAVEDC saves.
+struct SavedContext {
+    clip: Clip,
+    context: PlaybackDeviceContext,
+    path: Data,
+    path_end: Option<PointL>,
+    selected_emf_object: SelectedObject,
+}
+
 pub struct SVGPlayer {
-    // The selected objects and the clipping region are part of the state
-    // that EMR_SAVEDC saves.
-    context_stack: Vec<(PlaybackDeviceContext, SelectedObject, Clip)>,
+    context_stack: Vec<SavedContext>,
     clip: Clip,
     context: PlaybackDeviceContext,
     document: document::Document,
@@ -100,6 +107,8 @@ pub struct SVGPlayer {
     // second inversion reverts the first one.
     inversion: Option<wmf_core::parser::ColorRef>,
     reference_device: Option<ReferenceDevice>,
+    // How many bytes of paths EMR_SAVEDC has copied so far.
+    saved_path_bytes: usize,
     window: Window,
 }
 
@@ -120,6 +129,7 @@ impl Default for SVGPlayer {
             pattern_tiles: BTreeMap::new(),
             inversion: None,
             reference_device: None,
+            saved_path_bytes: 0,
             window: Window {
                 extent: wmf_core::parser::SizeL { cx: 0, cy: 0 },
                 origin: wmf_core::parser::PointL { x: 0, y: 0 },
@@ -142,6 +152,14 @@ impl SVGPlayer {
     /// never restore a saved context, and keeps the stack within a few
     /// tens of megabytes.
     const MAX_SAVED_CONTEXTS: usize = 64 * 1024;
+    /// Upper bound on the bytes of the paths that EMR_SAVEDC copies in the
+    /// course of a metafile.
+    ///
+    /// An 8-byte record copies a path of any length, and each copy can be
+    /// drawn once more. The bound is far above what a drawing needs that
+    /// fills and outlines its paths one after the other, and keeps a file
+    /// from multiplying a long path.
+    const MAX_SAVED_PATH_BYTES: usize = 16 * 1024 * 1024;
     /// Corners that a polygon needs to add a figure to a path.
     const MIN_POLYGON_CORNERS: usize = 2;
     /// Points that a polyline needs to draw a line. Leaving out shorter
@@ -3866,7 +3884,11 @@ impl crate::converter::Player for SVGPlayer {
 
         // Restoring a context discards the ones that were saved after it.
         if let Some(saved) = self.context_stack.drain(index..).next() {
-            (self.context, self.selected_emf_object, self.clip) = saved;
+            self.clip = saved.clip;
+            self.context = saved.context;
+            self.path = saved.path;
+            self.path_end = saved.path_end;
+            self.selected_emf_object = saved.selected_emf_object;
         }
 
         Ok(self)
@@ -3889,11 +3911,23 @@ impl crate::converter::Player for SVGPlayer {
             )));
         }
 
-        self.context_stack.push((
-            self.context.clone(),
-            self.selected_emf_object.clone(),
-            self.clip.clone(),
-        ));
+        let copied_bytes =
+            self.saved_path_bytes.saturating_add(self.path.len());
+        let path = if copied_bytes <= Self::MAX_SAVED_PATH_BYTES {
+            self.saved_path_bytes = copied_bytes;
+            self.path.clone()
+        } else {
+            info!("EMR_SAVEDC leaves out the path because of its size.");
+            Data::new()
+        };
+
+        self.context_stack.push(SavedContext {
+            clip: self.clip.clone(),
+            context: self.context.clone(),
+            path,
+            path_end: self.path_end.clone(),
+            selected_emf_object: self.selected_emf_object.clone(),
+        });
 
         Ok(self)
     }
@@ -4476,6 +4510,48 @@ impl EmfPlusPlayer for SVGPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_paths_that_are_saved_have_a_limit() {
+        use crate::converter::Player;
+
+        const PATH: &str = "M 0 0";
+
+        // (bytes that are left, whether the path is saved)
+        for (left, is_saved) in [(PATH.len(), true), (PATH.len() - 1, false)] {
+            let mut player = SVGPlayer::new();
+            player.path = Data::new().move_to("0 0");
+            player.saved_path_bytes = SVGPlayer::MAX_SAVED_PATH_BYTES - left;
+
+            let mut buf = [].as_slice();
+            let mut size = crate::parser::Size::from(8);
+            size.consume(8);
+            let record = EMR_SAVEDC::parse(
+                &mut buf,
+                crate::parser::RecordType::EMR_SAVEDC,
+                size,
+            )
+            .unwrap();
+            let player = player
+                .save_dc(1, record)
+                .unwrap_or_else(|err| panic!("{left}: {err}"));
+
+            assert_eq!(player.context_stack.len(), 1, "{left}");
+            assert_eq!(
+                player.context_stack[0].path.to_string(),
+                if is_saved { PATH } else { "" },
+                "{left}",
+            );
+            // Each copy counts towards the limit.
+            assert_eq!(
+                SVGPlayer::MAX_SAVED_PATH_BYTES - player.saved_path_bytes,
+                if is_saved { 0 } else { left },
+                "{left}",
+            );
+            // The path that is under construction stays as it is.
+            assert_eq!(player.path.to_string(), PATH, "{left}");
+        }
+    }
 
     #[test]
     fn scale_extent_keeps_extreme_factors_in_range() {
