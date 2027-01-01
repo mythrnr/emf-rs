@@ -313,7 +313,8 @@ impl From<&LogPenEx> for Stroke {
     fn from(v: &LogPenEx) -> Self {
         let mut stroke = match &v.brush {
             LogPenExBrush::DIBPattern { .. }
-            | LogPenExBrush::DIBPatternPT { .. } => {
+            | LogPenExBrush::DIBPatternPT { .. }
+            | LogPenExBrush::Null => {
                 Self { opacity: 0_f32, ..Default::default() }
             }
             LogPenExBrush::Hatched { color_ref, .. }
@@ -321,12 +322,15 @@ impl From<&LogPenEx> for Stroke {
                 Self { color: color_ref.clone(), ..Default::default() }
             }
             LogPenExBrush::Pattern { .. } => Self::default(),
-            LogPenExBrush::Null => {
-                Self { width: 0, opacity: 0_f32, ..Default::default() }
-            }
         };
 
-        stroke.width = v.width;
+        // GDI draws a pen without PS_GEOMETRIC a single pixel wide, whatever
+        // its width says. No transform makes a width of zero larger than that.
+        stroke.width = if v.pen_style.contains(PenStyle::PS_GEOMETRIC) {
+            v.width
+        } else {
+            0
+        };
 
         // The line style is a number in the low bits, while the caps and
         // the joins are flags. Round ones are the default and have no flag.
@@ -433,7 +437,10 @@ impl Stroke {
             // rectangles, so only the pens that ask for it have one.
             (Self::NO_CAP.to_owned(), self.thin_line_join.to_owned())
         };
-        let mut elem = elem
+        // GDI gives lines of a single pixel no joins, so they stay with the
+        // limit of an SVG, which is lower.
+        let has_miters = width > 1 && line_join == Self::MITERED;
+        let elem = elem
             .set("stroke", self.color())
             .set("stroke-dasharray", self.dash_array(width, &line_cap))
             .set("stroke-linecap", line_cap)
@@ -441,16 +448,17 @@ impl Stroke {
             .set("stroke-opacity", self.opacity())
             .set("stroke-width", width.to_string());
 
-        if let Some(ref limit) = ctx.graphics_environment.drawing.miter_limit {
-            // MS-EMF 2.3.11.21 / SVG: the miter limit is a unitless
-            // ratio of miter length to stroke width, so it must not
-            // be scaled by the world transform. SVG additionally
-            // requires the value to be >= 1.
-            let limit = core::cmp::max(*limit, 1);
-            elem = elem.set("stroke-miterlimit", limit.to_string());
+        if !has_miters {
+            return elem;
         }
 
-        elem
+        // MS-EMF 2.3.11.21 / SVG: the miter limit is a unitless ratio of
+        // miter length to stroke width, so it must not be scaled by the world
+        // transform.
+        elem.set(
+            "stroke-miterlimit",
+            ctx.graphics_environment.drawing.miter_limit.to_string(),
+        )
     }
 }
 
@@ -558,7 +566,9 @@ mod tests {
 
     fn pen_with_width(width: u32, style: PenStyle) -> LogPenEx {
         LogPenEx {
-            pen_style: PenStyleFlags::single(style),
+            pen_style: PenStyleFlags::from_raw(
+                style as u32 | PenStyle::PS_GEOMETRIC as u32,
+            ),
             width,
             brush: LogPenExBrush::Solid {
                 color_ref: wmf_core::parser::ColorRef::black(),

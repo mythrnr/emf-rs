@@ -19,6 +19,7 @@ const EMR_SETWINDOWEXTEX: u32 = 0x0000_0009;
 const EMR_SETWINDOWORGEX: u32 = 0x0000_000A;
 const EMR_SETVIEWPORTEXTEX: u32 = 0x0000_000B;
 const EMR_SETVIEWPORTORGEX: u32 = 0x0000_000C;
+const EMR_SETMITERLIMIT: u32 = 0x0000_003A;
 const EMR_SETMAPMODE: u32 = 0x0000_0011;
 const EMR_MOVETOEX: u32 = 0x0000_001B;
 const EMR_SCALEVIEWPORTEXTEX: u32 = 0x0000_001F;
@@ -2518,7 +2519,7 @@ fn pen_styles_determine_the_line() {
 }
 
 #[test]
-fn a_cosmetic_pen_of_another_style_is_solid() {
+fn a_created_pen_of_another_style_is_solid() {
     let draw_in_style = |style: i32| {
         draw(vec![
             record(EMR_CREATEPEN, &[1, style, 3, 0, 0x00FF_0000]),
@@ -2667,7 +2668,100 @@ fn dashes_are_scaled_with_the_width_of_the_pen() {
 }
 
 #[test]
+fn only_some_pens_get_wider_along_with_the_page() {
+    const PS_DASH: i32 = 1;
+    const PS_GEOMETRIC: i32 = 0x0001_0000;
+    const WHITE_PEN: i32 = i32::MIN + 6;
+    const BLACK_PEN: i32 = i32::MIN + 7;
+
+    let created = |width| record(EMR_CREATEPEN, &[1, 0, width, 0, 0]);
+    let extended = |style, width| {
+        record(EMR_EXTCREATEPEN, &[1, 0, 0, 0, 0, style, width, 0, 0, 0, 0])
+    };
+    let select = |index| record(EMR_SELECTOBJECT, &[index]);
+    // (description, records, width of the line on a page that is ten times as
+    // large)
+    let cases = [
+        ("EMR_CREATEPEN", vec![created(3), select(1)], "30"),
+        ("EMR_CREATEPEN of a unit", vec![created(1), select(1)], "10"),
+        ("EMR_CREATEPEN without a width", vec![created(0), select(1)], "1"),
+        ("EMR_CREATEPEN below zero", vec![created(-3), select(1)], "30"),
+        ("Geometric", vec![extended(PS_GEOMETRIC, 3), select(1)], "30"),
+        ("Cosmetic", vec![extended(0, 1), select(1)], "1"),
+        ("Cosmetic, dashed", vec![extended(PS_DASH, 1), select(1)], "1"),
+        // The specification allows no other width than one, but GDI+ writes
+        // such pens.
+        ("Cosmetic, wide", vec![extended(0, 3), select(1)], "1"),
+        ("WHITE_PEN", vec![select(WHITE_PEN)], "1"),
+        ("BLACK_PEN", vec![created(3), select(1), select(BLACK_PEN)], "1"),
+        ("No pen selected", vec![], "1"),
+    ];
+
+    for (desc, pen, expected) in cases {
+        let mut records = vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[100, 100]),
+            record(EMR_SETVIEWPORTEXTEX, &[1000, 1000]),
+        ];
+        records.extend(pen);
+        records.push(record(EMR_LINETO, &[3, 4]));
+        let svg = draw(records);
+
+        assert_eq!(
+            attributes(&svg, "stroke-width"),
+            [expected],
+            "{desc}: {svg}",
+        );
+    }
+}
+
+#[test]
+fn mitered_corners_have_a_limit() {
+    const PS_JOIN_ROUND: i32 = 0;
+    const PS_JOIN_BEVEL: i32 = 0x1000;
+    const PS_JOIN_MITER: i32 = 0x2000;
+    const PS_GEOMETRIC: i32 = 0x0001_0000;
+
+    let limit = |limit| vec![record(EMR_SETMITERLIMIT, &[limit])];
+    // (style and width of the pen, records, limit)
+    let cases = [
+        // The one that GDI starts with
+        ((PS_JOIN_MITER, 3), vec![], Some("10")),
+        ((PS_JOIN_MITER, 3), limit(3), Some("3")),
+        ((PS_JOIN_MITER, 3), limit(1), Some("1")),
+        ((PS_JOIN_MITER, 2), limit(3), Some("3")),
+        // GDI rejects this value, and keeps the former one.
+        ((PS_JOIN_MITER, 3), limit(0), Some("10")),
+        ((PS_JOIN_MITER, 3), [limit(3), limit(0)].concat(), Some("3")),
+        // The others have no such corners.
+        ((PS_JOIN_MITER, 1), limit(3), None),
+        ((PS_JOIN_BEVEL, 3), limit(3), None),
+        ((PS_JOIN_ROUND, 3), limit(3), None),
+    ];
+
+    for ((join, width), mut records, expected) in cases {
+        let style = PS_GEOMETRIC | join;
+        records.extend([
+            record(EMR_EXTCREATEPEN, &[
+                1, 0, 0, 0, 0, style, width, 0, 0, 0, 0,
+            ]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_RECTANGLE, &[10, 20, 30, 50]),
+        ]);
+        let svg = draw(records);
+
+        assert_eq!(
+            attributes(&svg, "stroke-miterlimit"),
+            Vec::from_iter(expected),
+            "{join:#X}, {width}: {svg}",
+        );
+    }
+}
+
+#[test]
 fn wide_pens_keep_32bit_widths() {
+    const PS_GEOMETRIC: i32 = 0x0001_0000;
+
     // (window extent, viewport extent, logical width, expected stroke-width)
     let cases = [
         (100, 100, 40_000_u32, "40000"),
@@ -2688,7 +2782,7 @@ fn wide_pens_keep_32bit_widths() {
                 0,
                 0,
                 0,
-                0,
+                PS_GEOMETRIC,
                 width.cast_signed(),
                 0,
                 0x00FF_0000,

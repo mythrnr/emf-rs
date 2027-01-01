@@ -938,6 +938,7 @@ fn selected_pens_determine_the_stroke() {
     const EMR_SELECTOBJECT: u32 = 0x0000_0025;
     const EMR_LINETO: u32 = 0x0000_0036;
     const EMR_EXTCREATEPEN: u32 = 0x0000_005F;
+    const PS_GEOMETRIC: i32 = 0x0001_0000;
     const STOCK_OBJECT_BASE: i32 = i32::MIN;
 
     // (stock object to select after the created pen, stroke, stroke-width)
@@ -959,7 +960,7 @@ fn selected_pens_determine_the_stroke() {
                 0,
                 0,
                 0,
-                0,
+                PS_GEOMETRIC,
                 3,
                 0,
                 0x00FF_0000,

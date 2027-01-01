@@ -299,7 +299,12 @@ impl LogPenExBrush {
 impl From<crate::parser::LogPen> for LogPenEx {
     fn from(v: crate::parser::LogPen) -> Self {
         Self {
-            pen_style: crate::parser::PenStyleFlags::single(v.pen_style),
+            // GDI takes the width of these pens for logical units, although
+            // the specification demands PS_GEOMETRIC for that.
+            pen_style: crate::parser::PenStyleFlags::from_raw(
+                v.pen_style as u32
+                    | crate::parser::PenStyle::PS_GEOMETRIC as u32,
+            ),
             width: v.width.x.unsigned_abs(),
             brush: LogPenExBrush::Solid { color_ref: v.color_ref },
             num_style_entries: 0,
