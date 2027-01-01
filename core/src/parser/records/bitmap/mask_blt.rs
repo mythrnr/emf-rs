@@ -129,7 +129,9 @@ impl EMR_MASKBLT {
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
         use crate::parser::records::{
-            bitmap::{read_color_usage, read_optional_bitmap},
+            bitmap::{
+                check_bitmap_lengths, read_color_usage, read_optional_bitmap,
+            },
             consume_remaining_bytes, read_field, read_with,
         };
 
@@ -164,21 +166,12 @@ impl EMR_MASKBLT {
         let off_bits_mask = read_field(buf, &mut size)?;
         let cb_bits_mask: u32 = read_field(buf, &mut size)?;
 
-        // Defense in depth: reject byte-count fields that exceed the
-        // record-size cap before they reach
-        // `read_bytes_field`.
-        for (name, n) in [
+        check_bitmap_lengths(&[
             ("cb_bmi_src", cb_bmi_src),
             ("cb_bits_src", cb_bits_src),
             ("cb_bmi_mask", cb_bmi_mask),
             ("cb_bits_mask", cb_bits_mask),
-        ] {
-            crate::parser::ParseError::expect_le(
-                name,
-                n,
-                crate::parser::MAX_RECORD_BYTES,
-            )?;
-        }
+        ])?;
 
         let (usage_src, bmi_src, bits_src) = read_optional_bitmap(
             buf,

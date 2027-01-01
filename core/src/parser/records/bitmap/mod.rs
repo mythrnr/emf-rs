@@ -55,6 +55,20 @@ fn read_color_usage<R: crate::Read>(
     Ok(crate::parser::DIBColors::from_repr(value))
 }
 
+/// Rejects the lengths of parts of bitmaps, given by the names of their
+/// fields, that no record can hold.
+fn check_bitmap_lengths(
+    lengths: &[(&'static str, u32)],
+) -> Result<(), crate::parser::ParseError> {
+    lengths.iter().try_for_each(|(field, len)| {
+        crate::parser::ParseError::expect_le(
+            field,
+            *len,
+            crate::parser::MAX_RECORD_BYTES,
+        )
+    })
+}
+
 /// Reads the header with the colors and the pixels of a bitmap, each of which
 /// is given by its offset from the start of the record and its length. Returns
 /// them behind the usage of the colors that the record holds.

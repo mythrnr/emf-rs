@@ -1002,7 +1002,8 @@ impl SVGPlayer {
     }
 
     /// Returns the area of the device that the destination of `block` covers.
-    /// The transform has to be axis-aligned.
+    /// The transform has to be axis-aligned. One that is not finite covers no
+    /// area, and gets one that is valid in an SVG.
     fn block_area(&self, block: &Block) -> Area {
         self.context
             .transform_rect(block.destination())
