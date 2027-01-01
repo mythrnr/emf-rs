@@ -252,6 +252,41 @@ struct RecordingPlayer {
 }
 
 impl emf_core::converter::Player for RecordingPlayer {
+    fn create_dib_pattern_brush_pt(
+        mut self,
+        record_number: usize,
+        _record: emf_core::parser::EMR_CREATEDIBPATTERNBRUSHPT,
+    ) -> Result<Self, emf_core::converter::PlayError> {
+        self.events.push(format!("create:{record_number}"));
+
+        Ok(self)
+    }
+
+    fn create_mono_brush(
+        mut self,
+        record_number: usize,
+        _record: emf_core::parser::EMR_CREATEMONOBRUSH,
+    ) -> Result<Self, emf_core::converter::PlayError> {
+        self.events.push(format!("create:{record_number}"));
+
+        Ok(self)
+    }
+
+    fn delete_object(
+        mut self,
+        record_number: usize,
+        record: emf_core::parser::EMR_DELETEOBJECT,
+    ) -> Result<Self, emf_core::converter::PlayError> {
+        self.events.push(format!(
+            "delete:{record_number} {:?} of {} bytes, index {}",
+            record.record_type,
+            record.size.byte_count(),
+            record.in_object,
+        ));
+
+        Ok(self)
+    }
+
     fn generate(self) -> Result<Vec<u8>, emf_core::converter::PlayError> {
         Ok(self.events.join(",").into_bytes())
     }
@@ -287,6 +322,33 @@ fn convert_drives_player_default_handlers() {
         String::from_utf8(output).expect("output is not UTF-8"),
         "rectangle:1",
     );
+}
+
+#[test]
+fn a_brush_that_gdi_cannot_create_deletes_the_object_with_its_index() {
+    const EMR_CREATEMONOBRUSH: u32 = 0x0000_005D;
+    const EMR_CREATEDIBPATTERNBRUSHPT: u32 = 0x0000_005E;
+    const UNKNOWN_USAGE: i32 = 3;
+
+    for record_type in [EMR_CREATEMONOBRUSH, EMR_CREATEDIBPATTERNBRUSHPT] {
+        let data = emf_binary(100, 100, &[
+            crate::support::record(record_type, &[7, UNKNOWN_USAGE]),
+            crate::support::record(crate::support::EMR_EOF, &[0, 0]),
+        ]);
+
+        let output = emf_core::converter::convert(
+            data.as_slice(),
+            RecordingPlayer { events: Vec::new() },
+            emf_core::wmf_core::converter::SVGPlayer::new(),
+        )
+        .expect("conversion failed");
+
+        assert_eq!(
+            String::from_utf8(output).expect("output is not UTF-8"),
+            "delete:1 EMR_DELETEOBJECT of 16 bytes, index 7",
+            "{record_type:#X}",
+        );
+    }
 }
 
 /// Generates a handler that fails for each `(method, record type)` pair.

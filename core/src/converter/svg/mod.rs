@@ -1288,7 +1288,8 @@ impl SVGPlayer {
     /// object table, which can also stand for a stock object. Without a
     /// brush there, GDI draws nothing.
     fn fill_at(&mut self, index: u32) -> Option<String> {
-        if let Ok(GraphicsObject::Brush(brush)) = self.graphics_object(index) {
+        if let Some(GraphicsObject::Brush(brush)) = self.graphics_object(index)
+        {
             return Some(self.fill_with(&brush));
         }
 
@@ -1299,21 +1300,17 @@ impl SVGPlayer {
 
     /// Returns the object at `index` of the object table, which can also
     /// stand for a stock object.
-    fn graphics_object(&self, index: u32) -> Result<GraphicsObject, PlayError> {
+    fn graphics_object(&self, index: u32) -> Option<GraphicsObject> {
         match self.emf_object_table.get(index as usize) {
-            GraphicsObject::Null => StockObject::from_repr(index)
-                .map(|stock_object| {
+            GraphicsObject::Null => {
+                StockObject::from_repr(index).map(|stock_object| {
                     GraphicsObject::from(
                         &self.selected_emf_object,
                         stock_object,
                     )
                 })
-                .ok_or_else(|| {
-                    PlayError::invalid_record(format!(
-                        "stock object is not found: index={index}",
-                    ))
-                }),
-            object => Ok(object.clone()),
+            }
+            object => Some(object.clone()),
         }
     }
 
@@ -1484,6 +1481,16 @@ impl crate::converter::Player for SVGPlayer {
         ) else {
             return Ok(self);
         };
+        let has_alpha = alpha_format == AC_SRC_ALPHA;
+
+        if has_alpha && !bitmap::is_bgra(&dib) {
+            info!(
+                "EMR_ALPHABLEND is skipped because its bitmap has no alpha \
+                 channel.",
+            );
+            return Ok(self);
+        }
+
         let source = bitmap::transform_blended_source(
             &record.x_form_src,
             &Self::rect_of_size(
@@ -1510,8 +1517,7 @@ impl crate::converter::Player for SVGPlayer {
             ),
             &self.context,
         );
-        let picture =
-            bitmap::picture(dib, &block.source(), alpha_format == AC_SRC_ALPHA);
+        let picture = bitmap::picture(dib, &block.source(), has_alpha);
         let picture = if src_constant_alpha == u8::MAX {
             picture
         } else {
@@ -3553,10 +3559,8 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_SELECTOBJECT,
     ) -> Result<Self, PlayError> {
-        let emf_object = self.graphics_object(record.in_object)?;
-
-        match emf_object {
-            GraphicsObject::Brush(v) => {
+        match self.graphics_object(record.in_object) {
+            Some(GraphicsObject::Brush(v)) => {
                 self.selected_emf_object.brush = v;
             }
             // GraphicsObject::LogColorSpace(v) => {
@@ -3565,22 +3569,23 @@ impl crate::converter::Player for SVGPlayer {
             // GraphicsObject::LogColorSpaceW(v) => {
             //     self.selected_emf_object.color_space_w = v.into();
             // }
-            GraphicsObject::LogFont(v) => {
+            Some(GraphicsObject::LogFont(v)) => {
                 self.selected_emf_object.font = v;
             }
-            GraphicsObject::LogPalette(v) => {
+            Some(GraphicsObject::LogPalette(v)) => {
                 self.selected_emf_object.palette = v.into();
             }
-            GraphicsObject::LogPenEx(v) => {
+            Some(GraphicsObject::LogPenEx(v)) => {
                 self.selected_emf_object.pen = v;
             }
-            _ => {
-                return Err(PlayError::UnexpectedGraphicsObject {
-                    cause: format!(
-                        "unexpected graphics object is selected: \
-                         {emf_object:?}"
-                    ),
-                });
+            // GDI leaves the selected objects as they are then.
+            emf_object => {
+                info!(
+                    in_object = %record.in_object,
+                    ?emf_object,
+                    "EMR_SELECTOBJECT is skipped because there is no object \
+                     to select.",
+                );
             }
         }
 

@@ -3560,6 +3560,121 @@ fn with_param(mut record: Vec<u8>, index: usize, value: i32) -> Vec<u8> {
     record
 }
 
+#[test]
+fn a_brush_without_a_usable_bitmap_is_not_created() {
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+
+    for record_type in [EMR_CREATEDIBPATTERNBRUSHPT, EMR_CREATEMONOBRUSH] {
+        let create = || create_pattern(record_type, 0, &[0x00FF_0000, 0xFF]);
+
+        // (description, record that creates the brush, whether it is usable)
+        let cases = [
+            ("Usable", create(), true),
+            ("Unknown Usage", with_param(create(), 1, 3), false),
+            // No header has this size.
+            ("Unknown header", with_param(create(), 6, 7), false),
+            // The header would be longer than the record.
+            ("Cut off header", with_param(create(), 6, 124), false),
+            ("Unknown BitCount", with_param(create(), 9, 1 | (3 << 16)), false),
+        ];
+
+        for (desc, create, is_usable) in cases {
+            let svg = draw(vec![
+                record(EMR_SELECTOBJECT, &[GRAY_BRUSH]),
+                create,
+                record(EMR_SELECTOBJECT, &[1]),
+                record(EMR_RECTANGLE, &[10, 10, 50, 50]),
+            ]);
+            let fill = attributes(&svg, "fill");
+
+            // The brush that was selected before stays.
+            assert_eq!(
+                fill.last().is_some_and(|v| *v == "#808080"),
+                !is_usable,
+                "{record_type:#X}, {desc}: {svg}",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_brush_that_is_not_created_replaces_the_object_with_its_index() {
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+
+    for record_type in [EMR_CREATEDIBPATTERNBRUSHPT, EMR_CREATEMONOBRUSH] {
+        let create = create_pattern(record_type, 0, &[0x00FF_0000, 0xFF]);
+        let svg = draw(vec![
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0x00FF_0000, 0]),
+            record(EMR_SELECTOBJECT, &[GRAY_BRUSH]),
+            with_param(create, 1, 3), // Unknown Usage
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_RECTANGLE, &[10, 10, 50, 50]),
+        ]);
+
+        assert_eq!(
+            attributes(&svg, "fill").last(),
+            Some(&"#808080"),
+            "{record_type:#X}: {svg}",
+        );
+    }
+}
+
+#[test]
+fn a_pen_does_not_need_a_usable_bitmap() {
+    let create = |header_size: i32| {
+        // ihPen, offBmi, cbBmi, offBits, cbBits
+        let mut params = vec![1, 52, 40, 92, 4];
+        // A solid pen with a width of 3 in blue.
+        params.extend([0, 3, 0, 0x00FF_0000, 0, 0]);
+        params.extend([header_size, 1, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0]);
+        params.push(0x00FF_FFFF);
+        record(EMR_EXTCREATEPEN, &params)
+    };
+
+    // The header is valid, of an unknown size, or longer than the record.
+    for header_size in [40, 7, 124] {
+        let svg = draw(vec![
+            create(header_size),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_LINETO, &[3, 4]),
+        ]);
+
+        assert_eq!(attributes(&svg, "stroke"), ["#0000FF"], "{svg}");
+    }
+}
+
+#[test]
+fn only_an_object_replaces_the_selected_one() {
+    const WHITE_BRUSH: i32 = i32::MIN;
+    const GRAY_BRUSH: i32 = i32::MIN + 2;
+
+    let create = || record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0x00FF_0000, 0]);
+
+    // (description, records, index of the object, color of the rectangle)
+    let cases = [
+        ("A brush", vec![create()], 1, "#0000FF"),
+        ("A stock object", vec![], WHITE_BRUSH, "#FFFFFF"),
+        ("No object", vec![], 1, "#808080"),
+        (
+            "A deleted object",
+            vec![create(), record(EMR_DELETEOBJECT, &[1])],
+            1,
+            "#808080",
+        ),
+        ("An object beyond the table", vec![], 0xFFFF, "#808080"),
+        ("An unknown stock object", vec![], WHITE_BRUSH + 0x20, "#808080"),
+    ];
+
+    for (desc, mut records, index, expected) in cases {
+        records.push(record(EMR_SELECTOBJECT, &[GRAY_BRUSH]));
+        records.push(record(EMR_SELECTOBJECT, &[index]));
+        records.push(record(EMR_RECTANGLE, &[10, 10, 50, 50]));
+        let svg = draw(records);
+
+        assert_eq!(attributes(&svg, "fill"), [expected], "{desc}: {svg}");
+    }
+}
+
 /// GDI files imitate translucent brushes with raster operations.
 #[test]
 fn a_masked_pattern_between_two_inversions_is_translucent() {
@@ -3854,6 +3969,7 @@ fn transformed_16_bit_points_can_exceed_16_bits() {
     );
 }
 
+/// GDI fails to blend any other bitmap by its alpha channel.
 #[test]
 fn only_pixels_of_bgra_have_an_alpha_channel() {
     const OPAQUE: i32 = 0x00FF_0000;
@@ -3884,14 +4000,14 @@ fn only_pixels_of_bgra_have_an_alpha_channel() {
             params.extend([0x4080_0000, 0x4000_0080]);
             let svg = draw(vec![record(EMR_ALPHABLEND, &params)]);
 
-            decode_bitmap(attributes(&svg, "href")[0])
+            attributes(&svg, "href").first().map(|v| decode_bitmap(v))
         };
+        let opaque = bitmap(OPAQUE);
+        let with_alpha = bitmap(OPAQUE | AC_SRC_ALPHA);
 
-        assert_eq!(
-            bitmap(OPAQUE | AC_SRC_ALPHA) != bitmap(OPAQUE),
-            has_alpha,
-            "{desc}",
-        );
+        assert!(opaque.is_some(), "{desc}");
+        assert_eq!(with_alpha.is_some(), has_alpha, "{desc}");
+        assert_ne!(with_alpha, opaque, "{desc}");
     }
 }
 

@@ -172,6 +172,24 @@ fn malformed_records_are_rejected_without_a_panic() {
             expected: Expected::PlayError,
         },
         TestCase {
+            desc: "Unusable EMR_CREATEMONOBRUSH past the object table",
+            records: vec![{
+                let mut params = pattern_brush_params(2);
+                params[1] = 3; // Unknown Usage
+                record(EMR_CREATEMONOBRUSH, &params)
+            }],
+            expected: Expected::PlayError,
+        },
+        TestCase {
+            desc: "Unusable EMR_CREATEDIBPATTERNBRUSHPT past the object table",
+            records: vec![{
+                let mut params = pattern_brush_params(2);
+                params[1] = 3; // Unknown Usage
+                record(EMR_CREATEDIBPATTERNBRUSHPT, &params)
+            }],
+            expected: Expected::PlayError,
+        },
+        TestCase {
             desc: "EMR_EXTCREATEFONTINDIRECTW past the object table",
             records: vec![record(EMR_EXTCREATEFONTINDIRECTW, &font_params(2))],
             expected: Expected::PlayError,
@@ -202,15 +220,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 record(EMR_CREATEMONOBRUSH, &params)
             }],
             expected: Expected::ParseError,
-        },
-        TestCase {
-            desc: "EMR_SELECTOBJECT of a deleted object",
-            records: vec![
-                record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0, 0]),
-                record(EMR_DELETEOBJECT, &[1]),
-                record(EMR_SELECTOBJECT, &[1]),
-            ],
-            expected: Expected::PlayError,
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTW with offString before the string",
@@ -441,10 +450,6 @@ fn files_that_end_inside_a_record_are_rejected() {
         (
             "EMR_SETICMPROFILEA without cbData",
             record(EMR_SETICMPROFILEA, &[0, 1]),
-        ),
-        (
-            "EMR_CREATEMONOBRUSH inside BmiSrc",
-            record(EMR_CREATEMONOBRUSH, &pattern_brush_params(1)[..10]),
         ),
     ];
 

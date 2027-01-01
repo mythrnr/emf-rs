@@ -203,7 +203,8 @@ fn shown_area(dib: &DeviceIndependentBitmap, source: &Area) -> Area {
 /// Returns the node that draws the part of `dib` within `source`, which is
 /// in pixels from the top left corner. The caller has to give it a size.
 ///
-/// With `has_alpha`, the pixels are blended by their alpha channel.
+/// With `has_alpha`, the pixels are blended by their alpha channel, which
+/// only those that [`is_bgra`] accepts have.
 pub(crate) fn picture(
     dib: DeviceIndependentBitmap,
     source: &Area,
@@ -508,7 +509,7 @@ pub(crate) fn brush_tile(brush: &PatternBrush, is_mask: bool) -> Node {
 }
 
 fn image(dib: DeviceIndependentBitmap, has_alpha: bool) -> Node {
-    let bitmap = if has_alpha && is_bgra(&dib) {
+    let bitmap = if has_alpha {
         encode_premultiplied_bgra(
             i32::try_from(dib.dib_header_info.width()).unwrap_or(i32::MAX),
             signed_height(&dib.dib_header_info),
@@ -605,7 +606,7 @@ fn set_height(header: &mut BitmapInfoHeader, height: u32) {
 }
 
 /// Whether the pixels of `dib` are made up of blue, green, red and alpha.
-fn is_bgra(dib: &DeviceIndependentBitmap) -> bool {
+pub(crate) fn is_bgra(dib: &DeviceIndependentBitmap) -> bool {
     dib.dib_header_info.bit_count() == BitCount::BI_BITCOUNT_6
         && channel_masks(dib) == Some(BGRA_MASKS)
 }

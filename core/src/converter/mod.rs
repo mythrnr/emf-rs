@@ -81,12 +81,32 @@ where
     P: crate::converter::Player,
     WP: wmf_core::converter::Player,
 {
+    /// Empties the entry of the object table for the object that `record`
+    /// would create, whose fields start with its index. GDI does the same
+    /// when it fails to create the object.
+    fn delete_uncreated(
+        player: P,
+        record_number: usize,
+        record: &[u8],
+        size: Size,
+    ) -> Result<P, ConvertError> {
+        let in_object =
+            crate::parser::records::read_field(&mut &record[..], &mut 0_usize)?;
+        let record = EMR_DELETEOBJECT {
+            record_type: RecordType::EMR_DELETEOBJECT,
+            size,
+            in_object,
+        };
+
+        Ok(player.delete_object(record_number, record)?)
+    }
+
     /// Whether a player receives the records of the type `record_type` even
     /// while it skips the EMF records.
     ///
     /// The object table has to stay complete, as an object is not bound to the
     /// part of the metafile that creates it: selecting an object that is
-    /// missing would make the conversion fail.
+    /// missing would leave the former one in its place.
     const fn is_always_played(record_type: RecordType) -> bool {
         matches!(
             record_type,
@@ -666,19 +686,39 @@ where
                         player.create_color_space_w(record_number, record)?;
                 }
                 RecordType::EMR_CREATEDIBPATTERNBRUSHPT => {
-                    let record = EMR_CREATEDIBPATTERNBRUSHPT::parse(
+                    let parsed = EMR_CREATEDIBPATTERNBRUSHPT::parse(
                         buf,
                         record_type,
                         size,
-                    )?;
+                    );
+                    let Some(record) = Self::skip_ignored(parsed)? else {
+                        player = Self::delete_uncreated(
+                            player,
+                            record_number,
+                            record,
+                            size,
+                        )?;
+
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player
                         .create_dib_pattern_brush_pt(record_number, record)?;
                 }
                 RecordType::EMR_CREATEMONOBRUSH => {
-                    let record =
-                        EMR_CREATEMONOBRUSH::parse(buf, record_type, size)?;
+                    let parsed =
+                        EMR_CREATEMONOBRUSH::parse(buf, record_type, size);
+                    let Some(record) = Self::skip_ignored(parsed)? else {
+                        player = Self::delete_uncreated(
+                            player,
+                            record_number,
+                            record,
+                            size,
+                        )?;
+
+                        continue;
+                    };
 
                     debug!(%record_number, ?record);
                     player = player.create_mono_brush(record_number, record)?;
@@ -1085,5 +1125,24 @@ where
         }
 
         Ok(player.generate()?)
+    }
+
+    /// Returns the parsed record, or `None` for one that GDI ignores: one that
+    /// creates a brush from a DIB with an unknown usage of the colors or a
+    /// header that is invalid or cut short.
+    fn skip_ignored<T>(
+        parsed: Result<T, ParseError>,
+    ) -> Result<Option<T>, ParseError> {
+        match parsed {
+            Err(
+                err @ (ParseError::UnexpectedEnumValue { .. }
+                | ParseError::WMFParseError { .. }),
+            ) => {
+                info!(%err, "a record that GDI ignores is skipped");
+
+                Ok(None)
+            }
+            parsed => parsed.map(Some),
+        }
     }
 }
