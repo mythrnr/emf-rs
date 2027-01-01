@@ -77,6 +77,7 @@ struct SavedContext {
     context: PlaybackDeviceContext,
     path: Data,
     path_end: Option<PointL>,
+    path_lacks_figures: bool,
     selected_emf_object: SelectedObject,
 }
 
@@ -97,6 +98,9 @@ pub struct SVGPlayer {
     // Where `path` ends, in logical coordinates. Nothing continues the path
     // from there once its figure is closed.
     path_end: Option<PointL>,
+    // Whether the path that GDI would have holds more than `path`, such as
+    // the outlines of characters.
+    path_lacks_figures: bool,
     // How many pattern brushes the metafile has created.
     pattern_brush_count: usize,
     // The definitions of the pattern brushes that have been used, by the id
@@ -125,6 +129,7 @@ impl Default for SVGPlayer {
             selected_emf_object: SelectedObject::default(),
             path: Data::new(),
             path_end: None,
+            path_lacks_figures: false,
             pattern_brush_count: 0,
             pattern_tiles: BTreeMap::new(),
             inversion: None,
@@ -551,18 +556,28 @@ impl SVGPlayer {
         self.path_end = None;
     }
 
+    /// Empties the path, and returns what it held.
+    fn clear_path(&mut self) -> Data {
+        self.path_lacks_figures = false;
+
+        core::mem::take(&mut self.path)
+    }
+
     /// Takes the path for a record that uses it up, or returns `None` when
     /// there is none. A path that is still under construction cannot be
     /// used, and stays as it is.
+    ///
+    /// The path of GDI is empty until it has a line or a curve: a position
+    /// alone does not add a point.
     fn take_path(&mut self) -> Option<Data> {
         if self.context.graphics_environment.drawing.path_bracket {
             info!("the path is not finished yet");
             return None;
         }
 
-        let path = core::mem::take(&mut self.path);
+        let path = self.clear_path();
 
-        (!path.is_empty()).then_some(path)
+        path.has_segments().then_some(path)
     }
 
     /// Returns the start of the figure of a record that draws from the
@@ -849,6 +864,10 @@ impl SVGPlayer {
     ) {
         if string.is_empty() {
             return;
+        }
+
+        if self.context.graphics_environment.drawing.path_bracket {
+            self.path_lacks_figures = true;
         }
 
         let font = &self.selected_emf_object.font;
@@ -1839,12 +1858,14 @@ impl crate::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
+        let lacks_figures = self.path_lacks_figures;
         let Some(path) = self.take_path() else {
-            // Not every record extends a path yet. Clipping with one that is
-            // empty for that reason would hide everything that follows.
             info!("EMR_SELECTCLIPPATH is skipped because the path is empty.");
 
-            if record.region_mode == RegionMode::RGN_COPY {
+            // GDI fails without a path, and the clip stays. It replaces the
+            // clip when only this player has no path. The former clip would
+            // then hide what the new one shows.
+            if lacks_figures && record.region_mode == RegionMode::RGN_COPY {
                 self.clip.reset();
             }
 
@@ -3656,7 +3677,7 @@ impl crate::converter::Player for SVGPlayer {
         record_number: usize,
         record: EMR_ABORTPATH,
     ) -> Result<Self, PlayError> {
-        self.path = Data::new();
+        self.clear_path();
         self.context.graphics_environment.drawing.path_bracket = false;
 
         Ok(self)
@@ -3674,7 +3695,7 @@ impl crate::converter::Player for SVGPlayer {
     ) -> Result<Self, PlayError> {
         // A path that has not been ended is discarded like any other one.
         self.context.graphics_environment.drawing.path_bracket = true;
-        self.path = Data::new();
+        self.clear_path();
 
         Ok(self)
     }
@@ -3893,6 +3914,7 @@ impl crate::converter::Player for SVGPlayer {
             self.context = saved.context;
             self.path = saved.path;
             self.path_end = saved.path_end;
+            self.path_lacks_figures = saved.path_lacks_figures;
             self.selected_emf_object = saved.selected_emf_object;
         }
 
@@ -3918,7 +3940,8 @@ impl crate::converter::Player for SVGPlayer {
 
         let copied_bytes =
             self.saved_path_bytes.saturating_add(self.path.len());
-        let path = if copied_bytes <= Self::MAX_SAVED_PATH_BYTES {
+        let is_path_saved = copied_bytes <= Self::MAX_SAVED_PATH_BYTES;
+        let path = if is_path_saved {
             self.saved_path_bytes = copied_bytes;
             self.path.clone()
         } else {
@@ -3931,6 +3954,7 @@ impl crate::converter::Player for SVGPlayer {
             context: self.context.clone(),
             path,
             path_end: self.path_end.clone(),
+            path_lacks_figures: self.path_lacks_figures || !is_path_saved,
             selected_emf_object: self.selected_emf_object.clone(),
         });
 
@@ -4545,6 +4569,10 @@ mod tests {
             assert_eq!(
                 player.context_stack[0].path.to_string(),
                 if is_saved { PATH } else { "" },
+                "{left}",
+            );
+            assert_eq!(
+                player.context_stack[0].path_lacks_figures, !is_saved,
                 "{left}",
             );
             // Each copy counts towards the limit.
