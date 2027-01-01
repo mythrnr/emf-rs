@@ -66,30 +66,32 @@ impl Node {
         self
     }
 
+    /// Whether `c` stays in the text and the attributes of a document. The
+    /// other characters would produce invalid SVG.
+    pub fn keeps(c: char) -> bool {
+        // The only control characters XML 1.0 permits are #x9 / #xA / #xD.
+        let is_control = matches!(
+            c,
+            '\x00'..='\x08' | '\x0B' | '\x0C' | '\x0E'..='\x1F',
+        );
+        // Unicode noncharacters that XML 1.0 forbids: U+FDD0-U+FDEF and
+        // U+xFFFE / U+xFFFF in each plane.
+        let is_nonchar = matches!(c, '\u{FDD0}'..='\u{FDEF}')
+            || (c as u32 & 0xFFFE) == 0xFFFE;
+
+        !is_control && !is_nonchar
+    }
+
     fn escape_text(value: impl ToString) -> String {
         let s = value.to_string();
         let mut out = String::with_capacity(s.len());
 
-        for c in s.chars() {
+        for c in s.chars().filter(|c| Self::keeps(*c)) {
             match c {
                 '&' => out.push_str("&amp;"),
                 '<' => out.push_str("&lt;"),
                 '>' => out.push_str("&gt;"),
-                // The only control characters XML 1.0 permits are
-                // #x9 / #xA / #xD; strip the rest because they would
-                // produce invalid SVG.
-                '\x00'..='\x08' | '\x0B' | '\x0C' | '\x0E'..='\x1F' => {}
-                _ => {
-                    // Strip Unicode noncharacters that XML 1.0 forbids:
-                    // U+FDD0-U+FDEF and U+xFFFE / U+xFFFF in each plane.
-                    let code = c as u32;
-                    let is_nonchar = (0xFDD0..=0xFDEF).contains(&code)
-                        || (code & 0xFFFE) == 0xFFFE;
-
-                    if !is_nonchar {
-                        out.push(c);
-                    }
-                }
+                _ => out.push(c),
             }
         }
 
@@ -285,5 +287,44 @@ impl From<&str> for Parameters {
 impl From<Vec<String>> for Parameters {
     fn from(v: Vec<String>) -> Self {
         Self(v.join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_that_xml_forbids_are_left_out() {
+        // (characters, whether they stay)
+        let cases = [
+            ("\u{0}\u{1}\u{8}", false),
+            ("\t\n", true),
+            ("\u{B}\u{C}", false),
+            ("\r", true),
+            ("\u{E}\u{1F}", false),
+            (" ", true),
+            ("\u{FDCF}", true),
+            ("\u{FDD0}\u{FDEF}", false),
+            ("\u{FDF0}\u{FFFD}", true),
+            ("\u{FFFE}\u{FFFF}", false),
+            ("\u{10000}", true),
+            ("\u{1FFFE}\u{1FFFF}", false),
+            ("\u{10FFFE}\u{10FFFF}", false),
+        ];
+
+        for (string, stays) in cases {
+            let expected = if stays { string } else { "" };
+
+            for c in string.chars() {
+                assert_eq!(Node::keeps(c), stays, "{c:?}");
+            }
+
+            assert_eq!(
+                Node::new_text(string).to_string(),
+                expected,
+                "{string:?}",
+            );
+        }
     }
 }

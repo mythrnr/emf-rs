@@ -15,6 +15,9 @@
     "wasm/dist",
     "wasm/dist-minimal"
   ],
+  "ignoreRegExpList": [
+    "\\\\u\\{[0-9A-F]+\\}"
+  ],
   "language": "en",
   "minWordLength": 4,
   "words": [
