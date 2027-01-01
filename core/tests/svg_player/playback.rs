@@ -4878,11 +4878,51 @@ fn what_follows_the_fields_of_a_record_is_ignored() {
 }
 
 #[test]
-fn half_of_a_surrogate_pair_in_text_is_replaced() {
-    let bytes = [0x00, 0xD8, b'i', 0];
-    let svg = draw(vec![poly_text(EMR_POLYTEXTOUTW, &[(1, 2, 2, &bytes)])]);
+fn text_is_drawn_without_spacing_or_half_of_a_character() {
+    // An offDx of zero, and a record that ends with the string
+    let without_spacing = |record: Vec<u8>, off_dx, string: &[u8]| {
+        let mut record = with_param(record, off_dx, 0);
+        record.truncate(8 + 4 * (off_dx + 1));
+        record.extend(string);
+        let size = u32::try_from(record.len()).expect("too long");
+        record[4..8].copy_from_slice(&size.to_le_bytes());
+        record
+    };
+    let ansi = || {
+        let mut text = text(1, 2);
+        text[..4].copy_from_slice(&EMR_EXTTEXTOUTA.to_le_bytes());
+        text
+    };
+    let poly = |record_type, string: &[u8]| {
+        poly_text(record_type, &[(1, 2, 2, string)])
+    };
 
-    assert_eq!(texts(&svg), [("1", "2", "\u{FFFD}i")], "{svg}");
+    // (description, record, text)
+    let cases = [
+        ("EMR_EXTTEXTOUTA", without_spacing(ansi(), 12, b"Hi\0\0"), "Hi"),
+        ("EMR_EXTTEXTOUTW", without_spacing(text(1, 2), 12, b"H\0i\0"), "Hi"),
+        (
+            "EMR_POLYTEXTOUTA",
+            without_spacing(poly(EMR_POLYTEXTOUTA, b"Hi"), 17, b"Hi\0\0"),
+            "Hi",
+        ),
+        (
+            "EMR_POLYTEXTOUTW",
+            without_spacing(poly(EMR_POLYTEXTOUTW, b"H\0i\0"), 17, b"H\0i\0"),
+            "Hi",
+        ),
+        (
+            "Half of a surrogate pair",
+            poly(EMR_POLYTEXTOUTW, &[0x00, 0xD8, b'i', 0]),
+            "\u{FFFD}i",
+        ),
+    ];
+
+    for (desc, record, expected) in cases {
+        let svg = draw(vec![record]);
+
+        assert_eq!(texts(&svg), [("1", "2", expected)], "{desc}: {svg}");
+    }
 }
 
 #[test]

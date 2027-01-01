@@ -112,11 +112,17 @@ impl EmrText {
         (Self::decode_ansi(&bytes, charset), bytes)
     }
 
-    /// The number of values in OutputDx.
+    /// The number of values in OutputDx, or `None` without that array. Some
+    /// programs write an offDx of zero for a string without spacing.
     fn dx_count(
+        off_dx: u32,
         chars: u32,
         options: crate::parser::ExtTextOutOptionsFlags,
-    ) -> usize {
+    ) -> Option<usize> {
+        if off_dx == 0 {
+            return None;
+        }
+
         // Compute in usize to avoid the u32-multiplication
         // overflow that would let a crafted `chars` near
         // MAX_TOTAL_POINTS wrap when ETO_PDY doubles the count.
@@ -127,7 +133,7 @@ impl EmrText {
                 1
             };
 
-        chars as usize * values_per_char
+        Some(chars as usize * values_per_char)
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(
@@ -208,20 +214,23 @@ impl EmrText {
             }
         };
 
-        let undefined_space2_len =
-            crate::parser::checked_gap(off_dx, offset + consumed_bytes)?;
-        discard_bytes_field(buf, &mut consumed_bytes, undefined_space2_len)?;
+        let mut dx_buffer: Vec<u32> = vec![];
 
-        let dx_buffer = {
-            let length = Self::dx_count(chars, options);
-            let mut values: Vec<u32> = bounded_vec(length);
+        if let Some(length) = Self::dx_count(off_dx, chars, options) {
+            let undefined_space2_len =
+                crate::parser::checked_gap(off_dx, offset + consumed_bytes)?;
+            discard_bytes_field(
+                buf,
+                &mut consumed_bytes,
+                undefined_space2_len,
+            )?;
+
+            dx_buffer = bounded_vec(length);
 
             for _ in 0..length {
-                values.push(read_field(buf, &mut consumed_bytes)?);
+                dx_buffer.push(read_field(buf, &mut consumed_bytes)?);
             }
-
-            values
-        };
+        }
 
         Ok((
             Self {
@@ -318,11 +327,12 @@ impl EmrText {
                 Self::decode_default(string.to_vec())
             };
 
-            let dx_buffer =
-                read_at(off_dx, Self::dx_count(chars, options) * 4)?
-                    .chunks_exact(4)
-                    .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-                    .collect();
+            let length =
+                Self::dx_count(off_dx, chars, options).unwrap_or_default();
+            let dx_buffer = read_at(off_dx, length * 4)?
+                .chunks_exact(4)
+                .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                .collect();
 
             objects.push(Self {
                 reference,
