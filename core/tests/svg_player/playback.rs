@@ -239,15 +239,20 @@ fn poly_text(record_type: u32, texts: &[(i32, i32, usize, &[u8])]) -> Vec<u8> {
     record(record_type, &params)
 }
 
-/// Returns the position and the content of each `text` element.
+/// Returns the position of the first character and the content of each `text`
+/// element.
 fn texts(svg: &str) -> Vec<(&str, &str, &str)> {
+    let first = |tag, name| {
+        attributes(tag, name)[0].split(' ').next().unwrap_or_default()
+    };
+
     svg.split("<text")
         .skip(1)
         .map(|rest| {
             let (tag, content) = rest.split_once('>').expect("broken element");
             let content = content.split('<').next().unwrap_or_default();
 
-            (attributes(tag, "x")[0], attributes(tag, "y")[0], content)
+            (first(tag, "x"), first(tag, "y"), content)
         })
         .collect()
 }
@@ -1461,7 +1466,7 @@ fn a_pattern_covers_only_the_outlines_of_the_text_of_a_path() {
     ]);
     let (_, drawing) = svg.split_once("</defs>").unwrap();
 
-    assert_eq!(clip_path(&svg, drawing), simple("text 1 2"), "{svg}");
+    assert_eq!(clip_path(&svg, drawing), simple("text 1 6 2"), "{svg}");
     assert_eq!(area(drawing), ["-100", "-100", "300", "300"], "{svg}");
 }
 
@@ -2933,7 +2938,7 @@ fn text_follows_the_transform() {
                         "{desc}",
                     );
                     assert!(!svg.contains("matrix"), "{desc}");
-                    assert_ne!(attributes(&svg, "x"), ["0"], "{desc}");
+                    assert_ne!(texts(&svg)[0].0, "0", "{desc}");
                     continue;
                 };
 
@@ -2942,8 +2947,7 @@ fn text_follows_the_transform() {
                     [format!("{matrix} {turn}").trim_end()],
                     "{desc}",
                 );
-                assert_eq!(attributes(&svg, "x"), ["0"], "{desc}");
-                assert_eq!(attributes(&svg, "y"), ["0"], "{desc}");
+                assert_eq!(texts(&svg), [("0", "0", "Hi")], "{desc}");
             }
         }
     }
@@ -2978,14 +2982,27 @@ fn the_text_alignment_determines_the_anchor() {
     ];
 
     for (alignment, anchor, baseline) in cases {
-        let svg =
-            draw(vec![record(EMR_SETTEXTALIGN, &[alignment]), text(7, 9)]);
+        let svg = draw(vec![
+            record(EMR_SETTEXTALIGN, &[alignment]),
+            text_with_spacing(GM_COMPATIBLE, 0, &[]),
+        ]);
 
         assert_eq!(attributes(&svg, "text-anchor"), [anchor], "{alignment}");
         assert_eq!(
             attributes(&svg, "dominant-baseline"),
             [baseline],
             "{alignment}",
+        );
+
+        let svg = draw(vec![
+            record(EMR_SETTEXTALIGN, &[alignment]),
+            text_with_spacing(GM_COMPATIBLE, 0, &[5, 6]),
+        ]);
+
+        assert_eq!(
+            attributes(&svg, "dominant-baseline"),
+            [baseline],
+            "{alignment}, with spacing",
         );
     }
 }
@@ -3000,6 +3017,385 @@ fn text_with_spacing(mode: i32, options: i32, spacing: &[i32]) -> Vec<u8> {
 }
 
 #[test]
+fn the_spacing_places_each_character() {
+    const ETO_PDY: i32 = 0x2000;
+    const TA_RIGHT: i32 = 0x02;
+    const TA_CENTER: i32 = 0x06;
+    const SPACING: &[i32] = &[5, 6];
+    // Each character goes to the right, and then up.
+    const SPACING_UP: &[i32] = &[5, 1, 6, 2];
+    const BOTH: &[i32] = &[GM_COMPATIBLE, GM_ADVANCED];
+
+    let aligned = |alignment| vec![record(EMR_SETTEXTALIGN, &[alignment])];
+    let viewport = |x, y| {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETVIEWPORTEXTEX, &[x, y]),
+        ]
+    };
+    let x_left = || {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[-100, 100]),
+            record(EMR_SETVIEWPORTORGEX, &[100, 0]),
+        ]
+    };
+    let upside_down_and_wider = || {
+        vec![
+            record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+            record(EMR_SETWINDOWEXTEX, &[100, -100]),
+            record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+            record(EMR_SETVIEWPORTEXTEX, &[200, 100]),
+        ]
+    };
+    let turned = |mut records: Vec<Vec<u8>>, angle| {
+        records.extend([
+            create_font(-20, angle, angle),
+            record(EMR_SELECTOBJECT, &[1]),
+        ]);
+        records
+    };
+    let doubled = ROTATION.map(|v| v * 2.0);
+
+    // Text at (7, 9).
+    // (description, records, graphics modes, options, spacing, x, y)
+    let cases = [
+        ("Left", vec![], BOTH, 0, SPACING, "7 12", "9"),
+        ("Right", aligned(TA_RIGHT), BOTH, 0, SPACING, "-4 1", "9"),
+        ("Center", aligned(TA_CENTER), BOTH, 0, SPACING, "1.5 6.5", "9"),
+        ("Backwards", vec![], BOTH, 0, &[-5, 6], "7 2", "9"),
+        ("Upwards", vec![], BOTH, ETO_PDY, SPACING_UP, "7 12", "9 8"),
+        (
+            "Right, upwards",
+            aligned(TA_RIGHT),
+            BOTH,
+            ETO_PDY,
+            SPACING_UP,
+            "-4 1",
+            "12 11",
+        ),
+        (
+            "Center, upwards",
+            aligned(TA_CENTER),
+            BOTH,
+            ETO_PDY,
+            SPACING_UP,
+            "1.5 6.5",
+            "10.5 9.5",
+        ),
+        (
+            "Enlarged",
+            viewport(200, 300),
+            BOTH,
+            ETO_PDY,
+            SPACING_UP,
+            "14 24",
+            "27 24",
+        ),
+        // The reference point is at (2.31, 2.97), and the second character
+        // 1.65 behind it.
+        ("Reduced", viewport(33, 33), BOTH, 0, SPACING, "2 3.65", "3"),
+        // 1.666... behind the reference point
+        (
+            "Reduced to a third",
+            vec![
+                record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+                record(EMR_SETWINDOWEXTEX, &[300, 300]),
+            ],
+            BOTH,
+            0,
+            SPACING,
+            "2 3.67",
+            "3",
+        ),
+        // The transform of these has the position.
+        ("Rotated", vec![set_world(ROTATION)], BOTH, 0, SPACING, "0 5", "0"),
+        (
+            "Rotated, enlarged",
+            vec![set_world(doubled)],
+            BOTH,
+            ETO_PDY,
+            SPACING_UP,
+            "0 10",
+            "0 -2",
+        ),
+        (
+            "x axis to the left",
+            x_left(),
+            &[GM_COMPATIBLE],
+            0,
+            SPACING,
+            "93 98",
+            "9",
+        ),
+        (
+            "x axis to the left, mirrored",
+            x_left(),
+            &[GM_ADVANCED],
+            0,
+            SPACING,
+            "0 5",
+            "0",
+        ),
+        (
+            "Turned",
+            turned(vec![], 900),
+            BOTH,
+            ETO_PDY,
+            SPACING_UP,
+            "7 12",
+            "9 8",
+        ),
+        (
+            "Turned on a page that is upside down",
+            turned(
+                vec![
+                    record(EMR_SETMAPMODE, &[MM_ANISOTROPIC]),
+                    record(EMR_SETWINDOWEXTEX, &[100, -100]),
+                    record(EMR_SETVIEWPORTORGEX, &[0, 100]),
+                ],
+                900,
+            ),
+            &[GM_COMPATIBLE],
+            ETO_PDY,
+            SPACING_UP,
+            "7 12",
+            "91 90",
+        ),
+        (
+            "Upside down and wider",
+            upside_down_and_wider(),
+            &[GM_COMPATIBLE],
+            ETO_PDY,
+            SPACING_UP,
+            "14 24",
+            "91 90",
+        ),
+        // The transform mirrors the text, and has all but its scale, which is
+        // the square root of two.
+        (
+            "Upside down and wider, mirrored",
+            upside_down_and_wider(),
+            &[GM_ADVANCED],
+            ETO_PDY,
+            SPACING_UP,
+            "0 7.07",
+            "0 -1.41",
+        ),
+        // The baseline points up, where a unit is one pixel. A unit to its
+        // left is two pixels.
+        (
+            "Turned, wider",
+            turned(viewport(200, 100), 900),
+            BOTH,
+            ETO_PDY,
+            SPACING_UP,
+            "14 19",
+            "9 7",
+        ),
+        // On the wider page, the baseline leaves the 45 degrees at which the
+        // characters are drawn.
+        (
+            "Turned halfway, wider",
+            turned(viewport(200, 100), 450),
+            BOTH,
+            ETO_PDY,
+            SPACING_UP,
+            "14 21",
+            "9 10",
+        ),
+        (
+            "Too far",
+            viewport(200, 200),
+            BOTH,
+            0,
+            &[i32::MAX, 0],
+            "14 2147483647",
+            "18",
+        ),
+        (
+            "Too far back",
+            viewport(200, 200),
+            BOTH,
+            0,
+            &[i32::MIN, 0],
+            "14 -2147483648",
+            "18",
+        ),
+    ];
+
+    for (desc, records, modes, options, spacing, x, y) in cases {
+        for mode in modes {
+            let mut records = records.clone();
+            records.push(text_with_spacing(*mode, options, spacing));
+            let svg = draw(records);
+            let desc = format!("{desc}, mode {mode}: {svg}");
+
+            assert_eq!(attributes(&svg, "x"), [x], "{desc}");
+            assert_eq!(attributes(&svg, "y"), [y], "{desc}");
+            assert_eq!(attributes(&svg, "text-anchor"), ["start"], "{desc}");
+        }
+    }
+}
+
+#[test]
+fn a_character_of_two_bytes_gets_a_single_place() {
+    const SHIFTJIS_CHARSET: u8 = 0x80;
+
+    let mut font = vec![1, -20, 0, 0, 0, 400];
+    font.extend(packed(&[0, 0, 0, SHIFTJIS_CHARSET]));
+    font.resize(81, 0);
+    let svg = draw(vec![
+        record(EMR_EXTCREATEFONTINDIRECTW, &font),
+        record(EMR_SELECTOBJECT, &[1]),
+        poly_text(EMR_POLYTEXTOUTA, &[(7, 9, 3, b"\x82\xA0A")]),
+    ]);
+
+    assert_eq!(attributes(&svg, "x"), ["7 17"], "{svg}");
+    assert_eq!(texts(&svg), [("7", "9", "\u{3042}A")], "{svg}");
+}
+
+/// Draws `string`, whose units of UTF-16 are five logical units apart, at
+/// (7, 9).
+fn evenly_spaced_text(string: &str) -> Vec<u8> {
+    let bytes = utf16(string);
+
+    poly_text(EMR_POLYTEXTOUTW, &[(7, 9, bytes.len() / 2, &bytes)])
+}
+
+#[test]
+fn strings_whose_characters_depend_on_each_other_are_drawn_as_a_whole() {
+    // (string, whether each character gets a place)
+    let cases = [
+        ("Hi", true),
+        ("\u{65E5}\u{672C}", true),
+        // Combining marks
+        ("e\u{2FF}", true),
+        ("e\u{300}", false),
+        ("e\u{36F}", false),
+        ("e\u{370}", true),
+        // Hebrew, Arabic, Devanagari, Thai and other scripts
+        ("a\u{58F}", true),
+        ("a\u{590}", false),
+        ("\u{5E9}\u{5DC}", false),
+        ("\u{627}\u{644}", false),
+        ("\u{915}\u{93F}", false),
+        ("\u{E01}\u{E33}", false),
+        ("a\u{109F}", false),
+        ("a\u{10A0}", true),
+        ("a\u{177F}", true),
+        ("a\u{1780}", false),
+        ("a\u{18AF}", false),
+        ("a\u{18B0}", true),
+        ("a\u{18FF}", true),
+        ("a\u{1900}", false),
+        ("\u{1B13}\u{1B3E}", false),
+        ("a\u{1CFF}", false),
+        ("a\u{1D00}", true),
+        ("a\u{A7FF}", true),
+        ("a\u{A800}", false),
+        ("\u{A98F}\u{A9BA}", false),
+        ("a\u{ABFF}", false),
+        // Parts of Korean syllables, and whole ones
+        ("a\u{10FF}", true),
+        ("a\u{1100}", false),
+        ("\u{1112}\u{1161}\u{11AB}", false),
+        ("a\u{11FF}", false),
+        ("a\u{1200}", true),
+        ("a\u{AC00}", true),
+        ("\u{D55C}\u{AE00}", true),
+        ("a\u{D7AF}", true),
+        ("a\u{D7B0}", false),
+        ("a\u{D7FF}", false),
+        ("a\u{E000}", true),
+        // Characters that control the others
+        ("a\u{200A}", true),
+        ("a\u{200B}", false),
+        ("a\u{200F}", false),
+        ("a\u{2010}", true),
+        ("a\u{2029}", true),
+        ("a\u{202A}", false),
+        ("a\u{202E}", false),
+        ("a\u{202F}", true),
+        ("a\u{205F}", true),
+        ("a\u{2060}", false),
+        ("a\u{206F}", false),
+        ("a\u{2070}", true),
+        // Presentation forms and variations
+        ("a\u{FB1C}", true),
+        ("a\u{FB1D}", false),
+        ("a\u{FDCF}", false),
+        ("a\u{FDFF}", false),
+        ("a\u{FE00}", false),
+        ("a\u{FE0F}", false),
+        ("a\u{FE10}", true),
+        ("a\u{FE1F}", true),
+        ("a\u{FE20}", false),
+        ("a\u{FE2F}", false),
+        ("a\u{FE30}", true),
+        ("a\u{FE6F}", true),
+        ("a\u{FE70}", false),
+        ("a\u{FEFF}", false),
+        ("a\u{FF00}", true),
+        // Two units of UTF-16
+        ("a\u{10000}", false),
+        ("a\u{1F600}", false),
+    ];
+
+    for (string, is_placed) in cases {
+        let svg = draw(vec![
+            record(EMR_SETTEXTALIGN, &[2]),
+            evenly_spaced_text(string),
+        ]);
+        let (x, anchor) =
+            if is_placed { ("-3 2", "start") } else { ("7", "end") };
+
+        assert_eq!(attributes(&svg, "x"), [x], "{string:?}: {svg}");
+        assert_eq!(attributes(&svg, "text-anchor"), [anchor], "{string:?}");
+    }
+
+    // A line below or through the text would have gaps between characters.
+    for (underline, strike_out) in [(1, 0), (0, 1)] {
+        let mut font = vec![1, -20, 0, 0, 0, 400];
+        font.extend(packed(&[0, underline, strike_out, 0]));
+        font.resize(81, 0);
+        let svg = draw(vec![
+            record(EMR_EXTCREATEFONTINDIRECTW, &font),
+            record(EMR_SELECTOBJECT, &[1]),
+            evenly_spaced_text("Hi"),
+        ]);
+
+        assert_eq!(attributes(&svg, "x"), ["7"], "{svg}");
+    }
+}
+
+#[test]
+fn characters_that_an_svg_leaves_out_keep_the_places_of_the_others() {
+    // (string, content, x, xml:space)
+    let cases: [(&str, &str, &str, &[&str]); 10] = [
+        ("a b", "a b", "7 12 17", &[]),
+        ("ab ", "ab ", "7 12 17", &[]),
+        (" ab", " ab", "7 12 17", &["preserve"]),
+        ("a  b", "a  b", "7 12 17 22", &["preserve"]),
+        ("a\tb", "a b", "7 12 17", &[]),
+        ("a\r\nb", "a  b", "7 12 17 22", &["preserve"]),
+        ("a\u{1}b", "ab", "7 17", &[]),
+        ("\0a\u{FFFE}b", "ab", "12 22", &[]),
+        ("\0a\u{FFFF}b", "ab", "12 22", &[]),
+        // No character is left that could have a place.
+        ("\0\u{1}", "", "7", &[]),
+    ];
+
+    for (string, content, x, space) in cases {
+        let svg = draw(vec![evenly_spaced_text(string)]);
+
+        assert_eq!(texts(&svg)[0].2, content, "{string:?}: {svg}");
+        assert_eq!(attributes(&svg, "x"), [x], "{string:?}: {svg}");
+        assert_eq!(attributes(&svg, "xml:space"), space, "{string:?}: {svg}");
+    }
+}
+
+#[test]
 fn text_moves_the_current_position_when_its_alignment_asks_for_it() {
     const ETO_PDY: i32 = 0x2000;
     const TA_UPDATECP: i32 = 0x01;
@@ -3009,6 +3405,8 @@ fn text_moves_the_current_position_when_its_alignment_asks_for_it() {
     const SPACING: &[i32] = &[5, 6];
     // Each character goes to the right, and then up.
     const SPACING_UP: &[i32] = &[5, 1, 6, 2];
+    // Position of text that starts at its reference point.
+    const LEFT: (&str, &str) = ("40", "30");
 
     let flipped = |x, y| {
         vec![
@@ -3033,25 +3431,51 @@ fn text_moves_the_current_position_when_its_alignment_asks_for_it() {
         draw(records)
     };
 
-    // (description, alignment, escapement, options, spacing, position behind
-    // the text)
+    // (description, alignment, escapement, options, spacing, position of the
+    // text, position behind it)
     let alignments = [
-        ("Left", TA_UPDATECP, 0, 0, SPACING, "51 30"),
-        ("Baseline", TA_UPDATECP | TA_BASELINE, 0, 0, SPACING, "51 30"),
-        ("Right", TA_UPDATECP | TA_RIGHT, 0, 0, SPACING, "29 30"),
-        ("Center", TA_UPDATECP | TA_CENTER, 0, 0, SPACING, "40 30"),
-        ("Backwards", TA_UPDATECP, 0, 0, &[5, -6], "39 30"),
-        ("Without spacing", TA_UPDATECP, 0, 0, &[], "40 30"),
-        ("Upwards", TA_UPDATECP, 0, ETO_PDY, SPACING_UP, "51 27"),
-        ("Right, upwards", 0x03, 0, ETO_PDY, SPACING_UP, "29 33"),
-        ("Quarter turn", TA_UPDATECP, 900, 0, SPACING, "40 19"),
-        ("Turned, upwards", TA_UPDATECP, 900, ETO_PDY, SPACING_UP, "37 19"),
+        ("Left", TA_UPDATECP, 0, 0, SPACING, LEFT, "51 30"),
+        ("Baseline", TA_UPDATECP | TA_BASELINE, 0, 0, SPACING, LEFT, "51 30"),
+        ("Right", TA_UPDATECP | TA_RIGHT, 0, 0, SPACING, ("29", "30"), "29 30"),
+        (
+            "Center",
+            TA_UPDATECP | TA_CENTER,
+            0,
+            0,
+            SPACING,
+            ("34.5", "30"),
+            "40 30",
+        ),
+        ("Backwards", TA_UPDATECP, 0, 0, &[5, -6], LEFT, "39 30"),
+        ("Without spacing", TA_UPDATECP, 0, 0, &[], LEFT, "40 30"),
+        ("Upwards", TA_UPDATECP, 0, ETO_PDY, SPACING_UP, LEFT, "51 27"),
+        (
+            "Right, upwards",
+            TA_UPDATECP | TA_RIGHT,
+            0,
+            ETO_PDY,
+            SPACING_UP,
+            ("29", "33"),
+            "29 33",
+        ),
+        ("Quarter turn", TA_UPDATECP, 900, 0, SPACING, LEFT, "40 19"),
+        (
+            "Turned, upwards",
+            TA_UPDATECP,
+            900,
+            ETO_PDY,
+            SPACING_UP,
+            LEFT,
+            "37 19",
+        ),
         // The strings end at (47.78, 22.22) and (47.78, 37.78).
-        ("Rounded", TA_UPDATECP, 450, 0, SPACING, "48 22"),
-        ("Rounded, down", TA_UPDATECP, -450, 0, SPACING, "48 38"),
+        ("Rounded", TA_UPDATECP, 450, 0, SPACING, LEFT, "48 22"),
+        ("Rounded, down", TA_UPDATECP, -450, 0, SPACING, LEFT, "48 38"),
     ];
 
-    for (desc, alignment, escapement, options, spacing, end) in alignments {
+    for (desc, alignment, escapement, options, spacing, (x, y), end) in
+        alignments
+    {
         for (mode, orientation) in [
             (GM_COMPATIBLE, escapement),
             (GM_ADVANCED, escapement),
@@ -3062,7 +3486,7 @@ fn text_moves_the_current_position_when_its_alignment_asks_for_it() {
             let angles = (escapement, orientation);
             let svg = draw(vec![], alignment, angles, text);
 
-            assert_eq!(texts(&svg), [("40", "30", "Hi")], "{desc}: {svg}");
+            assert_eq!(texts(&svg), [(x, y, "Hi")], "{desc}: {svg}");
             assert_eq!(
                 attributes(&svg, "d"),
                 [format!("M {end} L 40 30")],
@@ -3727,7 +4151,7 @@ fn clipping_records_limit_what_is_drawn() {
                 records.insert(1, text(1, 2));
                 records
             },
-            nested(None, vec![shape(TRIANGLE), shape("text 1 2")]),
+            nested(None, vec![shape(TRIANGLE), shape("text 1 6 2")]),
         ),
         (
             "A path of text in addition to a rectangle",
@@ -3740,7 +4164,7 @@ fn clipping_records_limit_what_is_drawn() {
             ],
             nested(None, vec![
                 (ALL.to_owned(), simple("10 20 30 40")),
-                shape("text 1 2"),
+                shape("text 1 6 2"),
             ]),
         ),
         // RGN_XOR is approximated by the union.
@@ -3755,7 +4179,7 @@ fn clipping_records_limit_what_is_drawn() {
             nested(None, vec![
                 (ALL.to_owned(), simple("10 20 30 40")),
                 shape(TRIANGLE),
-                shape("text 1 2"),
+                shape("text 1 6 2"),
             ]),
         ),
         // A clip path cannot leave out the characters.
@@ -3940,7 +4364,7 @@ fn a_clip_is_only_replaced_by_a_path() {
     let stroke = || record(EMR_STROKEPATH, &[0, 0, 100, 100]);
 
     let rectangle = || simple("10 20 30 40");
-    let characters = || simple("text 1 2");
+    let characters = || simple("text 1 6 2");
 
     // (description, records behind the one that clips, the clip that is left)
     let cases = [
@@ -4015,7 +4439,7 @@ fn a_clip_is_only_replaced_by_a_path() {
             vec![begin(), text(1, 2), end(), select(RGN_AND)],
             Some(Box::new(ClipPath {
                 within: rectangle(),
-                shapes: vec![shape("text 1 2")],
+                shapes: vec![shape("text 1 6 2")],
             })),
         ),
         (
@@ -4203,7 +4627,7 @@ fn the_font_decides_which_characters_have_no_outline() {
             record(EMR_ELLIPSE, &[0, 0, 100, 100]),
         ]);
         let group = svg.split("<g clip-path").last().unwrap();
-        let expected = if has_outline { "text 1 2" } else { "10 20 30 40" };
+        let expected = if has_outline { "text 1 6 2" } else { "10 20 30 40" };
 
         assert_eq!(
             clip_path(&svg, &format!(" clip-path{group}")),

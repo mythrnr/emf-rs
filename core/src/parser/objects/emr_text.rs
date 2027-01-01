@@ -72,29 +72,6 @@ pub struct EmrText {
 }
 
 impl EmrText {
-    /// Returns how far OutputDx leads from the first character to the end of
-    /// the string: along the baseline, and above it. `None` when there are
-    /// no values.
-    pub(crate) fn advance(&self) -> Option<(f64, f64)> {
-        if self.dx_buffer.is_empty() {
-            return None;
-        }
-
-        let values_per_char = Self::values_per_char(self.options);
-        // GDI takes the values as signed ones, although the specification
-        // calls them unsigned.
-        let sum = |index: usize| -> f64 {
-            self.dx_buffer
-                .iter()
-                .skip(index)
-                .step_by(values_per_char)
-                .map(|value| f64::from(value.cast_signed()))
-                .sum()
-        };
-
-        Some((sum(0), if values_per_char == 1 { 0.0 } else { sum(1) }))
-    }
-
     /// Returns the string. 8-bit characters are decoded with `charset`, the
     /// character set of the selected font.
     pub fn decode(
@@ -109,22 +86,14 @@ impl EmrText {
     }
 
     /// Decodes 8-bit characters. Invalid ones are replaced.
-    ///
-    /// Character sets without an encoding fall back to Windows-1252. One of
-    /// them is SYMBOL_CHARSET, whose characters are numbers of glyphs in the
-    /// font.
     fn decode_ansi(
         bytes: &[u8],
         charset: wmf_core::parser::CharacterSet,
     ) -> String {
-        let encoding: &'static encoding_rs::Encoding = charset.into();
-        let encoding = if encoding == encoding_rs::REPLACEMENT {
-            encoding_rs::WINDOWS_1252
-        } else {
-            encoding
-        };
-
-        encoding.decode_without_bom_handling(bytes).0.into_owned()
+        Self::encoding(charset)
+            .decode_without_bom_handling(bytes)
+            .0
+            .into_owned()
     }
 
     /// Returns StringBuffer and the bytes of a string of 8-bit characters,
@@ -150,6 +119,22 @@ impl EmrText {
         // overflow that would let a crafted `chars` near
         // MAX_TOTAL_POINTS wrap when ETO_PDY doubles the count.
         Some(chars as usize * Self::values_per_char(options))
+    }
+
+    /// Returns the encoding of 8-bit characters.
+    ///
+    /// Character sets without one fall back to Windows-1252. One of them is
+    /// SYMBOL_CHARSET, whose characters are numbers of glyphs in the font.
+    fn encoding(
+        charset: wmf_core::parser::CharacterSet,
+    ) -> &'static encoding_rs::Encoding {
+        let encoding: &'static encoding_rs::Encoding = charset.into();
+
+        if encoding == encoding_rs::REPLACEMENT {
+            encoding_rs::WINDOWS_1252
+        } else {
+            encoding
+        }
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(
@@ -401,6 +386,95 @@ impl EmrText {
         Ok((reference, chars, off_string, options))
     }
 
+    /// Returns where OutputDx puts each character that `decode` returns, and
+    /// behind them the end of the string: how far along the baseline, and how
+    /// far above it, seen from the first character. Empty without OutputDx.
+    pub(crate) fn places(
+        &self,
+        charset: wmf_core::parser::CharacterSet,
+    ) -> Vec<(f64, f64)> {
+        if self.dx_buffer.is_empty() {
+            return vec![];
+        }
+
+        // ETO_RTLREADING is not consulted, so a string that sets it goes
+        // from left to right as well.
+        //
+        // GDI takes the values as signed ones, although the specification
+        // calls them unsigned.
+        let signed = |value: &u32| f64::from(value.cast_signed());
+        let mut end = (0.0, 0.0);
+        // There is a value for each byte of an 8-bit string, and for each
+        // 16 bits of a Unicode string.
+        let mut starts = self
+            .dx_buffer
+            .chunks(Self::values_per_char(self.options))
+            .map(|values| {
+                let start = end;
+
+                end.0 += values.first().map_or(0.0, signed);
+                end.1 += values.get(1).map_or(0.0, signed);
+
+                start
+            });
+        let mut places = if self.ansi_string.is_empty() {
+            let mut places = vec![];
+
+            for c in self.string_buffer.chars() {
+                places.extend(starts.next());
+
+                for _ in 1..c.len_utf16() {
+                    starts.next();
+                }
+            }
+
+            places
+        } else {
+            Self::places_of_ansi(&self.ansi_string, charset, starts)
+        };
+
+        places.push(end);
+
+        places
+    }
+
+    /// Returns where each character of `bytes` starts, given where each byte
+    /// does.
+    fn places_of_ansi(
+        bytes: &[u8],
+        charset: wmf_core::parser::CharacterSet,
+        starts: impl Iterator<Item = (f64, f64)>,
+    ) -> Vec<(f64, f64)> {
+        let mut decoder =
+            Self::encoding(charset).new_decoder_without_bom_handling();
+        let mut decoded = String::new();
+        let mut start_of_first_byte = None;
+        let mut places = vec![];
+
+        for (index, (byte, start)) in bytes.iter().zip(starts).enumerate() {
+            decoded.clear();
+            decoded
+                .reserve(decoder.max_utf8_buffer_length(1).unwrap_or_default());
+            let _ = decoder.decode_to_string(
+                core::slice::from_ref(byte),
+                &mut decoded,
+                index + 1 == bytes.len(),
+            );
+
+            if decoded.is_empty() {
+                start_of_first_byte.get_or_insert(start);
+            }
+
+            // A byte that does not belong behind the former one ends that
+            // character, and is another one itself.
+            for _ in decoded.chars() {
+                places.push(start_of_first_byte.take().unwrap_or(start));
+            }
+        }
+
+        places
+    }
+
     /// The number of values in OutputDx for each character. With ETO_PDY, a
     /// vertical one follows each horizontal one.
     fn values_per_char(
@@ -574,6 +648,134 @@ mod tests {
                 expected,
                 "{bytes:X?} in {charset:?}",
             );
+        }
+    }
+
+    /// Builds a text object of a Unicode string or of 8-bit characters.
+    fn spaced_text(
+        string: &str,
+        bytes: &[u8],
+        options: u32,
+        dx: &[i32],
+    ) -> EmrText {
+        EmrText {
+            reference: wmf_core::parser::PointL { x: 0, y: 0 },
+            chars: 0,
+            off_string: 0,
+            options: crate::parser::ExtTextOutOptionsFlags::from_raw(options),
+            rectangle: None,
+            off_dx: 0,
+            string_buffer: string.to_owned(),
+            ansi_string: bytes.to_vec(),
+            dx_buffer: dx.iter().map(|v| v.cast_unsigned()).collect(),
+        }
+    }
+
+    #[test]
+    fn spacing_gives_a_place_to_each_character() {
+        use wmf_core::parser::CharacterSet::{
+            ANSI_CHARSET, GB2312_CHARSET, SHIFTJIS_CHARSET, SYMBOL_CHARSET,
+        };
+
+        const ETO_PDY: u32 = 0x2000;
+
+        let unicode = |string, options, dx| {
+            (spaced_text(string, b"", options, dx), ANSI_CHARSET)
+        };
+        let ansi = |bytes, charset, options, dx| {
+            (spaced_text("", bytes, options, dx), charset)
+        };
+        // (text and character set, how far along and above the baseline)
+        let cases = [
+            (unicode("Hi", 0, &[5, 6]), vec![(0, 0), (5, 0), (11, 0)]),
+            (unicode("Hi", 0, &[-5, 6]), vec![(0, 0), (-5, 0), (1, 0)]),
+            (unicode("Hi", ETO_PDY, &[5, 1, 6, -2]), vec![
+                (0, 0),
+                (5, 1),
+                (11, -1),
+            ]),
+            // The values belong to units of 16 bits, and this character has
+            // two of them.
+            (unicode("\u{1F600}a", 0, &[5, 6, 7]), vec![
+                (0, 0),
+                (11, 0),
+                (18, 0),
+            ]),
+            // The ones of 8-bit characters belong to bytes.
+            (ansi(b"H\xE9", ANSI_CHARSET, 0, &[5, 6]), vec![
+                (0, 0),
+                (5, 0),
+                (11, 0),
+            ]),
+            (ansi(b"a\xB7", SYMBOL_CHARSET, 0, &[5, 6]), vec![
+                (0, 0),
+                (5, 0),
+                (11, 0),
+            ]),
+            (ansi(b"\x82\xA0", ANSI_CHARSET, 0, &[5, 6]), vec![
+                (0, 0),
+                (5, 0),
+                (11, 0),
+            ]),
+            (ansi(b"\x82\xA0A", SHIFTJIS_CHARSET, 0, &[5, 6, 7]), vec![
+                (0, 0),
+                (11, 0),
+                (18, 0),
+            ]),
+            (
+                ansi(b"\x82\xA0A", SHIFTJIS_CHARSET, ETO_PDY, &[
+                    5, 1, 6, 2, 7, 3,
+                ]),
+                vec![(0, 0), (11, 3), (18, 6)],
+            ),
+            (
+                ansi(b"A\x81\x30\x81\x30B", GB2312_CHARSET, 0, &[
+                    5, 6, 7, 8, 9, 10,
+                ]),
+                vec![(0, 0), (5, 0), (35, 0), (45, 0)],
+            ),
+            // These bytes are characters, and no mark of another encoding.
+            (ansi(b"\xEF\xBB\xBF", ANSI_CHARSET, 0, &[5, 6, 7]), vec![
+                (0, 0),
+                (5, 0),
+                (11, 0),
+                (18, 0),
+            ]),
+            // The second byte of a character is invalid, which makes it a
+            // character of its own, or missing.
+            (ansi(b"\x82 A", SHIFTJIS_CHARSET, 0, &[5, 6, 7]), vec![
+                (0, 0),
+                (5, 0),
+                (11, 0),
+                (18, 0),
+            ]),
+            (ansi(b"A\x82", SHIFTJIS_CHARSET, 0, &[5, 6]), vec![
+                (0, 0),
+                (5, 0),
+                (11, 0),
+            ]),
+        ];
+
+        for ((text, charset), expected) in cases {
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(along, above)| (f64::from(along), f64::from(above)))
+                .collect();
+            let string = text.decode(charset);
+
+            assert_eq!(text.places(charset), expected, "{text:?}");
+            assert_eq!(string.chars().count() + 1, expected.len(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn text_without_spacing_gives_no_places() {
+        for (string, bytes) in [("Hi", &b""[..]), ("", b"Hi"), ("", b"")] {
+            let text = spaced_text(string, bytes, 0, &[]);
+            let places =
+                text.places(wmf_core::parser::CharacterSet::ANSI_CHARSET);
+
+            assert!(places.is_empty(), "{text:?}");
         }
     }
 }

@@ -943,7 +943,7 @@ fn text_with_undefined_space_still_converts() {
         let svg = convert(vec![select_font.clone(), text_record])
             .unwrap_or_else(|err| panic!("{desc}: conversion failed: {err}"));
 
-        assert!(svg.contains(r#"x="7" y="9">Hi</text>"#), "{desc}: {svg}");
+        assert!(svg.contains(r#"x="7 12" y="9">Hi</text>"#), "{desc}: {svg}");
     }
 }
 

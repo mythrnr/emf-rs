@@ -31,6 +31,34 @@ impl LogFont {
         }
     }
 
+    /// Returns the offsets that one logical unit along the baseline, and one
+    /// above it, are in the coordinates of a `text` element. Its transform
+    /// turns these coordinates along with the baseline.
+    pub(crate) fn axes_of_text(
+        &self,
+        ctx: &PlaybackDeviceContext,
+        graphics_mode: GraphicsMode,
+    ) -> [(f64, f64); 2] {
+        // The transform of the element contains all of the one of the device
+        // context but the scale.
+        if ctx.text_orientation(graphics_mode).is_some() {
+            let scale = f64::from(ctx.xform.calc_scale());
+
+            return [(scale, 0.0), (0.0, -scale)];
+        }
+
+        let (sin, cos) = self.turn_of_baseline(ctx, graphics_mode);
+        let linear = XForm { dx: 0.0, dy: 0.0, ..ctx.xform.clone() };
+
+        [(1.0, 0.0), (0.0, 1.0)].map(|(along, above)| {
+            let (x, y) =
+                self.offset_from_baseline(ctx, graphics_mode, along, above);
+            let (x, y) = linear.transform(x, y);
+
+            (x * cos - y * sin, x * sin + y * cos)
+        })
+    }
+
     /// Returns the offset in logical units that leads `along` the baseline,
     /// and then to a position `above` it.
     pub(crate) fn offset_from_baseline(
@@ -40,10 +68,7 @@ impl LogFont {
         along: f64,
         above: f64,
     ) -> (f64, f64) {
-        let (escapement, _) = self.angles(ctx, graphics_mode);
-        let (sin, cos) = (f64::from(escapement) / Self::TENTHS_PER_DEGREE)
-            .to_radians()
-            .sin_cos();
+        let (sin, cos) = self.turn_of_baseline(ctx, graphics_mode);
         let (x_sign, y_sign) = match graphics_mode {
             GraphicsMode::GM_ADVANCED => (1.0, 1.0),
             GraphicsMode::GM_COMPATIBLE => ctx.page_signs(),
@@ -130,6 +155,17 @@ impl LogFont {
             .set("font-weight", self.weight.to_string());
 
         (elem, styles)
+    }
+
+    /// Returns the sine and the cosine of the angle of the baseline.
+    fn turn_of_baseline(
+        &self,
+        ctx: &PlaybackDeviceContext,
+        graphics_mode: GraphicsMode,
+    ) -> (f64, f64) {
+        let (escapement, _) = self.angles(ctx, graphics_mode);
+
+        (f64::from(escapement) / Self::TENTHS_PER_DEGREE).to_radians().sin_cos()
     }
 }
 
@@ -435,6 +471,16 @@ pub fn text_align(value: u32) -> String {
         wmf_core::parser::TextAlignmentMode::TA_CENTER => "middle".to_owned(),
         wmf_core::parser::TextAlignmentMode::TA_RIGHT => "end".to_owned(),
         _ => "start".to_owned(),
+    }
+}
+
+/// Returns how much of a string lies ahead of its reference point, as a
+/// fraction of the length of the string.
+pub fn share_ahead_of_reference(value: u32) -> f64 {
+    match horizontal_alignment(value) {
+        wmf_core::parser::TextAlignmentMode::TA_CENTER => 0.5,
+        wmf_core::parser::TextAlignmentMode::TA_RIGHT => 1.0,
+        _ => 0.0,
     }
 }
 

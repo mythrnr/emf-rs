@@ -6,6 +6,7 @@ mod document;
 mod emf_plus;
 mod node;
 mod path;
+mod text;
 mod util;
 
 use alloc::sync::Arc;
@@ -32,7 +33,8 @@ use crate::{
                 Fill, Stroke, as_point_string_from_point_l,
                 color_from_color_ref, direction_of_move,
                 is_at_current_position, is_pattern, polygon_fill_rule,
-                text_align, text_baseline, url_string,
+                share_ahead_of_reference, text_align, text_baseline,
+                url_string,
             },
         },
     },
@@ -918,13 +920,14 @@ impl SVGPlayer {
 
     /// Draws `string` with the selected font at `reference`, whose meaning
     /// depends on the text alignment. The alignment can also replace it with
-    /// the current position.
+    /// the current position. `places` is what [`EmrText::places`] returns.
     fn draw_text(
         &mut self,
         record_number: usize,
         graphics_mode: GraphicsMode,
         reference: &PointL,
         string: &str,
+        places: &[(f64, f64)],
         options: ExtTextOutOptionsFlags,
     ) {
         if string.is_empty() {
@@ -956,12 +959,28 @@ impl SVGPlayer {
             None => (point, None),
         };
 
-        let text = Node::new("text")
-            .set("x", point.x.to_string())
-            .set("y", point.y.to_string())
-            .set("text-anchor", text_align(alignment))
-            .set("dominant-baseline", text_baseline(alignment))
-            .add(Node::new_text(string));
+        // A line below or through the text would have gaps between characters
+        // that are placed one by one.
+        let placed = if font.underline || font.strike_out {
+            None
+        } else {
+            crate::converter::svg::text::place_characters(
+                string,
+                places,
+                share_ahead_of_reference(alignment),
+                font.axes_of_text(&self.context, graphics_mode),
+                &point,
+            )
+        };
+        let text = placed
+            .unwrap_or_else(|| {
+                Node::new("text")
+                    .set("x", point.x.to_string())
+                    .set("y", point.y.to_string())
+                    .set("text-anchor", text_align(alignment))
+                    .add(Node::new_text(string))
+            })
+            .set("dominant-baseline", text_baseline(alignment));
         let (text, styles) = font.set_props(
             &self.context,
             graphics_mode,
@@ -1015,31 +1034,36 @@ impl SVGPlayer {
         let charset = self.selected_emf_object.font.charset;
 
         for text in texts {
+            let places = text.places(charset);
+
             self.draw_text(
                 record_number,
                 graphics_mode,
                 &text.reference,
                 &text.decode(charset),
+                &places,
                 text.options,
             );
-            self.move_behind_text(graphics_mode, text);
+
+            // Without spacing, only the font tells where the text ends, and
+            // the current position stays.
+            if let Some(end) = places.last() {
+                self.move_behind_text(graphics_mode, *end);
+            }
         }
     }
 
-    /// Moves the current position past `text` if the text alignment asks for
+    /// Moves the current position past text if the text alignment asks for
     /// it: to its end, or to its start if it is right-aligned. Centered text
-    /// does not move the position. Without spacing, only the font tells how
-    /// wide the text is, and the position stays.
+    /// does not move the position. The text ends `along` the baseline and
+    /// `above` it.
     fn move_behind_text(
         &mut self,
         graphics_mode: GraphicsMode,
-        text: &EmrText,
+        (along, above): (f64, f64),
     ) {
         let alignment = self.context.graphics_environment.text.text_alignment;
         let Some(direction) = direction_of_move(alignment) else {
-            return;
-        };
-        let Some((along, above)) = text.advance() else {
             return;
         };
         let (x, y) = self.selected_emf_object.font.offset_from_baseline(
@@ -3352,6 +3376,7 @@ impl crate::converter::Player for SVGPlayer {
             record.i_graphics_mode,
             &PointL { x: record.x, y: record.y },
             &record.text_string,
+            &[],
             record.fu_options,
         );
 
@@ -4791,6 +4816,52 @@ mod tests {
             clip(&mut player);
             let mut player = select(player, mode);
             assert!(is_clipped(&mut player), "{mode:?}, {count}, again");
+        }
+    }
+
+    #[test]
+    fn a_string_that_lacks_spacing_is_drawn_as_a_whole() {
+        // (values of OutputDx, positions of the text along the x-axis)
+        let cases = [
+            (vec![5], "7"),
+            (vec![5, 6], "7"),
+            (vec![5, 6, 7], "7 12 18"),
+            // Nothing takes the last value.
+            (vec![5, 6, 7, 8], "7 12 18"),
+        ];
+
+        for ansi_string in [vec![], b"Hi!".to_vec()] {
+            for (dx_buffer, x) in &cases {
+                let record = EMR_EXTTEXTOUTW {
+                    record_type: RecordType::EMR_EXTTEXTOUTW,
+                    size: crate::parser::Size::from(0),
+                    bounds: RectL { left: 0, top: 0, right: 0, bottom: 0 },
+                    i_graphics_mode: GraphicsMode::GM_COMPATIBLE,
+                    ex_scale: 1.0,
+                    ey_scale: 1.0,
+                    w_emr_text: EmrText {
+                        reference: PointL { x: 7, y: 9 },
+                        chars: 3,
+                        off_string: 0,
+                        options: ExtTextOutOptionsFlags::from_raw(0),
+                        rectangle: None,
+                        off_dx: 0,
+                        string_buffer: "Hi!".to_owned(),
+                        ansi_string: ansi_string.clone(),
+                        dx_buffer: dx_buffer.clone(),
+                    },
+                };
+                let player = crate::converter::Player::ext_text_out_w(
+                    SVGPlayer::new(),
+                    1,
+                    record,
+                )
+                .expect("the text must be drawn");
+                let svg = player.document.render("0 0 1 1");
+
+                assert!(svg.contains(&format!(" x=\"{x}\"")), "{svg}");
+                assert!(svg.contains(">Hi!</text>"), "{svg}");
+            }
         }
     }
 
