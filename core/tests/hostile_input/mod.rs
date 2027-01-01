@@ -1,6 +1,5 @@
-//! Conversions of crafted metafiles: a malformed file must end in an
-//! error instead of a panic, and the output must stay proportional to
-//! the size of the input.
+//! Conversions of crafted metafiles: a malformed file must not cause a
+//! panic, and the output must stay proportional to the size of the input.
 
 use emf_core::converter::{ConvertError, convert_to_svg};
 
@@ -121,105 +120,23 @@ fn point_s(x: i16, y: i16) -> i32 {
 
 #[test]
 fn malformed_records_are_rejected_without_a_panic() {
-    enum Expected {
-        ParseError,
-        PlayError,
-    }
-
     struct TestCase {
         desc: &'static str,
         records: Vec<Vec<u8>>,
-        expected: Expected,
     }
 
     let cases = [
         TestCase {
-            desc: "EMR_DELETEOBJECT with a stock object index",
-            records: vec![record(EMR_DELETEOBJECT, &[STOCK_OBJECT_BASE])],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            // The header declares one handle, so index 1 is the last one.
-            desc: "EMR_DELETEOBJECT one past the object table",
-            records: vec![record(EMR_DELETEOBJECT, &[2])],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            desc: "EMR_CREATEBRUSHINDIRECT past the object table",
-            records: vec![record(EMR_CREATEBRUSHINDIRECT, &[0xFFFF, 0, 0, 0])],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            desc: "EMR_CREATEPEN past the object table",
-            records: vec![record(EMR_CREATEPEN, &[2, 0, 1, 0, 0])],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            desc: "EMR_EXTCREATEPEN past the object table",
-            records: vec![record(EMR_EXTCREATEPEN, &[
-                -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-            ])],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            desc: "EMR_CREATEMONOBRUSH past the object table",
-            records: vec![record(
-                EMR_CREATEMONOBRUSH,
-                &pattern_brush_params(2),
-            )],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            desc: "EMR_CREATEDIBPATTERNBRUSHPT past the object table",
-            records: vec![record(
-                EMR_CREATEDIBPATTERNBRUSHPT,
-                &pattern_brush_params(2),
-            )],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            desc: "Unusable EMR_CREATEBRUSHINDIRECT past the object table",
-            // The style is BS_PATTERN.
-            records: vec![record(EMR_CREATEBRUSHINDIRECT, &[2, 3, 0, 0])],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            desc: "Unusable EMR_CREATEMONOBRUSH past the object table",
-            records: vec![{
-                let mut params = pattern_brush_params(2);
-                params[1] = 3; // Unknown Usage
-                record(EMR_CREATEMONOBRUSH, &params)
-            }],
-            expected: Expected::PlayError,
-        },
-        TestCase {
-            desc: "Unusable EMR_CREATEDIBPATTERNBRUSHPT past the object table",
-            records: vec![{
-                let mut params = pattern_brush_params(2);
-                params[1] = 3; // Unknown Usage
-                record(EMR_CREATEDIBPATTERNBRUSHPT, &params)
-            }],
-            expected: Expected::PlayError,
-        },
-        TestCase {
             desc: "EMR_DRAWESCAPE with cjIn past the record",
             records: vec![record(EMR_DRAWESCAPE, &[1, 5, 0])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTESCAPE with cjIn past the record",
             records: vec![record(EMR_EXTESCAPE, &[1, 5, 0])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_NAMEDESCAPE with cjIn past the record",
             records: vec![record(EMR_NAMEDESCAPE, &[1, 2, 5, 0])],
-            expected: Expected::ParseError,
-        },
-        TestCase {
-            desc: "EMR_EXTCREATEFONTINDIRECTW past the object table",
-            records: vec![record(EMR_EXTCREATEFONTINDIRECTW, &font_params(2))],
-            expected: Expected::PlayError,
         },
         TestCase {
             desc: "EMR_CREATEMONOBRUSH with offBmi past the file",
@@ -228,7 +145,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 params[2] = 0x1000;
                 record(EMR_CREATEMONOBRUSH, &params)
             }],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_CREATEMONOBRUSH with offBits past the file",
@@ -237,7 +153,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 params[4] = 0x1000;
                 record(EMR_CREATEMONOBRUSH, &params)
             }],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_CREATEMONOBRUSH with cbBits past the file",
@@ -246,42 +161,34 @@ fn malformed_records_are_rejected_without_a_panic() {
                 params[5] = -1;
                 record(EMR_CREATEMONOBRUSH, &params)
             }],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTW with offString before the string",
             records: vec![record(EMR_EXTTEXTOUTW, &text_params(0, 60))],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTW with offString inside the fixed fields",
             records: vec![record(EMR_EXTTEXTOUTW, &text_params(59, 60))],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTW with offDx before the spacing array",
             records: vec![record(EMR_EXTTEXTOUTW, &text_params(60, 0))],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTA with offString before the string",
             records: vec![record(EMR_EXTTEXTOUTA, &text_params(0, 60))],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTA with offDx before the spacing array",
             records: vec![record(EMR_EXTTEXTOUTA, &text_params(60, 0))],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTW with offString past the end of the file",
             records: vec![record(EMR_EXTTEXTOUTW, &text_params(-1, -1))],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EXTTEXTOUTW with offDx past the end of the file",
             records: vec![record(EMR_EXTTEXTOUTW, &text_params(60, -1))],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_POLYTEXTOUTA with cStrings but no entry",
@@ -289,7 +196,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 EMR_POLYTEXTOUTA,
                 &poly_text_params(0x0100_0000),
             )],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_POLYTEXTOUTW with cStrings but no entry",
@@ -297,7 +203,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 EMR_POLYTEXTOUTW,
                 &poly_text_params(0x0100_0000),
             )],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_POLYTEXTOUTA with offDx before the spacing array",
@@ -306,7 +211,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 0, 0, 1, 80, 0, 0, 0, 0, 0, 76, // one entry
                 0x48, 5,
             ])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_POLYTEXTOUTA with offDx past the record",
@@ -315,7 +219,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 0, 0, 1, 80, 0, 0, 0, 0, 0, -1, // one entry
                 0x48, 5,
             ])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_POLYTEXTOUTA with offString before the strings",
@@ -326,7 +229,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 ]]
                 .concat(),
             )],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_POLYTEXTOUTA with offString past the record",
@@ -337,7 +239,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 ]]
                 .concat(),
             )],
-            expected: Expected::ParseError,
         },
         TestCase {
             // Each string alone would fit.
@@ -350,17 +251,14 @@ fn malformed_records_are_rejected_without_a_panic() {
                 params.extend([0; 5]);
                 record(EMR_POLYTEXTOUTA, &params)
             }],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_SETCOLORADJUSTMENT without most of its fields",
             records: vec![record(EMR_SETCOLORADJUSTMENT, &[24])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_SETARCDIRECTION without its field",
             records: vec![record(EMR_SETARCDIRECTION, &[])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_POLYLINE with more points than the limit",
@@ -371,7 +269,6 @@ fn malformed_records_are_rejected_without_a_panic() {
                 9,
                 16 * 1024 * 1024 + 1,
             ])],
-            expected: Expected::ParseError,
         },
         TestCase {
             // The record behind it would fill the missing field.
@@ -380,37 +277,30 @@ fn malformed_records_are_rejected_without_a_panic() {
                 record(EMR_MOVETOEX, &[1]),
                 record(EMR_MOVETOEX, &[1, 2]),
             ],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_COMMENT with DataSize past the end of the file",
             records: vec![record(EMR_COMMENT, &[-1])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_SETICMPROFILEA whose lengths overflow when added",
             records: vec![record(EMR_SETICMPROFILEA, &[0, -1, 2, 0])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_SETICMPROFILEW whose lengths overflow when added",
             records: vec![record(EMR_SETICMPROFILEW, &[0, -1, 2, 0])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_COLORMATCHTOTARGETW whose lengths overflow when added",
             records: vec![record(EMR_COLORMATCHTOTARGETW, &[1, 0, -1, 2, 0])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EOF with offPalEntries but nothing behind it",
             records: vec![record(EMR_EOF, &[0, 16])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EOF whose palette leaves no room for SizeLast",
             records: vec![record(EMR_EOF, &[1, 16, 0])],
-            expected: Expected::ParseError,
         },
         TestCase {
             desc: "EMR_EOF whose palette leaves 3 bytes for SizeLast",
@@ -420,25 +310,87 @@ fn malformed_records_are_rejected_without_a_panic() {
                 data[4] = 23; // Size
                 data
             }],
-            expected: Expected::ParseError,
         },
     ];
 
     for (i, case) in cases.into_iter().enumerate() {
         let result = convert(case.records);
 
-        match case.expected {
-            Expected::ParseError => assert!(
-                matches!(result, Err(ConvertError::ParseError { .. })),
-                "case {i}: {}: expected ParseError, got {result:?}",
-                case.desc,
-            ),
-            Expected::PlayError => assert!(
-                matches!(result, Err(ConvertError::PlayError { .. })),
-                "case {i}: {}: expected PlayError, got {result:?}",
-                case.desc,
-            ),
-        }
+        assert!(
+            matches!(result, Err(ConvertError::ParseError { .. })),
+            "case {i}: {}: expected ParseError, got {result:?}",
+            case.desc,
+        );
+    }
+}
+
+/// The header declares one handle, so index 1 is the last one.
+#[test]
+fn objects_outside_the_object_table_are_ignored() {
+    const UNKNOWN_USAGE: i32 = 3;
+
+    let unusable_pattern = || {
+        let mut params = pattern_brush_params(2);
+        params[1] = UNKNOWN_USAGE;
+        params
+    };
+    let cases = [
+        (
+            "EMR_DELETEOBJECT with a stock object index",
+            record(EMR_DELETEOBJECT, &[STOCK_OBJECT_BASE]),
+        ),
+        ("EMR_DELETEOBJECT", record(EMR_DELETEOBJECT, &[2])),
+        (
+            "EMR_CREATEBRUSHINDIRECT",
+            record(EMR_CREATEBRUSHINDIRECT, &[0xFFFF, 0, 0, 0]),
+        ),
+        ("EMR_CREATEPEN", record(EMR_CREATEPEN, &[2, 0, 1, 0, 0])),
+        (
+            "EMR_EXTCREATEPEN",
+            record(EMR_EXTCREATEPEN, &[-1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
+        ),
+        (
+            "EMR_CREATEMONOBRUSH",
+            record(EMR_CREATEMONOBRUSH, &pattern_brush_params(2)),
+        ),
+        (
+            "EMR_CREATEDIBPATTERNBRUSHPT",
+            record(EMR_CREATEDIBPATTERNBRUSHPT, &pattern_brush_params(2)),
+        ),
+        (
+            "EMR_EXTCREATEFONTINDIRECTW",
+            record(EMR_EXTCREATEFONTINDIRECTW, &font_params(2)),
+        ),
+        // The style is BS_PATTERN.
+        (
+            "Unusable EMR_CREATEBRUSHINDIRECT",
+            record(EMR_CREATEBRUSHINDIRECT, &[2, 3, 0, 0]),
+        ),
+        (
+            "Unusable EMR_CREATEMONOBRUSH",
+            record(EMR_CREATEMONOBRUSH, &unusable_pattern()),
+        ),
+        (
+            "Unusable EMR_CREATEDIBPATTERNBRUSHPT",
+            record(EMR_CREATEDIBPATTERNBRUSHPT, &unusable_pattern()),
+        ),
+    ];
+    let draw = |ignored: Vec<u8>| {
+        convert(vec![
+            record(EMR_CREATEBRUSHINDIRECT, &[1, 0, 0x00FF_0000, 0]),
+            ignored,
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_SELECTOBJECT, &[2]),
+            record(crate::support::EMR_RECTANGLE, &[10, 20, 30, 40]),
+        ])
+    };
+    // The position does not matter to the rectangle.
+    let expected = draw(record(EMR_MOVETOEX, &[0, 0])).expect("valid records");
+
+    for (desc, record) in cases {
+        let svg = draw(record).unwrap_or_else(|err| panic!("{desc}: {err}"));
+
+        assert_eq!(svg, expected, "{desc}");
     }
 }
 
