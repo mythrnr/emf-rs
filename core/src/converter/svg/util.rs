@@ -267,7 +267,7 @@ impl From<&LogPenEx> for Stroke {
 
         // The line style is a number in the low bits, while the caps and
         // the joins are flags.
-        match PenStyle::from_repr(v.pen_style.raw() & Self::LINE_STYLE_MASK) {
+        match LogPenEx::line_style(v.pen_style) {
             Some(PenStyle::PS_DASH) => stroke.dash_pattern = &[10, 10],
             Some(PenStyle::PS_DOT | PenStyle::PS_ALTERNATE) => {
                 stroke.dash_pattern = &[1, 10];
@@ -300,9 +300,6 @@ impl From<&LogPenEx> for Stroke {
 }
 
 impl Stroke {
-    /// Bits of the pen style that hold the line style.
-    const LINE_STYLE_MASK: u32 = 0x0000_000F;
-
     pub fn color(&self) -> String {
         color_from_color_ref(&self.color)
     }

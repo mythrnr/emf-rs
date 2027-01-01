@@ -27,14 +27,17 @@ impl LogPen {
     pub fn parse<R: crate::Read>(
         buf: &mut R,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
-        use crate::parser::records::read_with;
+        use crate::parser::{
+            PenStyle,
+            records::{read_field, read_with},
+        };
 
         let mut consumed_bytes: usize = 0;
-        let pen_style = read_with(
-            buf,
-            &mut consumed_bytes,
-            crate::parser::PenStyle::parse,
-        )?;
+        // GDI takes every other style for a solid line.
+        let pen_style =
+            PenStyle::from_repr(read_field(buf, &mut consumed_bytes)?)
+                .filter(|style| *style <= PenStyle::PS_INSIDEFRAME)
+                .unwrap_or(PenStyle::PS_SOLID);
         let width = read_with(
             buf,
             &mut consumed_bytes,
@@ -47,5 +50,36 @@ impl LogPen {
         )?;
 
         Ok((Self { pen_style, width, color_ref }, consumed_bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imports::*;
+
+    #[test]
+    fn a_style_above_ps_insideframe_is_solid() {
+        let cases = [
+            (0, crate::parser::PenStyle::PS_SOLID),
+            (1, crate::parser::PenStyle::PS_DASH),
+            (5, crate::parser::PenStyle::PS_NULL),
+            (6, crate::parser::PenStyle::PS_INSIDEFRAME),
+            (7, crate::parser::PenStyle::PS_SOLID),
+            (8, crate::parser::PenStyle::PS_SOLID),
+            (9, crate::parser::PenStyle::PS_SOLID),
+            (0x0100, crate::parser::PenStyle::PS_SOLID),
+            (u32::MAX, crate::parser::PenStyle::PS_SOLID),
+        ];
+
+        for (style, expected) in cases {
+            let bytes: Vec<u8> = [style, 1, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let (pen, _) = LogPen::parse(&mut bytes.as_slice()).unwrap();
+
+            assert_eq!(pen.pen_style, expected, "{style:#X}");
+        }
     }
 }

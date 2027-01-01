@@ -1846,18 +1846,16 @@ fn a_hatch_is_visible_at_a_small_scale() {
 
 #[test]
 fn pen_styles_determine_the_line() {
+    const PS_SOLID: i32 = 0;
     const PS_DASH: i32 = 1;
     const PS_DOT: i32 = 2;
     const PS_DASHDOT: i32 = 3;
     const PS_DASHDOTDOT: i32 = 4;
     const PS_INSIDEFRAME: i32 = 6;
-    const PS_ENDCAP_SQUARE: i32 = 0x0100;
-    const PS_ENDCAP_FLAT: i32 = 0x0200;
 
     // (description, style, width, stroke-linecap, stroke-dasharray)
     let cases = [
-        ("Square caps", PS_ENDCAP_SQUARE, 3, "square", "none"),
-        ("Flat caps", PS_ENDCAP_FLAT, 3, "butt", "none"),
+        ("Solid", PS_SOLID, 3, "butt", "none"),
         ("Inside of the frame", PS_INSIDEFRAME, 3, "butt", "none"),
         ("Dash", PS_DASH, 3, "butt", "30 30"),
         ("Dash of the thinnest pen", PS_DASH, 0, "butt", "10 10"),
@@ -1886,6 +1884,57 @@ fn pen_styles_determine_the_line() {
             [dash_array],
             "{desc}"
         );
+    }
+}
+
+#[test]
+fn a_cosmetic_pen_of_another_style_is_solid() {
+    let draw_in_style = |style: i32| {
+        draw(vec![
+            record(EMR_CREATEPEN, &[1, style, 3, 0, 0x00FF_0000]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_LINETO, &[3, 4]),
+        ])
+    };
+    let expected = draw_in_style(0);
+
+    // PS_USERSTYLE, PS_ALTERNATE, no style at all, PS_ENDCAP_SQUARE,
+    // PS_GEOMETRIC with PS_DASH, and a negative number
+    for style in [7, 8, 9, 0x0100, 0x0001_0001, -1] {
+        assert_eq!(draw_in_style(style), expected, "{style:#X}");
+    }
+}
+
+#[test]
+fn a_pen_that_draws_nothing_does_not_need_a_valid_brush() {
+    // BS_SOLID, BS_HATCHED without PS_GEOMETRIC, BS_PATTERN8X8, an unknown
+    // style, and one of 4 bytes
+    for brush_style in [0, 2, 7, 12, 0x0001_0000] {
+        let svg = draw(vec![
+            record(EMR_CREATEPEN, &[1, 0, 1, 0, 0x0000_00FF]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_EXTCREATEPEN, &[
+                1,
+                0,
+                0,
+                0,
+                0,
+                5,
+                1,
+                brush_style,
+                0,
+                12,
+                0,
+            ]),
+            record(EMR_SELECTOBJECT, &[1]),
+            record(EMR_RECTANGLE, &[10, 10, 50, 50]),
+        ]);
+
+        assert!(
+            attributes(&svg, "stroke-opacity").iter().all(|v| *v == "0.00"),
+            "{brush_style:#X}: {svg}",
+        );
+        assert!(!svg.contains("#FF0000"), "{brush_style:#X}: {svg}");
     }
 }
 
@@ -3665,6 +3714,21 @@ fn a_record_that_leaves_no_object_empties_its_index() {
     let indirect = |style, hatch| {
         record(EMR_CREATEBRUSHINDIRECT, &[1, style, 0x00FF_0000, hatch])
     };
+    let pen = |style, brush_style| {
+        record(EMR_EXTCREATEPEN, &[
+            1,
+            0,
+            0,
+            0,
+            0,
+            style,
+            1,
+            brush_style,
+            0x00FF_0000,
+            0,
+            0,
+        ])
+    };
     let color_space = |[signature, color_space_type, intent]: [i32; 3]| {
         let mut params =
             vec![1, signature, 0x0400, 68, color_space_type, intent];
@@ -3687,6 +3751,10 @@ fn a_record_that_leaves_no_object_empties_its_index() {
         ("Unknown style of 4 bytes", indirect(0x0001_0000, 0)),
         ("BS_PATTERN without a pattern", indirect(3, 0)),
         ("Unknown hatch", indirect(2, 12)),
+        ("Unknown style of a pen", pen(9, 0)),
+        ("Unknown style of a brush for a pen", pen(0, 12)),
+        // The lower half is BS_SOLID.
+        ("Brush of 4 bytes for a pen", pen(0, 0x0001_0000)),
         ("Color space without a signature", color_space([0, 0, 1])),
         ("Unknown type of a color space", color_space([SIGNATURE, 1, 1])),
         ("Unknown intent of a color space", color_space([SIGNATURE, 0, 0])),
@@ -3709,11 +3777,13 @@ fn a_record_that_leaves_no_object_empties_its_index() {
             record(EMR_RECTANGLE, &[10, 10, 50, 50]),
         ]);
 
-        assert_eq!(
-            attributes(&svg, "fill").last(),
-            Some(&"#808080"),
-            "{desc}: {svg}",
-        );
+        for (name, expected) in [("fill", "#808080"), ("stroke", "#000000")] {
+            assert_eq!(
+                attributes(&svg, name).last(),
+                Some(&expected),
+                "{desc}: {svg}",
+            );
+        }
     }
 }
 
@@ -4029,9 +4099,9 @@ fn text_with_an_unknown_graphics_mode_is_drawn_in_the_advanced_one() {
 
 #[test]
 fn a_pen_does_not_need_a_usable_bitmap() {
-    let create = |header_size: i32| {
+    let create = |header_size: i32, off_bmi: i32, bits: [i32; 2]| {
         // ihPen, offBmi, cbBmi, offBits, cbBits
-        let mut params = vec![1, 52, 40, 92, 4];
+        let mut params = vec![1, off_bmi, 40, bits[0], bits[1]];
         // A solid pen with a width of 3 in blue.
         params.extend([0, 3, 0, 0x00FF_0000, 0, 0]);
         params.extend([header_size, 1, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0]);
@@ -4039,15 +4109,24 @@ fn a_pen_does_not_need_a_usable_bitmap() {
         record(EMR_EXTCREATEPEN, &params)
     };
 
-    // The header is valid, of an unknown size, or longer than the record.
-    for header_size in [40, 7, 124] {
+    let cases = [
+        ("Valid", create(40, 52, [92, 4])),
+        ("Header of an unknown size", create(7, 52, [92, 4])),
+        ("Header longer than the record", create(124, 52, [92, 4])),
+        ("Header within the fields", create(40, 51, [92, 4])),
+        ("Header behind the record", create(40, 96, [136, 4])),
+        ("Pixels within the header", create(40, 52, [91, 4])),
+        ("Pixels beyond the record", create(40, 52, [92, 5])),
+    ];
+
+    for (desc, create) in cases {
         let svg = draw(vec![
-            create(header_size),
+            create,
             record(EMR_SELECTOBJECT, &[1]),
             record(EMR_LINETO, &[3, 4]),
         ]);
 
-        assert_eq!(attributes(&svg, "stroke"), ["#0000FF"], "{svg}");
+        assert_eq!(attributes(&svg, "stroke"), ["#0000FF"], "{desc}: {svg}");
     }
 }
 

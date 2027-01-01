@@ -41,7 +41,8 @@ pub struct EMR_EXTCREATEPEN {
     ///
     /// BmiSrc (variable): The DIB header, which is the DibHeaderInfo field of
     /// a DeviceIndependentBitmap object. Like BitsSrc, it is `None` also when
-    /// the header is invalid.
+    /// the header is invalid, or when a part of the DIB lies outside of its
+    /// place in the record.
     pub bmi_src: Option<wmf_core::parser::BitmapInfoHeader>,
     /// BitsSrc (variable): The DIB bits, which is the aData field of a
     /// DeviceIndependentBitmap object.
@@ -60,11 +61,8 @@ impl EMR_EXTCREATEPEN {
         record_type: crate::parser::RecordType,
         mut size: crate::parser::Size,
     ) -> Result<Self, crate::parser::ParseError> {
-        use crate::parser::{
-            ParseError,
-            records::{
-                consume_remaining_bytes, read_dib, read_field, read_with,
-            },
+        use crate::parser::records::{
+            consume_remaining_bytes, read_dib, read_field, read_with,
         };
 
         crate::parser::ParseError::expect_eq(
@@ -97,8 +95,11 @@ impl EMR_EXTCREATEPEN {
             match dib {
                 Ok((bmi_src, _, bits_src)) => (Some(bmi_src), Some(bits_src)),
                 // GDI creates the pen all the same.
-                Err(ParseError::WMFParseError { .. }) => (None, None),
-                Err(err) => return Err(err),
+                Err(err) => {
+                    info!(%err, "the bitmap of a pen is left out");
+
+                    (None, None)
+                }
             }
         } else {
             (None, None)

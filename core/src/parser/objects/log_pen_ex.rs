@@ -60,6 +60,9 @@ pub struct LogPenEx {
 }
 
 impl LogPenEx {
+    /// The bits of the pen style that hold the line style.
+    const LINE_STYLE_MASK: u32 = 0x0000_000F;
+
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -69,7 +72,8 @@ impl LogPenEx {
         buf: &mut R,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
         use crate::parser::records::{
-            bounded_vec, check_total_points, read_field, read_with,
+            bounded_vec, check_total_points, read_array_field, read_field,
+            read_with,
         };
 
         let mut consumed_bytes: usize = 0;
@@ -77,10 +81,28 @@ impl LogPenEx {
             buf,
             &mut consumed_bytes,
         )?);
+
+        let Some(line_style) = Self::line_style(pen_style) else {
+            return Err(crate::parser::ParseError::UnexpectedEnumValue {
+                cause: format!(
+                    "unexpected value as PenStyle: {:#010X}",
+                    pen_style.raw(),
+                )
+                .into(),
+            });
+        };
         let width = read_field(buf, &mut consumed_bytes)?;
-        let brush = read_with(buf, &mut consumed_bytes, |b| {
-            LogPenExBrush::parse(b, pen_style)
-        })?;
+        let brush = if line_style == crate::parser::PenStyle::PS_NULL {
+            // GDI does not look at the brush of a pen that draws nothing.
+            let _: [u8; LogPenExBrush::BYTES] =
+                read_array_field(buf, &mut consumed_bytes)?;
+
+            LogPenExBrush::Null
+        } else {
+            read_with(buf, &mut consumed_bytes, |b| {
+                LogPenExBrush::parse(b, pen_style)
+            })?
+        };
         let num_style_entries: u32 = read_field(buf, &mut consumed_bytes)?;
 
         // `num_style_entries` is unbounded in the spec; cap it before
@@ -101,6 +123,16 @@ impl LogPenEx {
             Self { pen_style, width, brush, num_style_entries, style_entry },
             consumed_bytes,
         ))
+    }
+
+    /// Returns the style of the line, which is a number in the low bits of the
+    /// pen style, or `None` for an unknown one.
+    pub(crate) fn line_style(
+        pen_style: crate::parser::PenStyleFlags,
+    ) -> Option<crate::parser::PenStyle> {
+        crate::parser::PenStyle::from_repr(
+            pen_style.raw() & Self::LINE_STYLE_MASK,
+        )
     }
 
     pub fn black_pen() -> Self {
@@ -178,6 +210,9 @@ pub enum LogPenExBrush {
 }
 
 impl LogPenExBrush {
+    /// The size of BrushStyle, ColorRef and BrushHatch.
+    const BYTES: usize = 12;
+
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = tracing::Level::TRACE,
         skip_all,
@@ -187,18 +222,23 @@ impl LogPenExBrush {
         buf: &mut R,
         pen_style: crate::parser::PenStyleFlags,
     ) -> Result<(Self, usize), crate::parser::ParseError> {
-        use crate::parser::records::{read_array_field, read_with};
+        use crate::parser::records::{read_array_field, read_wide_enum};
 
         let mut consumed_bytes: usize = 0;
-        let brush_style = read_with(
+        let brush_style = read_wide_enum(
             buf,
             &mut consumed_bytes,
-            wmf_core::parser::BrushStyle::parse,
+            "BrushStyle",
+            wmf_core::parser::BrushStyle::from_repr,
         )?;
-        // Ignore 2 bytes because wmf_core::parser::BrushStyle is 2 byte.
-        let _: [u8; 2] = read_array_field(buf, &mut consumed_bytes)?;
         let color: [u8; 4] = read_array_field(buf, &mut consumed_bytes)?;
         let brush_hatch: [u8; 4] = read_array_field(buf, &mut consumed_bytes)?;
+
+        let color_usage = || {
+            // The low-order word of the color
+            wmf_core::parser::ColorUsage::parse(&mut &color[..2])
+                .map(|(v, _)| v)
+        };
 
         let v = match brush_style {
             wmf_core::parser::BrushStyle::BS_SOLID => {
@@ -236,25 +276,13 @@ impl LogPenExBrush {
                 Self::Hatched { color_ref, brush_hatch }
             }
             wmf_core::parser::BrushStyle::BS_PATTERN => {
-                let mut b = &color[2..];
-                let (color_usage, _) =
-                    wmf_core::parser::ColorUsage::parse(&mut b)?;
-
-                Self::Pattern { color_usage }
+                Self::Pattern { color_usage: color_usage()? }
             }
             wmf_core::parser::BrushStyle::BS_DIBPATTERN => {
-                let mut b = &color[2..];
-                let (color_usage, _) =
-                    wmf_core::parser::ColorUsage::parse(&mut b)?;
-
-                Self::DIBPattern { color_usage }
+                Self::DIBPattern { color_usage: color_usage()? }
             }
             wmf_core::parser::BrushStyle::BS_DIBPATTERNPT => {
-                let mut b = &color[2..];
-                let (color_usage, _) =
-                    wmf_core::parser::ColorUsage::parse(&mut b)?;
-
-                Self::DIBPatternPT { color_usage }
+                Self::DIBPatternPT { color_usage: color_usage()? }
             }
             _ => {
                 return Err(crate::parser::ParseError::NotSupported {
@@ -276,6 +304,36 @@ impl From<crate::parser::LogPen> for LogPenEx {
             brush: LogPenExBrush::Solid { color_ref: v.color_ref },
             num_style_entries: 0,
             style_entry: vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_usage_of_the_colors_is_the_low_order_word() {
+        // BS_PATTERN, BS_DIBPATTERN and BS_DIBPATTERNPT
+        for brush_style in [3, 5, 6] {
+            let bytes: Vec<u8> = [0, 1, brush_style, 0x0000_0001, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let (pen, _) = LogPenEx::parse(&mut bytes.as_slice()).unwrap();
+
+            let (LogPenExBrush::Pattern { color_usage }
+            | LogPenExBrush::DIBPattern { color_usage }
+            | LogPenExBrush::DIBPatternPT { color_usage }) = pen.brush
+            else {
+                panic!("{brush_style}: unexpected {:?}", pen.brush);
+            };
+
+            assert_eq!(
+                color_usage,
+                wmf_core::parser::ColorUsage::DIB_PAL_COLORS,
+                "{brush_style}",
+            );
         }
     }
 }
