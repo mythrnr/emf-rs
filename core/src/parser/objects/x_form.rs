@@ -77,6 +77,19 @@ impl XForm {
             dy: self.dx * next.m12 + self.dy * next.m22 + next.dy,
         }
     }
+
+    /// Transforms a position, which can lie between the integer coordinates
+    /// of a file.
+    pub(crate) fn transform(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            f64::from(self.m11) * x
+                + f64::from(self.m21) * y
+                + f64::from(self.dx),
+            f64::from(self.m12) * x
+                + f64::from(self.m22) * y
+                + f64::from(self.dy),
+        )
+    }
 }
 
 impl Default for XForm {

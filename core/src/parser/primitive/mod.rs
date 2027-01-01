@@ -276,23 +276,12 @@ mod gamma_adjustment_tests {
     }
 
     #[test]
-    fn gamma_accepts_lower_bound() {
-        assert!(read_gamma(2_500).is_ok());
-    }
-
-    #[test]
-    fn gamma_accepts_upper_bound() {
-        assert!(read_gamma(65_000).is_ok());
-    }
-
-    #[test]
-    fn gamma_rejects_below_lower_bound() {
-        assert!(read_gamma(2_499).is_err());
-    }
-
-    #[test]
-    fn gamma_rejects_above_upper_bound() {
-        assert!(read_gamma(65_001).is_err());
+    fn gamma_has_inclusive_bounds() {
+        for (value, is_valid) in
+            [(2_499, false), (2_500, true), (65_000, true), (65_001, false)]
+        {
+            assert_eq!(read_gamma(value).is_ok(), is_valid, "{value}");
+        }
     }
 
     #[test]
@@ -302,15 +291,12 @@ mod gamma_adjustment_tests {
     }
 
     #[test]
-    fn adjustment_accepts_inclusive_bounds() {
-        assert!(read_adjustment(-100).is_ok());
-        assert!(read_adjustment(100).is_ok());
-    }
-
-    #[test]
-    fn adjustment_rejects_out_of_range() {
-        assert!(read_adjustment(-101).is_err());
-        assert!(read_adjustment(101).is_err());
+    fn adjustment_has_inclusive_bounds() {
+        for (value, is_valid) in
+            [(-101, false), (-100, true), (100, true), (101, false)]
+        {
+            assert_eq!(read_adjustment(value).is_ok(), is_valid, "{value}");
+        }
     }
 
     #[test]

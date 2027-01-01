@@ -131,8 +131,8 @@ pub(crate) fn transform_source(xform: &XForm, source: &RectL) -> RectL {
     transform_corners(xform, source)
 }
 
-/// Like [`transform_source`], but for the source of AlphaBlend, for which GDI
-/// does not ignore a transform that turns.
+/// Like [`transform_source`], but for the source of AlphaBlend, the only
+/// transfer for which GDI accepts a transform that turns.
 #[allow(clippy::float_cmp)]
 pub(crate) fn transform_blended_source(xform: &XForm, source: &RectL) -> RectL {
     // GDI does not accept a transform without an inverse. It compares the
@@ -149,18 +149,10 @@ pub(crate) fn transform_blended_source(xform: &XForm, source: &RectL) -> RectL {
 fn transform_corners(xform: &XForm, source: &RectL) -> RectL {
     // A scale such as 1/41 has no exact value, so cutting off the fraction
     // could lose a pixel.
-    let round = |x: i32, y: i32, [scale_x, scale_y, offset]: [f32; 3]| {
-        round_half_up(
-            f64::from(x) * f64::from(scale_x)
-                + f64::from(y) * f64::from(scale_y)
-                + f64::from(offset),
-        ) as i32
-    };
     let corner = |x: i32, y: i32| {
-        (
-            round(x, y, [xform.m11, xform.m21, xform.dx]),
-            round(x, y, [xform.m12, xform.m22, xform.dy]),
-        )
+        let (x, y) = xform.transform(x.into(), y.into());
+
+        (round_half_up(x) as i32, round_half_up(y) as i32)
     };
     let (left, top) = corner(source.left, source.top);
     let (right, bottom) = corner(source.right, source.bottom);
