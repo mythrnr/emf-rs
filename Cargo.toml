@@ -17,9 +17,9 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
   "time",
 ] }
 tracing-wasm = "0.2.1"
-wasm-bindgen = "0.2.131"
-wasm-bindgen-test = "0.3.81"
-wmf-core = { version = "0.1.4", default-features = false }
+wasm-bindgen = "0.2.132"
+wasm-bindgen-test = "0.3.82"
+wmf-core = { version = "0.3.1", default-features = false }
 
 # The `console_error_panic_hook` crate provides better debugging of panics by
 # logging them with `console.error`. This is great for development, but requires
